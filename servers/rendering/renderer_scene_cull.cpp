@@ -2922,6 +2922,7 @@ void RendererSceneCull::_scene_cull(CullData &cull_data, InstanceCullResult &cul
 
 	uint32_t sdfgi_last_light_index = 0xFFFFFFFF;
 	uint32_t sdfgi_last_light_cascade = 0xFFFFFFFF;
+	const bool exclude_shadow_proxies = cull_data.cull->sdfgi.region_count > 0 && bool(GLOBAL_GET("rendering/global_illumination/sdfgi/exclude_shadow_proxies"));
 
 	RID instance_pair_buffer[MAX_INSTANCE_PAIRS];
 
@@ -3304,7 +3305,8 @@ void RendererSceneCull::_scene_cull(CullData &cull_data, InstanceCullResult &cul
 						}
 					}
 				} else if ((1 << base_type) & RSE::INSTANCE_GEOMETRY_MASK) {
-					if ((idata.flags & InstanceData::FLAG_USES_BAKED_LIGHT) && (cull_data.visible_layers & idata.layer_mask)) {
+					if ((idata.flags & InstanceData::FLAG_USES_BAKED_LIGHT) && (cull_data.visible_layers & idata.layer_mask) &&
+							!(exclude_shadow_proxies && (idata.flags & InstanceData::FLAG_CAST_SHADOWS_ONLY))) {
 						cull_result.sdfgi_region_geometry_instances[j].push_back(idata.instance_geometry);
 						mesh_visible = true;
 					}

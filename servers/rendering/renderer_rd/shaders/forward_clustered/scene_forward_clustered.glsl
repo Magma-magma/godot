@@ -3002,6 +3002,25 @@ void fragment_shader(in SceneData scene_data) {
 		vec3 local_pos = (implementation_data.sdf_to_bounds * vec4(vertex, 1.0)).xyz;
 		ivec3 grid_pos = implementation_data.sdf_offset + ivec3(local_pos * vec3(implementation_data.sdf_size));
 
+		// Binary SDF cells approximate thin-sheet coverage with a world-locked mask.
+		// All three projections and all fragments in the same cell share one decision.
+		vec2 sheet = unpackHalf2x16(draw_call.uv_offset);
+		if (sheet.x < 1.0) {
+			vec3 resolution = vec3(implementation_data.sdf_size);
+			vec3 cells_per_meter = abs(mat3(implementation_data.sdf_to_bounds) * vec3(1.0)) * resolution;
+			vec3 world = (inv_view_matrix * vec4(vertex, 1.0)).xyz;
+			ivec3 origin = ivec3(round(world * cells_per_meter - local_pos * resolution));
+			uvec3 cell = uvec3(origin + grid_pos - implementation_data.sdf_offset);
+			uint bits = cell.x * 1597334677u ^ cell.y * 3812015801u ^ cell.z * 2798796415u;
+			bits = (bits ^ (bits >> 16u)) * 0x7feb352du;
+			bits = (bits ^ (bits >> 15u)) * 0x846ca68bu;
+			bits ^= bits >> 16u;
+			float coverage = sheet.x * min(1.0, sheet.y * cells_per_meter.x);
+			if (float(bits >> 8u) * (1.0 / 16777216.0) >= coverage) {
+				discard;
+			}
+		}
+
 		uint albedo16 = 0x1; //solid flag
 		albedo16 |= clamp(uint(albedo.r * 31.0), 0, 31) << 11;
 		albedo16 |= clamp(uint(albedo.g * 31.0), 0, 31) << 6;

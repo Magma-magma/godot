@@ -330,6 +330,8 @@ public:
 
 	struct MaterialData : public RendererRD::MaterialStorage::MaterialData {
 		ShaderData *shader_data = nullptr;
+		// Packed half floats: occupancy and projected sheet width in meters. Solid by default.
+		uint32_t sdfgi_sheet = 0x3c00;
 		RID uniform_set;
 		uint64_t last_pass = 0;
 		uint32_t index = 0;
