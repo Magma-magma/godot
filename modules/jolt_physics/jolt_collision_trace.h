@@ -16,6 +16,7 @@ public:
 	// Starts dispatch accounting once. Failure leaves no usable trace.
 	bool start();
 	void mark(int p_event, int p_value);
+	static bool active();
 	static void record(int p_event, int p_value);
 	static void finish();
 };

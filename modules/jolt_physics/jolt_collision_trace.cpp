@@ -51,8 +51,12 @@ void JoltCollisionTrace::mark(int p_event, int p_value) {
 	record(p_event, p_value);
 }
 
+bool JoltCollisionTrace::active() {
+	return Thread::is_main_thread() && samples && !failed;
+}
+
 void JoltCollisionTrace::record(int p_event, int p_value) {
-	if (!Thread::is_main_thread() || !samples || failed) {
+	if (!active()) {
 		return;
 	}
 	if (written == CAPACITY) {

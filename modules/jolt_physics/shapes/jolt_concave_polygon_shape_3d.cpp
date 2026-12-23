@@ -34,6 +34,7 @@
 #include "../jolt_project_settings.h"
 #include "../misc/jolt_type_conversions.h"
 
+#include <Jolt/Core/StreamOut.h>
 #include <Jolt/Physics/Collision/Shape/MeshShape.h>
 
 JPH::ShapeRefC JoltConcavePolygonShape3D::_build() const {
@@ -51,9 +52,9 @@ JPH::ShapeRefC JoltConcavePolygonShape3D::_build() const {
 #ifdef WINDOWS_ENABLED
 	JoltCollisionTrace::record(JoltCollisionTrace::BUILD, face_count);
 	struct BuildScope {
-		int count;
-		~BuildScope() { JoltCollisionTrace::record(JoltCollisionTrace::BUILT, count); }
-	} scope{ face_count };
+		int bytes = 0;
+		~BuildScope() { JoltCollisionTrace::record(JoltCollisionTrace::BUILT, bytes); }
+	} scope;
 #endif
 	JPH::TriangleList jolt_faces;
 	jolt_faces.reserve((size_t)face_count);
@@ -92,6 +93,18 @@ JPH::ShapeRefC JoltConcavePolygonShape3D::_build() const {
 #endif
 	ERR_FAIL_COND_V_MSG(shape_result.HasError(), nullptr, vformat("Failed to build Jolt Physics concave polygon shape with %s. It returned the following error: '%s'. This shape belongs to %s.", to_string(), to_godot(shape_result.GetError()), _owners_to_string()));
 
+#ifdef WINDOWS_ENABLED
+	if (JoltCollisionTrace::active()) {
+		// MeshShape writes the tree in one block. Count lengths without copying the payload.
+		struct Measure : JPH::StreamOut {
+			size_t bytes = 0;
+			void WriteBytes(const void *, size_t p_size) override { bytes += p_size; }
+			bool IsFailed() const override { return false; }
+		} measure;
+		shape_result.Get()->SaveBinaryState(measure);
+		scope.bytes = int(measure.bytes);
+	}
+#endif
 	return shape_result.Get();
 }
 
