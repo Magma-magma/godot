@@ -30,6 +30,7 @@
 
 #include "jolt_concave_polygon_shape_3d.h"
 
+#include "../jolt_collision_trace.h"
 #include "../jolt_project_settings.h"
 #include "../misc/jolt_type_conversions.h"
 
@@ -47,6 +48,13 @@ JPH::ShapeRefC JoltConcavePolygonShape3D::_build() const {
 	ERR_FAIL_COND_V_MSG(vertex_count < 3, nullptr, vformat("Failed to build Jolt Physics concave polygon shape with %s. It must have a vertex count of at least 3. This shape belongs to %s.", to_string(), _owners_to_string()));
 	ERR_FAIL_COND_V_MSG(excess_vertex_count != 0, nullptr, vformat("Failed to build Jolt Physics concave polygon shape with %s. It must have a vertex count that is divisible by 3. This shape belongs to %s.", to_string(), _owners_to_string()));
 
+#ifdef WINDOWS_ENABLED
+	JoltCollisionTrace::record(JoltCollisionTrace::BUILD, face_count);
+	struct BuildScope {
+		int count;
+		~BuildScope() { JoltCollisionTrace::record(JoltCollisionTrace::BUILT, count); }
+	} scope{ face_count };
+#endif
 	JPH::TriangleList jolt_faces;
 	jolt_faces.reserve((size_t)face_count);
 
@@ -68,11 +76,20 @@ JPH::ShapeRefC JoltConcavePolygonShape3D::_build() const {
 				triangle_index++);
 	}
 
+#ifdef WINDOWS_ENABLED
+	JoltCollisionTrace::record(JoltCollisionTrace::SETTINGS, face_count);
+#endif
 	JPH::MeshShapeSettings shape_settings(jolt_faces);
 	shape_settings.mActiveEdgeCosThresholdAngle = JoltProjectSettings::active_edge_threshold_cos;
 	shape_settings.mPerTriangleUserData = JoltProjectSettings::enable_ray_cast_face_index;
 
+#ifdef WINDOWS_ENABLED
+	JoltCollisionTrace::record(JoltCollisionTrace::CREATE, face_count);
+#endif
 	const JPH::ShapeSettings::ShapeResult shape_result = shape_settings.Create();
+#ifdef WINDOWS_ENABLED
+	JoltCollisionTrace::record(JoltCollisionTrace::CREATED, face_count);
+#endif
 	ERR_FAIL_COND_V_MSG(shape_result.HasError(), nullptr, vformat("Failed to build Jolt Physics concave polygon shape with %s. It returned the following error: '%s'. This shape belongs to %s.", to_string(), to_godot(shape_result.GetError()), _owners_to_string()));
 
 	return shape_result.Get();
