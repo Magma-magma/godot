@@ -44,6 +44,7 @@ RenderingDeviceGraph::RenderingDeviceGraph() {
 	driver_texture_clears_with_copy_engine = false;
 	driver_buffers_require_transitions = false;
 	driver_textures_require_layout_transitions = false;
+	compute_only_queue = false;
 }
 
 RenderingDeviceGraph::~RenderingDeviceGraph() {
@@ -1258,6 +1259,9 @@ void RenderingDeviceGraph::_run_render_commands(int32_t p_level, const RecordedC
 				const RecordedCaptureTimestampCommand *texture_capture_timestamp_command = reinterpret_cast<const RecordedCaptureTimestampCommand *>(command);
 				driver->command_timestamp_write(r_command_buffer, texture_capture_timestamp_command->pool, texture_capture_timestamp_command->index);
 			} break;
+			case RecordedCommand::TYPE_NONE: {
+				// Barrier-only resource transition node.
+			} break;
 			default: {
 				DEV_ASSERT(false && "Unknown recorded command type.");
 				return;
@@ -1470,6 +1474,63 @@ void RenderingDeviceGraph::_group_barriers_for_render_commands(RDD::CommandBuffe
 	if (is_memory_barrier_empty && are_texture_barriers_empty && are_buffer_barriers_empty && are_acceleration_structure_barriers_empty) {
 		// Commands don't require synchronization.
 		return;
+	}
+
+	if (compute_only_queue) {
+		// Compute-only Vulkan queues forbid graphics pipeline stages and graphics access bits in vkCmdPipelineBarrier.
+		// Prior graphics writes are already synchronized via the cross-queue semaphore wait.
+		const int64_t compute_stage_mask =
+				RDD::PIPELINE_STAGE_TOP_OF_PIPE_BIT |
+				RDD::PIPELINE_STAGE_DRAW_INDIRECT_BIT |
+				RDD::PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+				RDD::PIPELINE_STAGE_COPY_BIT |
+				RDD::PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT |
+				RDD::PIPELINE_STAGE_ALL_COMMANDS_BIT |
+				RDD::PIPELINE_STAGE_CLEAR_STORAGE_BIT;
+
+		int64_t masked_src = int64_t(barrier_group.src_stages) & compute_stage_mask;
+		const int64_t active_src = masked_src & ~(int64_t(RDD::PIPELINE_STAGE_TOP_OF_PIPE_BIT) | int64_t(RDD::PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT));
+		if (active_src == 0) {
+			masked_src = RDD::PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+		}
+		barrier_group.src_stages = BitField<RDD::PipelineStageBits>(masked_src);
+
+		int64_t masked_dst = int64_t(barrier_group.dst_stages) & compute_stage_mask;
+		if (masked_dst == 0) {
+			masked_dst = RDD::PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+		}
+		barrier_group.dst_stages = BitField<RDD::PipelineStageBits>(masked_dst);
+
+		auto allowed_access_for_stages = [](int64_t p_stages) -> int64_t {
+			int64_t mask = 0;
+			const bool all_cmds = (p_stages & RDD::PIPELINE_STAGE_ALL_COMMANDS_BIT) != 0;
+			if (all_cmds || (p_stages & RDD::PIPELINE_STAGE_COMPUTE_SHADER_BIT)) {
+				mask |= RDD::BARRIER_ACCESS_UNIFORM_READ_BIT | RDD::BARRIER_ACCESS_SHADER_READ_BIT | RDD::BARRIER_ACCESS_SHADER_WRITE_BIT | RDD::BARRIER_ACCESS_MEMORY_READ_BIT | RDD::BARRIER_ACCESS_MEMORY_WRITE_BIT;
+			}
+			if (all_cmds || (p_stages & RDD::PIPELINE_STAGE_DRAW_INDIRECT_BIT)) {
+				mask |= RDD::BARRIER_ACCESS_INDIRECT_COMMAND_READ_BIT | RDD::BARRIER_ACCESS_MEMORY_READ_BIT;
+			}
+			if (all_cmds || (p_stages & (RDD::PIPELINE_STAGE_COPY_BIT | RDD::PIPELINE_STAGE_CLEAR_STORAGE_BIT))) {
+				mask |= RDD::BARRIER_ACCESS_COPY_READ_BIT | RDD::BARRIER_ACCESS_COPY_WRITE_BIT | RDD::BARRIER_ACCESS_STORAGE_CLEAR_BIT | RDD::BARRIER_ACCESS_MEMORY_READ_BIT | RDD::BARRIER_ACCESS_MEMORY_WRITE_BIT;
+			}
+			return mask;
+		};
+		const int64_t valid_src_access = allowed_access_for_stages(masked_src);
+		const int64_t valid_dst_access = allowed_access_for_stages(masked_dst);
+		auto sanitize_access = [&](BitField<RDD::BarrierAccessBits> &r_src, BitField<RDD::BarrierAccessBits> &r_dst) {
+			r_src = BitField<RDD::BarrierAccessBits>(int64_t(r_src) & valid_src_access);
+			r_dst = BitField<RDD::BarrierAccessBits>(int64_t(r_dst) & valid_dst_access);
+		};
+		sanitize_access(barrier_group.memory_barrier.src_access, barrier_group.memory_barrier.dst_access);
+		for (uint32_t j = 0; j < barrier_group.buffer_barriers.size(); j++) {
+			sanitize_access(barrier_group.buffer_barriers[j].src_access, barrier_group.buffer_barriers[j].dst_access);
+		}
+		for (uint32_t j = 0; j < barrier_group.normalization_barriers.size(); j++) {
+			sanitize_access(barrier_group.normalization_barriers[j].src_access, barrier_group.normalization_barriers[j].dst_access);
+		}
+		for (uint32_t j = 0; j < barrier_group.transition_barriers.size(); j++) {
+			sanitize_access(barrier_group.transition_barriers[j].src_access, barrier_group.transition_barriers[j].dst_access);
+		}
 	}
 
 	const VectorView<RDD::MemoryAccessBarrier> memory_barriers = !is_memory_barrier_empty ? barrier_group.memory_barrier : VectorView<RDD::MemoryAccessBarrier>();
@@ -1798,7 +1859,7 @@ void RenderingDeviceGraph::finalize() {
 	frames.clear();
 }
 
-void RenderingDeviceGraph::begin() {
+void RenderingDeviceGraph::begin(bool p_reset_secondary_command_buffers) {
 	command_data.clear();
 	command_data_offsets.clear();
 	command_normalization_barriers.clear();
@@ -1817,7 +1878,9 @@ void RenderingDeviceGraph::begin() {
 	command_synchronization_index = -1;
 	command_synchronization_pending = false;
 	command_label_index = -1;
-	frames[frame].secondary_command_buffers_used = 0;
+	if (p_reset_secondary_command_buffers) {
+		frames[frame].secondary_command_buffers_used = 0;
+	}
 	draw_instruction_list.index = 0;
 	compute_instruction_list.index = 0;
 	tracking_frame++;
@@ -1825,6 +1888,18 @@ void RenderingDeviceGraph::begin() {
 #ifdef DEV_ENABLED
 	write_dependency_counters.clear();
 #endif
+}
+
+void RenderingDeviceGraph::add_resource_transitions(VectorView<ResourceTracker *> p_trackers, VectorView<ResourceUsage> p_usages, BitField<RDD::PipelineStageBits> p_stages) {
+	DEV_ASSERT(p_trackers.size() == p_usages.size());
+	if (p_trackers.size() == 0) {
+		return;
+	}
+	int32_t command_index;
+	RecordedCommand *command = _allocate_command(sizeof(RecordedCommand), command_index);
+	command->type = RecordedCommand::TYPE_NONE;
+	command->self_stages = p_stages;
+	_add_command_to_graph((ResourceTracker **)p_trackers.ptr(), (ResourceUsage *)p_usages.ptr(), p_trackers.size(), command_index, command);
 }
 
 void RenderingDeviceGraph::add_blas_build(RDD::AccelerationStructureID p_acceleration_structure, RDD::BufferID p_scratch_buffer, ResourceTracker *p_dst_tracker, VectorView<ResourceTracker *> p_src_trackers) {
@@ -2631,7 +2706,7 @@ void RenderingDeviceGraph::end_label() {
 	command_label_index = -1;
 }
 
-void RenderingDeviceGraph::end(bool p_reorder_commands, bool p_full_barriers, RDD::CommandBufferID &r_command_buffer, CommandBufferPool &r_command_buffer_pool) {
+void RenderingDeviceGraph::end(bool p_reorder_commands, bool p_full_barriers, RDD::CommandBufferID &r_command_buffer, CommandBufferPool &r_command_buffer_pool, bool p_advance_frame) {
 	if (command_count == 0) {
 		// No commands have been logged, do nothing.
 		return;
@@ -2821,8 +2896,10 @@ void RenderingDeviceGraph::end(bool p_reorder_commands, bool p_full_barriers, RD
 #endif
 	}
 
-	// Advance the frame counter. It's not necessary to do this if no commands are recorded because that means no secondary command buffers were used.
-	frame = (frame + 1) % frames.size();
+	// Advance the frame counter only on end-of-frame submission (not mid-frame async compute splits).
+	if (p_advance_frame) {
+		frame = (frame + 1) % frames.size();
+	}
 }
 
 #if PRINT_RESOURCE_TRACKER_TOTAL

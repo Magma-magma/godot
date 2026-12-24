@@ -1545,6 +1545,41 @@ Error RenderingDeviceDriverVulkan::_initialize_device(const LocalVector<VkDevice
 		}
 	}
 
+	// Detect distinct main graphics+compute, dedicated compute-only, and transfer queue families for async compute sharing.
+	{
+		uint32_t gfx_family = UINT32_MAX;
+		uint32_t async_family = UINT32_MAX;
+		uint32_t transfer_family = UINT32_MAX;
+		VkQueueFlags best_async_flags = VK_QUEUE_FLAG_BITS_MAX_ENUM;
+		VkQueueFlags best_transfer_flags = VK_QUEUE_FLAG_BITS_MAX_ENUM;
+		for (uint32_t i = 0; i < queue_family_properties.size(); i++) {
+			if (queue_families[i].is_empty()) {
+				continue;
+			}
+			const VkQueueFlags flags = queue_family_properties[i].queueFlags;
+			if (gfx_family == UINT32_MAX && (flags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) == (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) {
+				gfx_family = i;
+			}
+			if ((flags & VK_QUEUE_COMPUTE_BIT) && !(flags & VK_QUEUE_GRAPHICS_BIT) && flags < best_async_flags) {
+				async_family = i;
+				best_async_flags = flags;
+			}
+			if ((flags & VK_QUEUE_TRANSFER_BIT) && flags < best_transfer_flags) {
+				transfer_family = i;
+				best_transfer_flags = flags;
+			}
+		}
+		if (gfx_family != UINT32_MAX && async_family != UINT32_MAX && gfx_family != async_family) {
+			async_concurrent_queue_families[0] = gfx_family;
+			async_concurrent_queue_families[1] = async_family;
+			async_concurrent_queue_family_count = 2;
+			if (transfer_family != UINT32_MAX && transfer_family != gfx_family && transfer_family != async_family) {
+				async_concurrent_queue_families[2] = transfer_family;
+				async_concurrent_queue_family_count = 3;
+			}
+		}
+	}
+
 	const RenderingContextDriverVulkan::Functions &functions = context_driver->functions_get();
 	if (functions.GetDeviceProcAddr != nullptr) {
 		device_functions.CreateSwapchainKHR = PFN_vkCreateSwapchainKHR(functions.GetDeviceProcAddr(vk_device, "vkCreateSwapchainKHR"));
@@ -2026,7 +2061,13 @@ RDD::BufferID RenderingDeviceDriverVulkan::buffer_create(uint64_t p_size, BitFie
 	create_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
 	create_info.size = p_size;
 	create_info.usage = p_usage & ~BUFFER_USAGE_DYNAMIC_PERSISTENT_BIT;
-	create_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+	if (async_concurrent_queue_family_count >= 2) {
+		create_info.sharingMode = VK_SHARING_MODE_CONCURRENT;
+		create_info.queueFamilyIndexCount = async_concurrent_queue_family_count;
+		create_info.pQueueFamilyIndices = async_concurrent_queue_families;
+	} else {
+		create_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+	}
 
 	VmaMemoryUsage vma_usage = VMA_MEMORY_USAGE_UNKNOWN;
 	uint32_t vma_flags_to_remove = 0;
@@ -2395,7 +2436,15 @@ RDD::TextureID RenderingDeviceDriverVulkan::texture_create(const TextureFormat &
 		create_info.usage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
 	}
 
-	create_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+	if (async_concurrent_queue_family_count >= 2 &&
+			(p_format.usage_bits & (TEXTURE_USAGE_SAMPLING_BIT | TEXTURE_USAGE_STORAGE_BIT)) &&
+			!(p_format.usage_bits & TEXTURE_USAGE_TRANSIENT_BIT)) {
+		create_info.sharingMode = VK_SHARING_MODE_CONCURRENT;
+		create_info.queueFamilyIndexCount = async_concurrent_queue_family_count;
+		create_info.pQueueFamilyIndices = async_concurrent_queue_families;
+	} else {
+		create_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+	}
 	create_info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 
 	// Allocate memory.
@@ -3426,6 +3475,193 @@ Error RenderingDeviceDriverVulkan::command_queue_execute_and_present(CommandQueu
 		// problem. This behavior should not be changed unless the swap chain recreation uses the current transform bits, as
 		// it'll lead to very low performance in Android by entering an endless loop where it'll always resize the swap chain
 		// every frame.
+
+		ERR_FAIL_COND_V_MSG(
+				err != VK_SUCCESS && err != VK_SUBOPTIMAL_KHR,
+				FAILED,
+				"Couldn't present to Vulkan queue (VkResult error " + get_vulkan_result(err) + ").");
+	}
+
+	return OK;
+}
+
+Error RenderingDeviceDriverVulkan::command_queue_execute_batched(CommandQueueID p_cmd_queue, VectorView<CommandQueueSubmit> p_submits, FenceID p_cmd_fence, VectorView<SwapChainID> p_swap_chains) {
+	DEV_ASSERT(p_cmd_queue.id != 0);
+
+	if (p_submits.size() == 0) {
+		return command_queue_execute_and_present(p_cmd_queue, {}, {}, {}, p_cmd_fence, p_swap_chains);
+	}
+
+	VkResult err;
+	CommandQueue *command_queue = (CommandQueue *)(p_cmd_queue.id);
+	Queue &device_queue = queue_families[command_queue->queue_family][command_queue->queue_index];
+	Fence *fence = (Fence *)(p_cmd_fence.id);
+	VkFence vk_fence = (fence != nullptr) ? fence->vk_fence : VK_NULL_HANDLE;
+
+	if (!pending_flushes.allocations.is_empty()) {
+		err = vmaFlushAllocations(allocator, pending_flushes.allocations.size(),
+				pending_flushes.allocations.ptr(), pending_flushes.offsets.ptr(),
+				pending_flushes.sizes.ptr());
+		pending_flushes.allocations.clear();
+		pending_flushes.offsets.clear();
+		pending_flushes.sizes.clear();
+		ERR_FAIL_COND_V_MSG(err != VK_SUCCESS, FAILED, vformat("Couldn't flush Vulkan memory allocations (VkResult error %d).", err));
+	}
+
+	thread_local LocalVector<VkSemaphore> all_wait_sems;
+	thread_local LocalVector<VkPipelineStageFlags> all_wait_stages;
+	thread_local LocalVector<VkCommandBuffer> all_cmd_bufs;
+	thread_local LocalVector<VkSemaphore> all_sig_sems;
+	thread_local LocalVector<VkSemaphore> present_semaphores;
+	thread_local LocalVector<VkSubmitInfo> submit_infos;
+	struct Slice {
+		uint32_t wait_off = 0, wait_cnt = 0;
+		uint32_t cmd_off = 0, cmd_cnt = 0;
+		uint32_t sig_off = 0, sig_cnt = 0;
+	};
+	thread_local LocalVector<Slice> slices;
+
+	all_wait_sems.clear();
+	all_wait_stages.clear();
+	all_cmd_bufs.clear();
+	all_sig_sems.clear();
+	present_semaphores.clear();
+	submit_infos.clear();
+	slices.clear();
+	slices.resize(p_submits.size());
+
+	for (uint32_t s = 0; s < p_submits.size(); s++) {
+		const CommandQueueSubmit &sub = p_submits[s];
+		const bool is_last = (s + 1 == p_submits.size());
+		Slice &sl = slices[s];
+
+		sl.wait_off = all_wait_sems.size();
+		if (is_last && !command_queue->pending_semaphores_for_execute.is_empty()) {
+			for (uint32_t i = 0; i < command_queue->pending_semaphores_for_execute.size(); i++) {
+				VkSemaphore wait_semaphore = command_queue->image_semaphores[command_queue->pending_semaphores_for_execute[i]];
+				all_wait_sems.push_back(wait_semaphore);
+				all_wait_stages.push_back(VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+			}
+			command_queue->pending_semaphores_for_execute.clear();
+		}
+		for (uint32_t i = 0; i < sub.wait_semaphores.size(); i++) {
+			all_wait_sems.push_back(VkSemaphore(sub.wait_semaphores[i].id));
+			VkPipelineStageFlags stg = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+			if (i < sub.wait_stages.size() && !sub.wait_stages[i].is_empty()) {
+				stg = _rd_to_vk_pipeline_stages(sub.wait_stages[i]);
+				if (stg == 0) {
+					stg = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+				}
+			}
+			all_wait_stages.push_back(stg);
+		}
+		sl.wait_cnt = all_wait_sems.size() - sl.wait_off;
+
+		sl.cmd_off = all_cmd_bufs.size();
+		for (uint32_t i = 0; i < sub.cmd_buffers.size(); i++) {
+			const CommandBufferInfo *cb = (const CommandBufferInfo *)(sub.cmd_buffers[i].id);
+			all_cmd_bufs.push_back(cb->vk_command_buffer);
+		}
+		sl.cmd_cnt = all_cmd_bufs.size() - sl.cmd_off;
+
+		sl.sig_off = all_sig_sems.size();
+		for (uint32_t i = 0; i < sub.signal_semaphores.size(); i++) {
+			all_sig_sems.push_back(VkSemaphore(sub.signal_semaphores[i].id));
+		}
+		if (is_last) {
+			for (uint32_t i = 0; i < p_swap_chains.size(); i++) {
+				const SwapChain *swap_chain = (const SwapChain *)(p_swap_chains[i].id);
+				VkSemaphore semaphore = swap_chain->present_semaphores[swap_chain->image_index];
+				present_semaphores.push_back(semaphore);
+				all_sig_sems.push_back(semaphore);
+			}
+		}
+		sl.sig_cnt = all_sig_sems.size() - sl.sig_off;
+	}
+
+	submit_infos.resize(p_submits.size());
+	for (uint32_t s = 0; s < p_submits.size(); s++) {
+		const Slice &sl = slices[s];
+		VkSubmitInfo &info = submit_infos[s];
+		info = {};
+		info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+		info.waitSemaphoreCount = sl.wait_cnt;
+		info.pWaitSemaphores = sl.wait_cnt ? (all_wait_sems.ptr() + sl.wait_off) : nullptr;
+		info.pWaitDstStageMask = sl.wait_cnt ? (all_wait_stages.ptr() + sl.wait_off) : nullptr;
+		info.commandBufferCount = sl.cmd_cnt;
+		info.pCommandBuffers = sl.cmd_cnt ? (all_cmd_bufs.ptr() + sl.cmd_off) : nullptr;
+		info.signalSemaphoreCount = sl.sig_cnt;
+		info.pSignalSemaphores = sl.sig_cnt ? (all_sig_sems.ptr() + sl.sig_off) : nullptr;
+	}
+
+	device_queue.submit_mutex.lock();
+	err = vkQueueSubmit(device_queue.queue, submit_infos.size(), submit_infos.ptr(), vk_fence);
+	device_queue.submit_mutex.unlock();
+
+	if (err == VK_ERROR_DEVICE_LOST) {
+		print_lost_device_info();
+		CRASH_NOW_MSG("Vulkan device was lost. This could be due to a driver issue, a hardware issue, or the driver resetting itself because it was unresponsive for too long (TDR).");
+	}
+	ERR_FAIL_COND_V_MSG(err != VK_SUCCESS, FAILED, vformat("Couldn't submit batched commands to Vulkan queue (VkResult error %d).", err));
+
+	if (fence != nullptr && !command_queue->pending_semaphores_for_fence.is_empty()) {
+		fence->queue_signaled_from = command_queue;
+		for (uint32_t i = 0; i < command_queue->pending_semaphores_for_fence.size(); i++) {
+			command_queue->image_semaphores_for_fences.push_back({ fence, command_queue->pending_semaphores_for_fence[i] });
+		}
+		command_queue->pending_semaphores_for_fence.clear();
+	}
+
+	if (p_swap_chains.size() > 0) {
+		thread_local LocalVector<VkSwapchainKHR> swapchains;
+		thread_local LocalVector<uint32_t> image_indices;
+		thread_local LocalVector<VkResult> results;
+		swapchains.clear();
+		image_indices.clear();
+
+		for (uint32_t i = 0; i < p_swap_chains.size(); i++) {
+			SwapChain *swap_chain = (SwapChain *)(p_swap_chains[i].id);
+			swapchains.push_back(swap_chain->vk_swapchain);
+			DEV_ASSERT(swap_chain->image_index < swap_chain->images.size());
+			image_indices.push_back(swap_chain->image_index);
+		}
+
+		results.resize(swapchains.size());
+
+		VkPresentInfoKHR present_info = {};
+		present_info.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
+		present_info.waitSemaphoreCount = present_semaphores.size();
+		present_info.pWaitSemaphores = present_semaphores.ptr();
+		present_info.swapchainCount = swapchains.size();
+		present_info.pSwapchains = swapchains.ptr();
+		present_info.pImageIndices = image_indices.ptr();
+		present_info.pResults = results.ptr();
+
+		device_queue.submit_mutex.lock();
+#if defined(SWAPPY_FRAME_PACING_ENABLED)
+		if (swappy_frame_pacer_enable) {
+			err = SwappyVk_queuePresent(device_queue.queue, &present_info);
+		} else {
+			err = device_functions.QueuePresentKHR(device_queue.queue, &present_info);
+		}
+#else
+		err = device_functions.QueuePresentKHR(device_queue.queue, &present_info);
+#endif
+		device_queue.submit_mutex.unlock();
+
+		bool any_result_is_out_of_date = false;
+		for (uint32_t i = 0; i < p_swap_chains.size(); i++) {
+			SwapChain *swap_chain = (SwapChain *)(p_swap_chains[i].id);
+			swap_chain->image_index = UINT_MAX;
+			if (results[i] == VK_ERROR_OUT_OF_DATE_KHR) {
+				context_driver->surface_set_needs_resize(swap_chain->surface, true);
+				any_result_is_out_of_date = true;
+			}
+		}
+
+		if (any_result_is_out_of_date || err == VK_ERROR_OUT_OF_DATE_KHR) {
+			return FAILED;
+		}
 
 		ERR_FAIL_COND_V_MSG(
 				err != VK_SUCCESS && err != VK_SUBOPTIMAL_KHR,

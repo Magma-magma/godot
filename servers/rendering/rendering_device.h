@@ -1777,9 +1777,12 @@ private:
 	RDD::CommandQueueFamilyID main_queue_family;
 	RDD::CommandQueueFamilyID transfer_queue_family;
 	RDD::CommandQueueFamilyID present_queue_family;
+	RDD::CommandQueueFamilyID async_compute_queue_family;
 	RDD::CommandQueueID main_queue;
 	RDD::CommandQueueID transfer_queue;
 	RDD::CommandQueueID present_queue;
+	RDD::CommandQueueID async_compute_queue;
+	bool async_compute_active = false;
 
 	/**************************/
 	/**** FRAME MANAGEMENT ****/
@@ -1829,6 +1832,26 @@ private:
 		// The command buffer used by the main thread when recording the frame.
 		RDD::CommandBufferID command_buffer;
 
+		// Currently active graphics command buffer (equals command_buffer unless split mid-frame for async compute).
+		RDD::CommandBufferID active_command_buffer;
+
+		// Extra graphics command buffers allocated from command_pool for mid-frame async compute splits.
+		LocalVector<RDD::CommandBufferID> gfx_split_buffers;
+		uint32_t gfx_split_used = 0;
+
+		// Optional per-semaphore pipeline wait stage masks paired with semaphores_to_wait_on.
+		LocalVector<BitField<RDD::PipelineStageBits>> semaphores_to_wait_stages;
+
+		// Dedicated async compute pool, command buffers, and cross-queue semaphores (optional, Vulkan/D3D12).
+		RDD::CommandPoolID async_command_pool;
+		RDG::CommandBufferPool async_command_buffer_pool;
+		LocalVector<RDD::CommandBufferID> async_cmd_buffers;
+		LocalVector<RDD::SemaphoreID> async_sem_to_compute;
+		LocalVector<RDD::SemaphoreID> async_sem_to_gfx;
+		uint32_t async_slots_used = 0;
+		uint32_t async_active_slot = 0;
+		RDD::SemaphoreID async_pending_wait_semaphore;
+
 		// Signaled by the command buffer submission. Present must wait on this semaphore.
 		RDD::SemaphoreID semaphore;
 
@@ -1849,6 +1872,7 @@ private:
 		// Extra command buffer pool used for driver workarounds or to reduce GPU bubbles by
 		// splitting the final render pass to the swapchain into its own cmd buffer.
 		RDG::CommandBufferPool command_buffer_pool;
+		uint32_t command_buffer_pool_submitted = 0;
 
 		struct Timestamp {
 			String description;
@@ -1893,6 +1917,8 @@ protected:
 	void execute_chained_cmds(bool p_present_swap_chain,
 			RenderingDeviceDriver::FenceID p_draw_fence,
 			RenderingDeviceDriver::SemaphoreID p_dst_draw_semaphore_to_signal);
+	RDD::CommandBufferID _acquire_gfx_split_buffer(Frame &r_frame);
+	void _submit_current_graphics_segment(RDD::SemaphoreID p_signal_semaphore);
 
 public:
 	void _free_internal(RID p_id);
@@ -1947,6 +1973,12 @@ public:
 
 	void submit();
 	void sync();
+
+	bool async_compute_is_supported() const;
+	bool async_compute_has_pending_work() const;
+	bool async_compute_begin(const TypedArray<RID> &p_read_textures = TypedArray<RID>(), const TypedArray<RID> &p_write_textures = TypedArray<RID>());
+	void async_compute_end();
+	void async_compute_wait_on_graphics();
 
 	enum MemoryType {
 		MEMORY_TEXTURES,

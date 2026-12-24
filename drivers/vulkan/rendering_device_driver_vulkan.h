@@ -388,6 +388,7 @@ private:
 public:
 	virtual CommandQueueID command_queue_create(CommandQueueFamilyID p_cmd_queue_family, bool p_identify_as_main_queue = false) override final;
 	virtual Error command_queue_execute_and_present(CommandQueueID p_cmd_queue, VectorView<SemaphoreID> p_wait_semaphores, VectorView<CommandBufferID> p_cmd_buffers, VectorView<SemaphoreID> p_cmd_semaphores, FenceID p_cmd_fence, VectorView<SwapChainID> p_swap_chains) override final;
+	virtual Error command_queue_execute_batched(CommandQueueID p_cmd_queue, VectorView<CommandQueueSubmit> p_submits, FenceID p_cmd_fence, VectorView<SwapChainID> p_swap_chains) override final;
 	virtual void command_queue_free(CommandQueueID p_cmd_queue) override final;
 
 private:
@@ -825,6 +826,10 @@ private:
 			RenderPassInfo,
 			CommandBufferInfo>;
 	PagedAllocator<VersatileResource, true> resources_allocator;
+
+	// Cached graphics + dedicated async compute (+ optional transfer) queue families for concurrent resource sharing.
+	uint32_t async_concurrent_queue_families[3] = { UINT32_MAX, UINT32_MAX, UINT32_MAX };
+	uint32_t async_concurrent_queue_family_count = 0;
 
 	/******************/
 

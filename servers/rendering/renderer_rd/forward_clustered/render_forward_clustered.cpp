@@ -1688,8 +1688,52 @@ void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, boo
 		_render_shadow_begin();
 
 		//render directional shadows
-		for (uint32_t i = 0; i < p_render_data->directional_shadows.size(); i++) {
-			_render_shadow_pass(p_render_data->render_shadows[p_render_data->directional_shadows[i]].light, p_render_data->shadow_atlas, p_render_data->render_shadows[p_render_data->directional_shadows[i]].pass, p_render_data->render_shadows[p_render_data->directional_shadows[i]].instances, lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, false, i == p_render_data->directional_shadows.size() - 1, false, p_render_data->render_info, viewport_size, p_render_data->scene_data->cam_transform);
+		// When async compute (e.g. SWRT GI) is running concurrently with Shadow Render,
+		// order each directional light's cascades by ascending culled instance count so lighter
+		// cascades overlap heavy compute first and the densest foliage cascade runs last.
+		const uint32_t dir_count = p_render_data->directional_shadows.size();
+		const bool sort_dir_cascades = dir_count > 1 && RD::get_singleton()->async_compute_has_pending_work();
+		uint32_t dir_emitted = 0;
+		uint32_t group_start = 0;
+		while (group_start < dir_count) {
+			RID group_light = p_render_data->render_shadows[p_render_data->directional_shadows[group_start]].light;
+			uint32_t group_end = group_start + 1;
+			while (group_end < dir_count && p_render_data->render_shadows[p_render_data->directional_shadows[group_end]].light == group_light) {
+				group_end++;
+			}
+			const uint32_t group_len = group_end - group_start;
+			LocalVector<uint32_t> order;
+			order.resize(group_len);
+			for (uint32_t k = 0; k < group_len; k++) {
+				order[k] = group_start + k;
+			}
+			if (sort_dir_cascades && group_len > 1) {
+				// Insertion sort (<= 4 splits) by ascending culled shadow instance count (stable tie-break: far-to-near).
+				for (uint32_t a = 1; a < group_len; a++) {
+					uint32_t key = order[a];
+					uint32_t key_inst = p_render_data->render_shadows[p_render_data->directional_shadows[key]].instances.size();
+					int key_pass = p_render_data->render_shadows[p_render_data->directional_shadows[key]].pass;
+					uint32_t b = a;
+					while (b > 0) {
+						uint32_t prev = order[b - 1];
+						uint32_t prev_inst = p_render_data->render_shadows[p_render_data->directional_shadows[prev]].instances.size();
+						int prev_pass = p_render_data->render_shadows[p_render_data->directional_shadows[prev]].pass;
+						if (prev_inst > key_inst || (prev_inst == key_inst && prev_pass < key_pass)) {
+							order[b] = prev;
+							b--;
+						} else {
+							break;
+						}
+					}
+					order[b] = key;
+				}
+			}
+			for (uint32_t k = 0; k < group_len; k++) {
+				const uint32_t idx = order[k];
+				const bool is_last = (++dir_emitted == dir_count);
+				_render_shadow_pass(p_render_data->render_shadows[p_render_data->directional_shadows[idx]].light, p_render_data->shadow_atlas, p_render_data->render_shadows[p_render_data->directional_shadows[idx]].pass, p_render_data->render_shadows[p_render_data->directional_shadows[idx]].instances, lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, false, is_last, false, p_render_data->render_info, viewport_size, p_render_data->scene_data->cam_transform);
+			}
+			group_start = group_end;
 		}
 		//render positional shadows
 		for (uint32_t i = 0; i < p_render_data->shadows.size(); i++) {
@@ -2361,6 +2405,10 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	if (current_cluster_builder) {
 		base_specialization.cluster_has_area_light = current_cluster_builder->get_cluster_count_by_type(ClusterBuilderRD::ELEMENT_TYPE_AREA_LIGHT) != 0;
 	}
+
+	// If a PRE_OPAQUE compositor effect (e.g. SWRT GI) ran on the async compute queue,
+	// flush Shadows/SSAO/SSCS/Cluster on graphics now and synchronize before Opaque Pass reads GI outputs.
+	RD::get_singleton()->async_compute_wait_on_graphics();
 
 	RENDER_TIMESTAMP("Render Opaque Pass");
 

@@ -438,8 +438,31 @@ public:
 
 	// ----- QUEUE -----
 
+	struct CommandQueueSubmit {
+		VectorView<SemaphoreID> wait_semaphores;
+		VectorView<BitField<PipelineStageBits>> wait_stages;
+		VectorView<CommandBufferID> cmd_buffers;
+		VectorView<SemaphoreID> signal_semaphores;
+	};
+
 	virtual CommandQueueID command_queue_create(CommandQueueFamilyID p_cmd_queue_family, bool p_identify_as_main_queue = false) = 0;
 	virtual Error command_queue_execute_and_present(CommandQueueID p_cmd_queue, VectorView<SemaphoreID> p_wait_semaphores, VectorView<CommandBufferID> p_cmd_buffers, VectorView<SemaphoreID> p_cmd_semaphores, FenceID p_cmd_fence, VectorView<SwapChainID> p_swap_chains) = 0;
+	virtual Error command_queue_execute_batched(CommandQueueID p_cmd_queue, VectorView<CommandQueueSubmit> p_submits, FenceID p_cmd_fence, VectorView<SwapChainID> p_swap_chains) {
+		for (uint32_t i = 0; i < p_submits.size(); i++) {
+			const bool is_last = (i + 1 == p_submits.size());
+			Error err = command_queue_execute_and_present(
+					p_cmd_queue,
+					p_submits[i].wait_semaphores,
+					p_submits[i].cmd_buffers,
+					p_submits[i].signal_semaphores,
+					is_last ? p_cmd_fence : FenceID(),
+					is_last ? p_swap_chains : VectorView<SwapChainID>());
+			if (err != OK) {
+				return err;
+			}
+		}
+		return OK;
+	}
 	virtual void command_queue_free(CommandQueueID p_cmd_queue) = 0;
 
 	// ----- POOL -----
