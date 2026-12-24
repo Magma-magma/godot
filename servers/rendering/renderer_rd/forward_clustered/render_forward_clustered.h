@@ -433,6 +433,7 @@ private:
 		uint32_t voxelgis_used = 0;
 
 		bool used_screen_texture = false;
+		bool used_screen_texture_mipmaps = false;
 		bool used_normal_texture = false;
 		bool used_depth_texture = false;
 		bool used_sss = false;
@@ -521,6 +522,7 @@ private:
 			FLAG_USES_PARTICLE_TRAILS = 65536,
 			FLAG_USES_MOTION_VECTOR = 131072,
 			FLAG_USES_STENCIL = 262144,
+			FLAG_USES_SCREEN_TEXTURE_MIPMAPS = 524288,
 		};
 
 		union {
@@ -786,6 +788,31 @@ private:
 	void _update_volumetric_fog(Ref<RenderSceneBuffersRD> p_render_buffers, RID p_environment, const Projection &p_cam_projection, const Transform3D &p_cam_transform, const Transform3D &p_prev_cam_inv_transform, RID p_shadow_atlas, int p_directional_light_count, bool p_use_directional_shadows, int p_positional_light_count, int p_voxel_gi_count, const PagedArray<RID> &p_fog_volumes);
 
 	/* Render shadows */
+
+	struct DirectionalCascadeCache {
+		bool valid = false;
+		RID light;
+		uint64_t light_version = 0;
+		RID atlas_fb;
+		int atlas_size = 0;
+		Rect2i atlas_rect;
+		RSE::LightDirectionalShadowMode shadow_mode = RSE::LIGHT_DIRECTIONAL_SHADOW_ORTHOGONAL;
+		Projection camera;
+		Transform3D transform;
+		float farplane = 0.0f;
+		float split = 0.0f;
+		float shadow_texel_size = 0.0f;
+		float bias_scale = 1.0f;
+		float range_begin = 0.0f;
+		Vector2 uv_scale;
+	};
+
+	bool opt_fast_depth_normals = false;
+	bool opt_shadow_lod_bias = false;
+	bool opt_shadow_far_cache = false;
+	DirectionalCascadeCache directional_cascade_cache[4];
+	uint64_t directional_shadow_cache_frame = 0;
+	void _invalidate_directional_shadow_cache();
 
 	void _render_shadow_pass(RID p_light, RID p_shadow_atlas, int p_pass, const PagedArray<RenderGeometryInstance *> &p_instances, float p_lod_distance_multiplier = 0, float p_screen_mesh_lod_threshold = 0.0, bool p_open_pass = true, bool p_close_pass = true, bool p_clear_region = true, RenderingServerTypes::RenderInfo *p_render_info = nullptr, const Size2i &p_viewport_size = Size2i(1, 1), const Transform3D &p_main_cam_transform = Transform3D());
 	void _render_shadow_begin();

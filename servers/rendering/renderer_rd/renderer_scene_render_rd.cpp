@@ -32,6 +32,7 @@
 
 #include "core/config/project_settings.h"
 #include "core/io/image.h"
+#include "core/os/os.h"
 #include "servers/rendering/renderer_rd/environment/fog.h"
 #include "servers/rendering/renderer_rd/framebuffer_cache_rd.h"
 #include "servers/rendering/renderer_rd/shaders/decal_data_inc.glsl.gen.h"
@@ -347,7 +348,7 @@ void RendererSceneRenderRD::_render_buffers_ensure_screen_texture(const RenderDa
 	}
 }
 
-void RendererSceneRenderRD::_render_buffers_copy_screen_texture(const RenderDataRD *p_render_data) {
+void RendererSceneRenderRD::_render_buffers_copy_screen_texture(const RenderDataRD *p_render_data, bool p_generate_mipmaps) {
 	Ref<RenderSceneBuffersRD> rb = p_render_data->render_buffers;
 	ERR_FAIL_COND(rb.is_null());
 
@@ -385,15 +386,17 @@ void RendererSceneRenderRD::_render_buffers_copy_screen_texture(const RenderData
 			copy_effects->copy_to_fb_rect(texture, fb, Rect2i(0, 0, size.x, size.y));
 		}
 
-		for (int i = 1; i < mipmaps; i++) {
-			RID source = dest;
-			dest = rb->get_texture_slice(RB_SCOPE_BUFFERS, texture_name, v, i);
-			Size2i msize = rb->get_texture_slice_size(RB_SCOPE_BUFFERS, texture_name, i);
+		if (p_generate_mipmaps) {
+			for (int i = 1; i < mipmaps; i++) {
+				RID source = dest;
+				dest = rb->get_texture_slice(RB_SCOPE_BUFFERS, texture_name, v, i);
+				Size2i msize = rb->get_texture_slice_size(RB_SCOPE_BUFFERS, texture_name, i);
 
-			if (can_use_storage) {
-				copy_effects->make_mipmap(source, dest, msize);
-			} else {
-				copy_effects->make_mipmap_raster(source, dest, msize);
+				if (can_use_storage) {
+					copy_effects->make_mipmap(source, dest, msize);
+				} else {
+					copy_effects->make_mipmap_raster(source, dest, msize);
+				}
 			}
 		}
 	}
@@ -1174,8 +1177,27 @@ void RendererSceneRenderRD::gi_set_use_half_resolution(bool p_enable) {
 	gi.half_resolution = p_enable;
 }
 
+static bool _is_shadow_pcf_cap_enabled() {
+	OS *os = OS::get_singleton();
+	if (os == nullptr) {
+		return true;
+	}
+	if (os->has_environment("HAKUREI_RENDER_OPT_LIGHT_PCF")) {
+		String val = os->get_environment("HAKUREI_RENDER_OPT_LIGHT_PCF").strip_edges().to_lower();
+		return val == "1" || val == "true" || val == "yes" || val == "on";
+	}
+	if (os->has_environment("HAKUREI_RENDER_OPT_LOSSY")) {
+		String val = os->get_environment("HAKUREI_RENDER_OPT_LOSSY").strip_edges().to_lower();
+		return val == "1" || val == "true" || val == "yes" || val == "on";
+	}
+	return true;
+}
+
 void RendererSceneRenderRD::positional_soft_shadow_filter_set_quality(RSE::ShadowQuality p_quality) {
 	ERR_FAIL_INDEX_MSG(p_quality, RSE::SHADOW_QUALITY_MAX, "Shadow quality too high, please see RenderingServer's ShadowQuality enum");
+	if (_is_shadow_pcf_cap_enabled() && p_quality >= RSE::SHADOW_QUALITY_SOFT_MEDIUM) {
+		p_quality = RSE::SHADOW_QUALITY_SOFT_LOW;
+	}
 
 	if (shadows_quality != p_quality) {
 		shadows_quality = p_quality;
@@ -1223,6 +1245,9 @@ void RendererSceneRenderRD::positional_soft_shadow_filter_set_quality(RSE::Shado
 
 void RendererSceneRenderRD::directional_soft_shadow_filter_set_quality(RSE::ShadowQuality p_quality) {
 	ERR_FAIL_INDEX_MSG(p_quality, RSE::SHADOW_QUALITY_MAX, "Shadow quality too high, please see RenderingServer's ShadowQuality enum");
+	if (_is_shadow_pcf_cap_enabled() && p_quality >= RSE::SHADOW_QUALITY_SOFT_MEDIUM) {
+		p_quality = RSE::SHADOW_QUALITY_SOFT_LOW;
+	}
 
 	if (directional_shadow_quality != p_quality) {
 		directional_shadow_quality = p_quality;

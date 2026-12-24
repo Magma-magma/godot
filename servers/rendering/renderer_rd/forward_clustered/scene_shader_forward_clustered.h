@@ -134,6 +134,13 @@ public:
 				uint32_t cluster_has_area_light : 1;
 				uint32_t use_lightmap_specular : 1;
 				uint32_t material_feedback : 1;
+				uint32_t use_external_gi_opaque : 1;
+				uint32_t cluster_has_decal : 1;
+				uint32_t cluster_has_omni_light : 1;
+				uint32_t cluster_has_spot_light : 1;
+				uint32_t cluster_has_reflection_probe : 1;
+				uint32_t use_volumetric_fog : 1;
+				uint32_t fast_depth_normals : 1;
 			};
 		};
 
@@ -251,6 +258,7 @@ public:
 		bool uses_alpha_antialiasing = false;
 		bool uses_depth_prepass_alpha = false;
 		bool uses_discard = false;
+		bool writes_depth = false;
 		bool uses_roughness = false;
 		bool uses_normal = false;
 		bool uses_tangent = false;
