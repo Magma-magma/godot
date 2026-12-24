@@ -64,7 +64,7 @@ JoltShape3D *lookup(RID p_rid) {
 		return nullptr;
 	}
 	JoltShape3D *shape = server->get_shape(p_rid);
-	if (!shape || shape->get_type() != PhysicsServer3D::SHAPE_CONCAVE_POLYGON || shape->has_back_face_collision()) {
+	if (!shape || shape->get_type() != JoltShape3D::ShapeType::SHAPE_CONCAVE_POLYGON || shape->has_back_face_collision()) {
 		return nullptr;
 	}
 	return shape;
