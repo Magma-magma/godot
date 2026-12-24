@@ -29,6 +29,9 @@ bool failed = false;
 
 void JoltCollisionTrace::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("start"), &JoltCollisionTrace::start);
+	ClassDB::bind_method(D_METHOD("bake_mesh", "rid"), &JoltCollisionTrace::bake_mesh);
+	ClassDB::bind_method(D_METHOD("prepare_mesh", "rid", "key", "blob", "pin"), &JoltCollisionTrace::prepare_mesh);
+	ClassDB::bind_method(D_METHOD("release_meshes"), &JoltCollisionTrace::release_meshes);
 	ClassDB::bind_method(D_METHOD("mark", "event", "value"), &JoltCollisionTrace::mark);
 }
 
