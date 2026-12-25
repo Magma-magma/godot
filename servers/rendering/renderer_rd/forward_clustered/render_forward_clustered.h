@@ -910,6 +910,11 @@ private:
 	bool opt_shadow_filter_tier = false;
 	bool opt_hiz_occlusion = false;
 	bool opt_static_csm_cache = false;
+	int gpu_hardware_tier = RD::GPU_TIER_HIGH;
+	float dir_shadow_lod_scale[4] = { 1.0f, 1.0f, 2.5f, 5.0f };
+	uint32_t csm_c2_refresh_mask = 15u;
+	uint32_t csm_c3_refresh_mask = 31u;
+	uint32_t csm_c3_refresh_phase = 8u;
 	LocalVector<uint32_t> depth_prepass_order;
 	DirectionalCascadeCache directional_cascade_cache[4];
 	uint64_t directional_shadow_cache_frame = 0;

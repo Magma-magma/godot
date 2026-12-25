@@ -8108,6 +8108,80 @@ RenderingDeviceEnums::DeviceType RenderingDevice::get_device_type() const {
 	return RenderingDeviceEnums::DeviceType(device.type);
 }
 
+uint64_t RenderingDevice::get_device_local_memory_bytes() const {
+	return driver ? driver->get_device_local_memory_bytes() : 0;
+}
+
+static bool _is_hwrt_denylisted_gpu(const String &p_device_name, RenderingDeviceEnums::DeviceType p_device_type) {
+	if (p_device_type == RenderingDeviceEnums::DEVICE_TYPE_CPU || p_device_type == RenderingDeviceEnums::DEVICE_TYPE_VIRTUAL_GPU) {
+		return true;
+	}
+	const String d = p_device_name.to_lower();
+	return d.contains("gtx 10") || d.contains("gtx 16") || d.contains("titan xp") || d.contains("titan x (pascal)") ||
+			d.contains("rx 5500") || d.contains("rx 5600") || d.contains("rx 5700") || d.contains("rx 580") ||
+			d.contains("rx 590") || d.contains("rx vega") || d.contains("radeon vii") ||
+			d.contains("uhd graphics") || d.contains("hd graphics") || d.contains("iris plus") || d.contains("iris xe");
+}
+
+int RenderingDevice::get_gpu_hardware_tier() {
+	if (OS *os = OS::get_singleton()) {
+		if (os->has_environment("HAKUREI_GPU_TIER")) {
+			const String forced = os->get_environment("HAKUREI_GPU_TIER").strip_edges().to_lower();
+			if (forced == "low" || forced == "0") {
+				return GPU_TIER_LOW;
+			}
+			if (forced == "medium" || forced == "med" || forced == "1") {
+				return GPU_TIER_MEDIUM;
+			}
+			if (forced == "high" || forced == "2") {
+				return GPU_TIER_HIGH;
+			}
+			if (forced == "ultra" || forced == "3") {
+				return GPU_TIER_ULTRA;
+			}
+		}
+	}
+
+	const RenderingDeviceEnums::DeviceType dev_type = get_device_type();
+	if (dev_type == RenderingDeviceEnums::DEVICE_TYPE_CPU || dev_type == RenderingDeviceEnums::DEVICE_TYPE_VIRTUAL_GPU) {
+		return GPU_TIER_LOW;
+	}
+
+	const uint64_t vram_mb = get_device_local_memory_bytes() / (1024ull * 1024ull);
+	const bool hwrt_capable = has_feature(SUPPORTS_RAY_QUERY) && !_is_hwrt_denylisted_gpu(device.name, dev_type);
+
+	if (dev_type == RenderingDeviceEnums::DEVICE_TYPE_INTEGRATED_GPU) {
+		return (hwrt_capable && vram_mb >= 6144ull) ? GPU_TIER_MEDIUM : GPU_TIER_LOW;
+	}
+	if (vram_mb > 0 && vram_mb < 5120ull) {
+		return GPU_TIER_LOW;
+	}
+	if (dev_type == RenderingDeviceEnums::DEVICE_TYPE_DISCRETE_GPU && hwrt_capable) {
+		if (vram_mb >= 20480ull) {
+			return GPU_TIER_ULTRA;
+		}
+		if (vram_mb >= 10240ull) {
+			return GPU_TIER_HIGH;
+		}
+	}
+	return GPU_TIER_MEDIUM;
+}
+
+String RenderingDevice::get_gpu_hardware_tier_name() {
+	switch (get_gpu_hardware_tier()) {
+		case GPU_TIER_LOW:
+			return "low";
+		case GPU_TIER_MEDIUM:
+			return "medium";
+		case GPU_TIER_HIGH:
+			return "high";
+		case GPU_TIER_ULTRA:
+			return "ultra";
+		default:
+			return "medium";
+	}
+}
+
 String RenderingDevice::get_device_api_name() const {
 	return driver->get_api_name();
 }
@@ -9803,6 +9877,10 @@ void RenderingDevice::_bind_methods() {
 
 	ClassDB::bind_method(D_METHOD("get_device_vendor_name"), &RenderingDevice::get_device_vendor_name);
 	ClassDB::bind_method(D_METHOD("get_device_name"), &RenderingDevice::get_device_name);
+	ClassDB::bind_method(D_METHOD("get_device_type"), &RenderingDevice::get_device_type);
+	ClassDB::bind_method(D_METHOD("get_device_local_memory_bytes"), &RenderingDevice::get_device_local_memory_bytes);
+	ClassDB::bind_method(D_METHOD("get_gpu_hardware_tier"), &RenderingDevice::get_gpu_hardware_tier);
+	ClassDB::bind_method(D_METHOD("get_gpu_hardware_tier_name"), &RenderingDevice::get_gpu_hardware_tier_name);
 	ClassDB::bind_method(D_METHOD("get_device_pipeline_cache_uuid"), &RenderingDevice::get_device_pipeline_cache_uuid);
 
 	ClassDB::bind_method(D_METHOD("get_memory_usage", "type"), &RenderingDevice::get_memory_usage);

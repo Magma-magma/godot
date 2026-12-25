@@ -7593,6 +7593,26 @@ uint64_t RenderingDeviceDriverVulkan::get_lazily_memory_used() {
 	return vmaCalculateLazilyAllocatedBytes(allocator);
 }
 
+uint64_t RenderingDeviceDriverVulkan::get_device_local_memory_bytes() const {
+	if (allocator == nullptr) {
+		return 0;
+	}
+	const VkPhysicalDeviceMemoryProperties *memory_properties = nullptr;
+	vmaGetMemoryProperties(allocator, &memory_properties);
+	if (memory_properties == nullptr) {
+		return 0;
+	}
+	// Take the largest DEVICE_LOCAL heap rather than summing, so a 256 MiB BAR alias heap on discrete GPUs
+	// is not double-counted on top of the primary VRAM heap.
+	uint64_t max_device_local = 0;
+	for (uint32_t i = 0; i < memory_properties->memoryHeapCount; i++) {
+		if ((memory_properties->memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0) {
+			max_device_local = MAX(max_device_local, uint64_t(memory_properties->memoryHeaps[i].size));
+		}
+	}
+	return max_device_local;
+}
+
 uint64_t RenderingDeviceDriverVulkan::limit_get(Limit p_limit) {
 	const VkPhysicalDeviceLimits &limits = physical_device_properties.limits;
 	uint64_t safe_unbounded = ((uint64_t)1 << 30);

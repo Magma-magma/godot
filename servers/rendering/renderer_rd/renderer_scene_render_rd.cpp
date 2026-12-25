@@ -1177,27 +1177,37 @@ void RendererSceneRenderRD::gi_set_use_half_resolution(bool p_enable) {
 	gi.half_resolution = p_enable;
 }
 
-static bool _is_shadow_pcf_cap_enabled() {
+static RSE::ShadowQuality _cap_shadow_pcf_quality(RSE::ShadowQuality p_quality) {
 	OS *os = OS::get_singleton();
-	if (os == nullptr) {
-		return true;
+	if (os != nullptr) {
+		if (os->has_environment("HAKUREI_RENDER_OPT_LIGHT_PCF")) {
+			String val = os->get_environment("HAKUREI_RENDER_OPT_LIGHT_PCF").strip_edges().to_lower();
+			if (val == "1" || val == "true" || val == "yes" || val == "on") {
+				return (p_quality >= RSE::SHADOW_QUALITY_SOFT_MEDIUM) ? RSE::SHADOW_QUALITY_SOFT_LOW : p_quality;
+			}
+			return p_quality;
+		}
+		if (os->has_environment("HAKUREI_RENDER_OPT_LOSSY")) {
+			String val = os->get_environment("HAKUREI_RENDER_OPT_LOSSY").strip_edges().to_lower();
+			if (val == "1" || val == "true" || val == "yes" || val == "on") {
+				return (p_quality >= RSE::SHADOW_QUALITY_SOFT_MEDIUM) ? RSE::SHADOW_QUALITY_SOFT_LOW : p_quality;
+			}
+			return p_quality;
+		}
 	}
-	if (os->has_environment("HAKUREI_RENDER_OPT_LIGHT_PCF")) {
-		String val = os->get_environment("HAKUREI_RENDER_OPT_LIGHT_PCF").strip_edges().to_lower();
-		return val == "1" || val == "true" || val == "yes" || val == "on";
+	const int tier = RD::get_singleton() ? RD::get_singleton()->get_gpu_hardware_tier() : int(RD::GPU_TIER_HIGH);
+	if (tier <= int(RD::GPU_TIER_LOW)) {
+		return (p_quality >= RSE::SHADOW_QUALITY_SOFT_LOW) ? RSE::SHADOW_QUALITY_SOFT_VERY_LOW : p_quality;
 	}
-	if (os->has_environment("HAKUREI_RENDER_OPT_LOSSY")) {
-		String val = os->get_environment("HAKUREI_RENDER_OPT_LOSSY").strip_edges().to_lower();
-		return val == "1" || val == "true" || val == "yes" || val == "on";
+	if (tier >= int(RD::GPU_TIER_ULTRA)) {
+		return (p_quality >= RSE::SHADOW_QUALITY_SOFT_HIGH) ? RSE::SHADOW_QUALITY_SOFT_MEDIUM : p_quality;
 	}
-	return true;
+	return (p_quality >= RSE::SHADOW_QUALITY_SOFT_MEDIUM) ? RSE::SHADOW_QUALITY_SOFT_LOW : p_quality;
 }
 
 void RendererSceneRenderRD::positional_soft_shadow_filter_set_quality(RSE::ShadowQuality p_quality) {
 	ERR_FAIL_INDEX_MSG(p_quality, RSE::SHADOW_QUALITY_MAX, "Shadow quality too high, please see RenderingServer's ShadowQuality enum");
-	if (_is_shadow_pcf_cap_enabled() && p_quality >= RSE::SHADOW_QUALITY_SOFT_MEDIUM) {
-		p_quality = RSE::SHADOW_QUALITY_SOFT_LOW;
-	}
+	p_quality = _cap_shadow_pcf_quality(p_quality);
 
 	if (shadows_quality != p_quality) {
 		shadows_quality = p_quality;
@@ -1245,9 +1255,7 @@ void RendererSceneRenderRD::positional_soft_shadow_filter_set_quality(RSE::Shado
 
 void RendererSceneRenderRD::directional_soft_shadow_filter_set_quality(RSE::ShadowQuality p_quality) {
 	ERR_FAIL_INDEX_MSG(p_quality, RSE::SHADOW_QUALITY_MAX, "Shadow quality too high, please see RenderingServer's ShadowQuality enum");
-	if (_is_shadow_pcf_cap_enabled() && p_quality >= RSE::SHADOW_QUALITY_SOFT_MEDIUM) {
-		p_quality = RSE::SHADOW_QUALITY_SOFT_LOW;
-	}
+	p_quality = _cap_shadow_pcf_quality(p_quality);
 
 	if (directional_shadow_quality != p_quality) {
 		directional_shadow_quality = p_quality;

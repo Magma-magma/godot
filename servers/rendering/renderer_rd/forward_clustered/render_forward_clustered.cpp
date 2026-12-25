@@ -1848,7 +1848,7 @@ void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, boo
 						if (pass < 2) {
 							refresh_due = true;
 						} else if (opt_static_csm_cache) {
-							refresh_due = (pass == 2) ? ((directional_shadow_cache_frame & 15u) == 0u) : ((directional_shadow_cache_frame & 31u) == 8u);
+							refresh_due = (pass == 2) ? ((directional_shadow_cache_frame & csm_c2_refresh_mask) == 0u) : ((directional_shadow_cache_frame & csm_c3_refresh_mask) == csm_c3_refresh_phase);
 						} else {
 							refresh_due = (pass == 2) ? ((directional_shadow_cache_frame & 3u) == 0u) : ((directional_shadow_cache_frame & 3u) == 2u);
 						}
@@ -3574,8 +3574,7 @@ void RenderForwardClustered::_render_shadow_pass(RID p_light, RID p_shadow_atlas
 	if (light_storage->light_get_type(base) == RSE::LIGHT_DIRECTIONAL) {
 		far_shadow_pass = (p_pass >= 1 && opt_far_shadow_shared_wind);
 		if (opt_shadow_lod_bias) {
-			static constexpr float k_dir_shadow_lod_scale[4] = { 1.0f, 1.0f, 2.5f, 5.0f };
-			p_screen_mesh_lod_threshold *= k_dir_shadow_lod_scale[CLAMP(p_pass, 0, 3)];
+			p_screen_mesh_lod_threshold *= dir_shadow_lod_scale[CLAMP(p_pass, 0, 3)];
 		}
 
 		//set pssm stuff
@@ -6128,6 +6127,33 @@ RenderForwardClustered::RenderForwardClustered() {
 	opt_shadow_filter_tier = _is_p3a_opt_enabled("HAKUREI_RENDER_OPT_SHADOW_TIER");
 	opt_hiz_occlusion = _is_p3b_opt_enabled("HAKUREI_RENDER_OPT_HIZ_OCCLUSION", false);
 	opt_static_csm_cache = _is_p3b_opt_enabled("HAKUREI_RENDER_OPT_STATIC_CSM", true);
+
+	gpu_hardware_tier = RD::get_singleton() ? RD::get_singleton()->get_gpu_hardware_tier() : int(RD::GPU_TIER_HIGH);
+	if (gpu_hardware_tier <= int(RD::GPU_TIER_LOW)) {
+		dir_shadow_lod_scale[0] = 1.25f;
+		dir_shadow_lod_scale[1] = 1.5f;
+		dir_shadow_lod_scale[2] = 3.0f;
+		dir_shadow_lod_scale[3] = 6.0f;
+		csm_c2_refresh_mask = 31u;
+		csm_c3_refresh_mask = 63u;
+		csm_c3_refresh_phase = 16u;
+	} else if (gpu_hardware_tier >= int(RD::GPU_TIER_ULTRA)) {
+		dir_shadow_lod_scale[0] = 1.0f;
+		dir_shadow_lod_scale[1] = 1.0f;
+		dir_shadow_lod_scale[2] = 2.0f;
+		dir_shadow_lod_scale[3] = 4.0f;
+		csm_c2_refresh_mask = 7u;
+		csm_c3_refresh_mask = 15u;
+		csm_c3_refresh_phase = 4u;
+	} else {
+		dir_shadow_lod_scale[0] = 1.0f;
+		dir_shadow_lod_scale[1] = 1.0f;
+		dir_shadow_lod_scale[2] = 2.5f;
+		dir_shadow_lod_scale[3] = 5.0f;
+		csm_c2_refresh_mask = 15u;
+		csm_c3_refresh_mask = 31u;
+		csm_c3_refresh_phase = 8u;
+	}
 
 	/* SCENE SHADER */
 
