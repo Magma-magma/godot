@@ -178,7 +178,7 @@ bool StreamlineContext::dlss_clamp_render_size(int p_target_width, int p_target_
 	}
 
 	// Ordered from the highest render resolution to the lowest.
-	const sl::DLSSMode modes[] = { sl::DLSSMode::eDLAA, sl::DLSSMode::eMaxQuality, sl::DLSSMode::eBalanced, sl::DLSSMode::eMaxPerformance, sl::DLSSMode::eUltraPerformance };
+	const sl::DLSSMode modes[] = { sl::DLSSMode::eDLAA, sl::DLSSMode::eUltraQuality, sl::DLSSMode::eMaxQuality, sl::DLSSMode::eBalanced, sl::DLSSMode::eMaxPerformance, sl::DLSSMode::eUltraPerformance };
 	constexpr int mode_count = sizeof(modes) / sizeof(modes[0]);
 
 	sl::DLSSOptimalSettings settings[mode_count] = {};
@@ -189,7 +189,7 @@ bool StreamlineContext::dlss_clamp_render_size(int p_target_width, int p_target_
 		options.outputWidth = p_target_width;
 		options.outputHeight = p_target_height;
 		options.mode = modes[i];
-		valid[i] = slDLSSGetOptimalSettings(options, settings[i]) == sl::Result::eOk;
+		valid[i] = slDLSSGetOptimalSettings(options, settings[i]) == sl::Result::eOk && settings[i].optimalRenderWidth > 0 && settings[i].optimalRenderHeight > 0;
 
 		if (valid[i] &&
 				r_render_width >= (int)settings[i].renderWidthMin && r_render_width <= (int)settings[i].renderWidthMax &&

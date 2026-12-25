@@ -1960,7 +1960,8 @@ Error RenderingDeviceDriverVulkan::initialize(uint32_t p_device_index, uint32_t 
 	ERR_FAIL_COND_V_MSG(err != OK, err, "Couldn't initialize Vulkan device capabilities. This may be caused by an incompatible or outdated graphics driver.");
 
 #ifdef STREAMLINE_ENABLED
-	if (Streamline::get_singleton()) {
+	streamline_primary_device = (p_frame_count > 1);
+	if (streamline_primary_device && Streamline::get_singleton()) {
 		Streamline::get_singleton()->set_internal_parameter("vulkan_physical_device", (void *)physical_device);
 	}
 #endif
@@ -2007,7 +2008,7 @@ Error RenderingDeviceDriverVulkan::initialize(uint32_t p_device_index, uint32_t 
 #endif
 
 #if defined(STREAMLINE_ENABLED)
-	if (Streamline::get_singleton()) {
+	if (streamline_primary_device && Streamline::get_singleton()) {
 		Streamline::get_singleton()->emit_marker(STREAMLINE_MARKER_AFTER_DEVICE_CREATION);
 	}
 #endif
@@ -7879,7 +7880,7 @@ RenderingDeviceDriverVulkan::RenderingDeviceDriverVulkan(RenderingContextDriverV
 
 RenderingDeviceDriverVulkan::~RenderingDeviceDriverVulkan() {
 #if defined(STREAMLINE_ENABLED)
-	if (Streamline::get_singleton()) {
+	if (streamline_primary_device && Streamline::get_singleton()) {
 		Streamline::get_singleton()->emit_marker(STREAMLINE_MARKER_BEFORE_DEVICE_DESTROY);
 	}
 #endif
