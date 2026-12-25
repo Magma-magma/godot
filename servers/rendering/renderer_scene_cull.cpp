@@ -43,10 +43,28 @@
 #include "servers/xr/xr_interface.h"
 #endif
 
-//#define DEBUG_CULL_TIME
-#ifdef DEBUG_CULL_TIME
 #include "core/os/os.h"
-#endif
+
+//#define DEBUG_CULL_TIME
+
+static bool _is_p3b_static_csm_enabled() {
+	static const bool enabled = []() {
+		OS *os = OS::get_singleton();
+		if (os == nullptr) {
+			return true;
+		}
+		if (os->has_environment("HAKUREI_RENDER_OPT_STATIC_CSM")) {
+			String val = os->get_environment("HAKUREI_RENDER_OPT_STATIC_CSM").strip_edges().to_lower();
+			return val == "1" || val == "true" || val == "yes" || val == "on";
+		}
+		if (os->has_environment("HAKUREI_RENDER_OPT_P3B")) {
+			String val = os->get_environment("HAKUREI_RENDER_OPT_P3B").strip_edges().to_lower();
+			return val == "1" || val == "true" || val == "yes" || val == "on";
+		}
+		return true;
+	}();
+	return enabled;
+}
 
 /* HALTON SEQUENCE */
 
@@ -2315,6 +2333,9 @@ void RendererSceneCull::_light_instance_setup_directional_shadow(int p_shadow_in
 		real_t radius = 0;
 		real_t soft_shadow_expand = 0;
 		Vector3 center;
+		const bool use_static_csm_box = (splits == 4 && i >= 2 && _is_p3b_static_csm_enabled());
+		real_t static_csm_half_ext = 0;
+		real_t static_csm_z_max = 0;
 
 		{
 			//camera viewport stuff
@@ -2354,11 +2375,35 @@ void RendererSceneCull::_light_instance_setup_directional_shadow(int p_shadow_in
 
 			// This trick here is what stabilizes the shadow (make potential jaggies to not move)
 			// at the cost of some wasted resolution. Still, the quality increase is very well worth it.
-			const real_t unit = (radius + soft_shadow_expand) * 4.0 / texture_size;
-			x_max_cam = Math::snapped(x_vec.dot(center) + radius + soft_shadow_expand, unit);
-			x_min_cam = Math::snapped(x_vec.dot(center) - radius - soft_shadow_expand, unit);
-			y_max_cam = Math::snapped(y_vec.dot(center) + radius + soft_shadow_expand, unit);
-			y_min_cam = Math::snapped(y_vec.dot(center) - radius - soft_shadow_expand, unit);
+			const real_t base_half = radius + soft_shadow_expand;
+			const real_t unit = base_half * 4.0 / texture_size;
+			if (use_static_csm_box && unit > real_t(0.0)) {
+				// CRYENGINE ShadowCache (e_GsmCached) inspired world-snapped oversized ortho box for far cascades C2/C3:
+				// snap box center to an integer multiple of texel `unit` (~25% cascade span) and pad half-extent by 0.5*step
+				// so normal walking and camera rotation stay inside the cached box without re-rasterizing C2/C3.
+				const real_t snap_step = MAX(unit, Math::floor((base_half * real_t(0.25)) / unit) * unit);
+				const real_t half_ext = Math::ceil((base_half + real_t(0.5) * snap_step) / unit) * unit;
+				const real_t cx = Math::snapped(x_vec.dot(center), snap_step);
+				const real_t cy = Math::snapped(y_vec.dot(center), snap_step);
+				const real_t cz = Math::snapped(z_vec.dot(center), snap_step);
+				x_min_cam = cx - half_ext;
+				x_max_cam = cx + half_ext;
+				y_min_cam = cy - half_ext;
+				y_max_cam = cy + half_ext;
+				z_min_cam = cz - radius - real_t(0.5) * snap_step;
+				static_csm_z_max = cz + radius + real_t(0.5) * snap_step + pancake_size;
+				static_csm_half_ext = half_ext;
+				x_min = MIN(x_min, x_min_cam);
+				x_max = MAX(x_max, x_max_cam);
+				y_min = MIN(y_min, y_min_cam);
+				y_max = MAX(y_max, y_max_cam);
+				z_min = MIN(z_min, z_min_cam);
+			} else {
+				x_max_cam = Math::snapped(x_vec.dot(center) + base_half, unit);
+				x_min_cam = Math::snapped(x_vec.dot(center) - base_half, unit);
+				y_max_cam = Math::snapped(y_vec.dot(center) + base_half, unit);
+				y_min_cam = Math::snapped(y_vec.dot(center) - base_half, unit);
+			}
 		}
 
 		//now that we know all ranges, we can proceed to make the light frustum planes, for culling octree
@@ -2378,7 +2423,7 @@ void RendererSceneCull::_light_instance_setup_directional_shadow(int p_shadow_in
 
 		// a pre pass will need to be needed to determine the actual z-near to be used
 
-		z_max = z_vec.dot(center) + radius + pancake_size;
+		z_max = use_static_csm_box ? static_csm_z_max : (z_vec.dot(center) + radius + pancake_size);
 
 		{
 			Projection ortho_camera;
@@ -2398,7 +2443,7 @@ void RendererSceneCull::_light_instance_setup_directional_shadow(int p_shadow_in
 			cull.shadows[p_shadow_index].cascades[i].transform = ortho_transform;
 			cull.shadows[p_shadow_index].cascades[i].zfar = z_max - z_min_cam;
 			cull.shadows[p_shadow_index].cascades[i].split = distances[i + 1];
-			cull.shadows[p_shadow_index].cascades[i].shadow_texel_size = radius * 2.0 / texture_size;
+			cull.shadows[p_shadow_index].cascades[i].shadow_texel_size = (use_static_csm_box ? static_csm_half_ext : radius) * 2.0 / texture_size;
 			cull.shadows[p_shadow_index].cascades[i].bias_scale = (z_max - z_min_cam);
 			cull.shadows[p_shadow_index].cascades[i].range_begin = z_max - z_vec.dot(p_cam_transform.origin);
 			cull.shadows[p_shadow_index].cascades[i].uv_scale = uv_scale;

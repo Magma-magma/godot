@@ -87,6 +87,25 @@ static bool _is_p3a_opt_enabled(const char *p_specific_env) {
 	return true;
 }
 
+static bool _is_p3b_opt_enabled(const char *p_specific_env, bool p_default = true) {
+	OS *os = OS::get_singleton();
+	if (os == nullptr) {
+		return p_default;
+	}
+	if (p_specific_env != nullptr && os->has_environment(p_specific_env)) {
+		String val = os->get_environment(p_specific_env).strip_edges().to_lower();
+		return val == "1" || val == "true" || val == "yes" || val == "on";
+	}
+	if (!p_default) {
+		return false;
+	}
+	if (os->has_environment("HAKUREI_RENDER_OPT_P3B")) {
+		String val = os->get_environment("HAKUREI_RENDER_OPT_P3B").strip_edges().to_lower();
+		return val == "1" || val == "true" || val == "yes" || val == "on";
+	}
+	return true;
+}
+
 void RenderForwardClustered::_invalidate_directional_shadow_cache() {
 	for (int i = 0; i < 4; i++) {
 		directional_cascade_cache[i].valid = false;
@@ -129,6 +148,30 @@ void RenderForwardClustered::RenderBufferDataForwardClustered::ensure_voxelgi() 
 	}
 }
 
+bool RenderForwardClustered::RenderBufferDataForwardClustered::ensure_hiz() {
+	ERR_FAIL_NULL_V(render_buffers, false);
+	Size2i internal = render_buffers->get_internal_size();
+	if (internal.x < 2 || internal.y < 2) {
+		return false;
+	}
+	Size2i target_size(MAX(1, internal.x / 2), MAX(1, internal.y / 2));
+	uint32_t max_dim = uint32_t(MAX(target_size.x, target_size.y));
+	uint32_t mips = 1;
+	while ((max_dim >> mips) > 0 && mips < 16) {
+		mips++;
+	}
+	if (!render_buffers->has_texture(RB_SCOPE_HIZ, RB_TEX_HIZ) || hiz_size != target_size || hiz_mip_count != mips) {
+		if (render_buffers->has_texture(RB_SCOPE_HIZ, RB_TEX_HIZ)) {
+			render_buffers->clear_context(RB_SCOPE_HIZ);
+		}
+		render_buffers->create_texture(RB_SCOPE_HIZ, RB_TEX_HIZ, RD::DATA_FORMAT_R32_SFLOAT, RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT, RD::TEXTURE_SAMPLES_1, target_size, 1, mips);
+		hiz_size = target_size;
+		hiz_mip_count = mips;
+		hiz_prev_valid = false;
+	}
+	return render_buffers->has_texture(RB_SCOPE_HIZ, RB_TEX_HIZ);
+}
+
 void RenderForwardClustered::RenderBufferDataForwardClustered::ensure_fsr2(RendererRD::FSR2Effect *p_effect) {
 	if (fsr2_context == nullptr) {
 		fsr2_context = p_effect->create_context(render_buffers->get_internal_size(), render_buffers->get_target_size());
@@ -158,12 +201,16 @@ void RenderForwardClustered::RenderBufferDataForwardClustered::free_data() {
 	// JIC, should already have been cleared
 	if (render_buffers) {
 		render_buffers->clear_context(RB_SCOPE_FORWARD_CLUSTERED);
+		render_buffers->clear_context(RB_SCOPE_HIZ);
 		render_buffers->clear_context(RB_SCOPE_SSDS);
 		render_buffers->clear_context(RB_SCOPE_SSIL);
 		render_buffers->clear_context(RB_SCOPE_SSAO);
 		render_buffers->clear_context(RB_SCOPE_SSR);
 		render_buffers->clear_context(RB_SCOPE_SSCS);
 	}
+	hiz_prev_valid = false;
+	hiz_size = Size2i();
+	hiz_mip_count = 0;
 
 	if (cluster_builder) {
 		memdelete(cluster_builder);
@@ -195,6 +242,9 @@ void RenderForwardClustered::RenderBufferDataForwardClustered::configure(RenderS
 
 	render_buffers = p_render_buffers;
 	ERR_FAIL_NULL(render_buffers);
+	hiz_prev_valid = false;
+	hiz_size = Size2i();
+	hiz_mip_count = 0;
 
 	if (cluster_builder == nullptr) {
 		cluster_builder = memnew(ClusterBuilderRD);
@@ -699,6 +749,7 @@ void RenderForwardClustered::_render_list_template(RenderingDevice::DrawListID p
 			}
 
 			bool indirect = bool(surf->owner->base_flags & INSTANCE_DATA_FLAG_MULTIMESH_INDIRECT);
+			uint32_t hiz_slot = (p_params->hiz_slots != nullptr) ? p_params->hiz_slots[i] : UINT32_MAX;
 
 			if (emulate_point_size) {
 				if (indirect) {
@@ -707,6 +758,8 @@ void RenderForwardClustered::_render_list_template(RenderingDevice::DrawListID p
 				RD::get_singleton()->draw_list_draw(draw_list, false, mesh_storage->mesh_surface_get_vertex_count(mesh_surface), instance_count * 6);
 			} else if (indirect) {
 				RD::get_singleton()->draw_list_draw_indirect(draw_list, index_array_rd.is_valid(), mesh_storage->_multimesh_get_command_buffer_rd_rid(surf->owner->data->base), surf->surface_index * sizeof(uint32_t) * mesh_storage->INDIRECT_MULTIMESH_COMMAND_STRIDE, 1, 0);
+			} else if (p_params->hiz_indirect_buffer.is_valid() && hiz_slot != UINT32_MAX) {
+				RD::get_singleton()->draw_list_draw_indirect(draw_list, index_array_rd.is_valid(), p_params->hiz_indirect_buffer, hiz_slot * 20u, 1, 0);
 			} else {
 				RD::get_singleton()->draw_list_draw(draw_list, index_array_rd.is_valid(), instance_count);
 			}
@@ -1788,8 +1841,17 @@ void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, boo
 						Transform3D cur_xform = light_storage->light_instance_get_shadow_transform(dir_light, pass);
 						float cur_far = light_storage->light_instance_get_shadow_range(dir_light, pass);
 						float cur_split = light_storage->light_instance_get_directional_shadow_split(dir_light, pass);
-						// CRYENGINE ShadowCache-inspired staggered refresh: C0/C1 every frame; C2 on frame%4==0, C3 on frame%4==2.
-						bool refresh_due = (pass < 2) || ((pass == 2) ? ((directional_shadow_cache_frame & 3u) == 0u) : ((directional_shadow_cache_frame & 3u) == 2u));
+						// CRYENGINE ShadowCache (e_GsmCached) staggered refresh:
+						// C0/C1 every frame; with world-snapped static CSM boxes C2 refreshes every 16f (mod 16 == 0)
+						// and C3 every 32f (mod 32 == 8) unless the snapped cell or sun direction changes.
+						bool refresh_due = false;
+						if (pass < 2) {
+							refresh_due = true;
+						} else if (opt_static_csm_cache) {
+							refresh_due = (pass == 2) ? ((directional_shadow_cache_frame & 15u) == 0u) : ((directional_shadow_cache_frame & 31u) == 8u);
+						} else {
+							refresh_due = (pass == 2) ? ((directional_shadow_cache_frame & 3u) == 0u) : ((directional_shadow_cache_frame & 3u) == 2u);
+						}
 						bool cache_matches = c.valid &&
 								c.light == dir_light &&
 								c.light_version == dir_light_version &&
@@ -1806,7 +1868,9 @@ void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, boo
 						if (!refresh_due && cache_matches) {
 							skip_dir_cascade[pass] = true;
 							any_dir_cascade_cached = true;
-							light_storage->light_instance_set_shadow_transform(dir_light, c.camera, c.transform, c.farplane, c.split, pass, c.shadow_texel_size, c.bias_scale, c.range_begin, c.uv_scale);
+							const Vector3 cached_z = c.transform.basis.get_column(2).normalized();
+							const float cur_range_begin = opt_static_csm_cache ? cached_z.dot(c.transform.origin - p_render_data->scene_data->cam_transform.origin) : c.range_begin;
+							light_storage->light_instance_set_shadow_transform(dir_light, c.camera, c.transform, c.farplane, c.split, pass, c.shadow_texel_size, c.bias_scale, cur_range_begin, c.uv_scale);
 							Rect2 atlas_rect_norm = pass_rect;
 							atlas_rect_norm.position /= float(atlas_size);
 							atlas_rect_norm.size /= float(atlas_size);
@@ -2026,6 +2090,81 @@ void RenderForwardClustered::_process_sss(Ref<RenderSceneBuffersRD> p_render_buf
 		RID internal_texture = p_render_buffers->get_internal_texture(v);
 		RID depth_texture = p_render_buffers->get_depth_texture(v);
 		ss_effects->sub_surface_scattering(p_render_buffers, internal_texture, depth_texture, p_camera, internal_size);
+	}
+}
+
+void RenderForwardClustered::_hiz_ensure_buffers(uint32_t p_slot_count) {
+	if (p_slot_count <= hiz.buffer_capacity && hiz.input_buffer.is_valid()) {
+		return;
+	}
+	RD *rd = RD::get_singleton();
+	uint32_t new_cap = MAX(4096u, Math::next_power_of_2(p_slot_count));
+	if (hiz.input_buffer.is_valid()) {
+		rd->free_rid(hiz.input_buffer);
+	}
+	if (hiz.vis_buffer.is_valid()) {
+		rd->free_rid(hiz.vis_buffer);
+	}
+	if (hiz.indirect_pass1_buffer.is_valid()) {
+		rd->free_rid(hiz.indirect_pass1_buffer);
+	}
+	if (hiz.indirect_pass2_buffer.is_valid()) {
+		rd->free_rid(hiz.indirect_pass2_buffer);
+	}
+	if (hiz.indirect_color_buffer.is_valid()) {
+		rd->free_rid(hiz.indirect_color_buffer);
+	}
+	hiz.input_buffer = rd->storage_buffer_create(new_cap * sizeof(HizDrawInput));
+	hiz.vis_buffer = rd->storage_buffer_create(new_cap * sizeof(uint32_t));
+	hiz.indirect_pass1_buffer = rd->storage_buffer_create(new_cap * 20u, {}, RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT);
+	hiz.indirect_pass2_buffer = rd->storage_buffer_create(new_cap * 20u, {}, RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT);
+	hiz.indirect_color_buffer = rd->storage_buffer_create(new_cap * 20u, {}, RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT);
+	hiz.buffer_capacity = new_cap;
+}
+
+void RenderForwardClustered::_hiz_build_pyramid(Ref<RenderSceneBuffersRD> p_rb, Ref<RenderBufferDataForwardClustered> p_rb_data, bool p_indirect_refresh) {
+	RD *rd = RD::get_singleton();
+	UniformSetCacheRD *uniform_set_cache = UniformSetCacheRD::get_singleton();
+	RID shader = hiz.downsample_shader.version_get_shader(hiz.downsample_shader_version, 0);
+	Size2i internal_size = p_rb->get_internal_size();
+	Size2i hiz_size = p_rb_data->hiz_size;
+	uint32_t mips = p_rb_data->hiz_mip_count;
+
+	for (uint32_t mip = 0; mip < mips; mip++) {
+		RID src_tex = (mip == 0) ? p_rb->get_depth_texture(0) : p_rb_data->get_hiz_mip(mip - 1);
+		Size2i src_size = (mip == 0) ? internal_size : Size2i(MAX(1, hiz_size.x >> (mip - 1)), MAX(1, hiz_size.y >> (mip - 1)));
+		RID dst_img = p_rb_data->get_hiz_mip(mip);
+		Size2i dst_size(MAX(1, hiz_size.x >> mip), MAX(1, hiz_size.y >> mip));
+
+		RD::Uniform u_src;
+		u_src.uniform_type = RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE;
+		u_src.binding = 0;
+		u_src.append_id(hiz.nearest_sampler);
+		u_src.append_id(src_tex);
+
+		RD::Uniform u_dst;
+		u_dst.uniform_type = RD::UNIFORM_TYPE_IMAGE;
+		u_dst.binding = 1;
+		u_dst.append_id(dst_img);
+
+		RID uniform_set = uniform_set_cache->get_cache(shader, 0, u_src, u_dst);
+
+		HizDownsamplePushConstant pc;
+		pc.src_size[0] = src_size.x;
+		pc.src_size[1] = src_size.y;
+		pc.dst_size[0] = dst_size.x;
+		pc.dst_size[1] = dst_size.y;
+
+		RD::ComputeListID cl = rd->compute_list_begin();
+		rd->compute_list_bind_compute_pipeline(cl, hiz.downsample_pipeline);
+		rd->compute_list_bind_uniform_set(cl, uniform_set, 0);
+		rd->compute_list_set_push_constant(cl, &pc, sizeof(pc));
+		if (p_indirect_refresh) {
+			rd->compute_list_dispatch_indirect(cl, hiz.counters_buffer, 16u + mip * 16u);
+		} else {
+			rd->compute_list_dispatch(cl, (dst_size.x + 7) / 8, (dst_size.y + 7) / 8, 1);
+		}
+		rd->compute_list_end();
 	}
 }
 
@@ -2469,6 +2608,12 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	base_specialization.use_depth_fog = p_render_data->environment.is_valid() && environment_get_fog_mode(p_render_data->environment) == RSE::EnvironmentFogMode::ENV_FOG_MODE_DEPTH;
 	base_specialization.use_tiered_shadow_filter = opt_shadow_filter_tier ? 1 : 0;
 
+	bool use_hiz_occlusion = opt_hiz_occlusion && depth_pre_pass && rb_data.is_valid() && !is_reflection_probe && !is_multiview && !use_msaa &&
+			!p_render_data->scene_data->cam_orthogonal && p_render_data->render_region == Rect2() &&
+			get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_DISABLED &&
+			!render_list[RENDER_LIST_OPAQUE].elements.is_empty() && rb_data->ensure_hiz();
+	bool hiz_active_this_frame = false;
+
 	if (depth_pre_pass) { //depth pre pass
 		bool needs_pre_resolve = _needs_post_prepass_render(p_render_data, using_sdfgi || using_voxelgi);
 		if (needs_pre_resolve) {
@@ -2540,8 +2685,325 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 			depth_order_ptr = depth_prepass_order.ptr();
 			depth_element_count = depth_prepass_order.size();
 		}
-		RenderListParameters render_list_params(render_list[RENDER_LIST_OPAQUE].elements.ptr(), render_list[RENDER_LIST_OPAQUE].element_info.ptr(), depth_element_count, reverse_cull, depth_pass_mode, 0, rb_data.is_null(), p_render_data->directional_light_soft_shadows, rp_uniform_set, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, base_specialization, !is_reflection_probe, depth_order_ptr);
-		_render_list_with_draw_list(&render_list_params, depth_framebuffer, RD::DrawFlags(needs_pre_resolve ? RD::DRAW_DEFAULT_ALL : RD::DRAW_CLEAR_ALL), depth_pass_clear, 0.0f, 0u, p_render_data->render_region);
+
+		if (use_hiz_occlusion) {
+			const Vector3 cam_origin = p_render_data->scene_data->cam_transform.origin;
+			const Projection curr_view_proj = p_render_data->scene_data->get_cam_projection() * Projection(p_render_data->scene_data->cam_transform.affine_inverse());
+			if (rb_data->hiz_prev_valid && cam_origin.distance_to(rb_data->hiz_prev_cam_origin) > 10.0f) {
+				rb_data->hiz_prev_valid = false;
+			}
+
+			if (rb_data->hiz_prev_valid) {
+				RendererRD::MeshStorage *mesh_storage = RendererRD::MeshStorage::get_singleton();
+				const uint32_t opaque_count = render_list[RENDER_LIST_OPAQUE].elements.size();
+				GeometryInstanceSurfaceDataCache *const *elems = render_list[RENDER_LIST_OPAQUE].elements.ptr();
+				const RenderElementInfo *infos = render_list[RENDER_LIST_OPAQUE].element_info.ptr();
+
+				hiz.elem_to_slot.resize(opaque_count);
+				for (uint32_t k = 0; k < opaque_count; k++) {
+					hiz.elem_to_slot[k] = UINT32_MAX;
+				}
+				hiz.cpu_inputs.clear();
+				hiz.phase2_order.clear();
+
+				auto register_hiz_run = [&](uint32_t i) {
+					const GeometryInstanceSurfaceDataCache *surf = elems[i];
+					const RenderElementInfo &einfo = infos[i];
+					if (surf->owner->instance_count == 0) {
+						return;
+					}
+					if (surf->owner->base_flags & INSTANCE_DATA_FLAG_MULTIMESH_INDIRECT) {
+						return;
+					}
+					const SceneShaderForwardClustered::ShaderData *shader = (depth_pass_mode == PASS_MODE_DEPTH) ? surf->shader_shadow : surf->shader;
+					if (shader == nullptr || (shader->uses_point_size && scene_shader.emulate_point_size) ||
+							(surf->shader->uses_point_size && scene_shader.emulate_point_size)) {
+						return;
+					}
+					void *depth_surf = (depth_pass_mode == PASS_MODE_DEPTH) ? surf->surface_shadow : surf->surface;
+					if (depth_surf == nullptr || surf->surface == nullptr) {
+						return;
+					}
+					RID idx_arr = mesh_storage->mesh_surface_get_index_array(depth_surf, einfo.lod_index);
+					uint32_t count = idx_arr.is_valid() ? mesh_storage->mesh_surface_get_index_count(depth_surf, einfo.lod_index) : mesh_storage->mesh_surface_get_vertex_count(depth_surf);
+					if (depth_surf != surf->surface) {
+						RID color_idx_arr = mesh_storage->mesh_surface_get_index_array(surf->surface, einfo.lod_index);
+						uint32_t color_count = color_idx_arr.is_valid() ? mesh_storage->mesh_surface_get_index_count(surf->surface, einfo.lod_index) : mesh_storage->mesh_surface_get_vertex_count(surf->surface);
+						if (idx_arr.is_valid() != color_idx_arr.is_valid() || count != color_count) {
+							return;
+						}
+					}
+					if (count == 0) {
+						return;
+					}
+					uint32_t inst_count = surf->owner->instance_count > 1 ? surf->owner->instance_count : einfo.repeat;
+					if (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_USES_PARTICLE_TRAILS) {
+						inst_count /= surf->owner->trail_steps;
+					}
+					if (inst_count == 0) {
+						return;
+					}
+					// Skip tiny draws (<1000 tris total) so Phase 2 CPU recording & indirect overhead stay negligible.
+					if (uint64_t(count) * uint64_t(inst_count) < 3000ULL) {
+						return;
+					}
+
+					uint32_t rep = einfo.repeat > 0 ? einfo.repeat : 1u;
+					AABB run_aabb = surf->owner->transformed_aabb;
+					bool force_vis = surf->owner->mesh_instance.is_valid() ||
+							(surf->owner->base_flags & INSTANCE_DATA_FLAG_PARTICLES) ||
+							surf->shader->writes_modelview_or_projection ||
+							surf->shader->uses_skip_vertex_transform ||
+							surf->shader->uses_z_clip_scale;
+					if (!force_vis) {
+						for (uint32_t r = 1; r < rep; r++) {
+							const GeometryInstanceForwardClustered *inst_r = elems[i + r]->owner;
+							run_aabb.merge_with(inst_r->transformed_aabb);
+							if (inst_r->mesh_instance.is_valid() ||
+									(inst_r->base_flags & INSTANCE_DATA_FLAG_PARTICLES)) {
+								force_vis = true;
+								break;
+							}
+						}
+					}
+					if (force_vis || !run_aabb.is_finite() || !run_aabb.get_end().is_finite() || run_aabb.size.x < 0.0f || run_aabb.size.y < 0.0f || run_aabb.size.z < 0.0f) {
+						// Always-visible draws use direct draw_list_draw (zero indirect or Phase 2 cost).
+						return;
+					}
+
+					float pad = 0.01f;
+					if (surf->shader->uses_vertex || surf->shader->uses_vertex_time || (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_USES_MOTION_VECTOR)) {
+						// Constant wind/displacement margin; avoids bloating large static/foliage batches across walls.
+						pad = 0.25f;
+					}
+					run_aabb = run_aabb.grow(pad);
+					if (run_aabb.grow(0.15f).has_point(cam_origin)) {
+						return;
+					}
+
+					uint32_t slot = hiz.cpu_inputs.size();
+					hiz.elem_to_slot[i] = slot;
+					Vector3 bmin = run_aabb.position;
+					Vector3 bmax = run_aabb.position + run_aabb.size;
+					HizDrawInput inp = {};
+					inp.aabb_min[0] = bmin.x;
+					inp.aabb_min[1] = bmin.y;
+					inp.aabb_min[2] = bmin.z;
+					inp.count = count;
+					inp.aabb_max[0] = bmax.x;
+					inp.aabb_max[1] = bmax.y;
+					inp.aabb_max[2] = bmax.z;
+					inp.instance_count = inst_count;
+					inp.flags = 0u;
+					hiz.cpu_inputs.push_back(inp);
+					hiz.phase2_order.push_back(i);
+				};
+
+				// Iterate in RENDER_LIST_OPAQUE's pipeline/material-sorted order so Phase 2 minimizes state rebinds.
+				for (uint32_t i = 0; i < opaque_count;) {
+					register_hiz_run(i);
+					uint32_t rep = infos[i].repeat;
+					i += rep > 0 ? rep : 1u;
+				}
+
+				if (!hiz.cpu_inputs.is_empty()) {
+					RD *rd = RD::get_singleton();
+					UniformSetCacheRD *uniform_set_cache = UniformSetCacheRD::get_singleton();
+					const uint32_t slot_count = hiz.cpu_inputs.size();
+					_hiz_ensure_buffers(slot_count);
+					rd->buffer_update(hiz.input_buffer, 0, slot_count * sizeof(HizDrawInput), hiz.cpu_inputs.ptr());
+
+					const RID hiz_tex = rb_data->get_hiz();
+					const uint32_t hiz_w = uint32_t(rb_data->hiz_size.x);
+					const uint32_t hiz_h = uint32_t(rb_data->hiz_size.y);
+					const uint32_t max_mip = rb_data->hiz_mip_count - 1u;
+
+					// Pass 1: test against previous frame's Hi-Z pyramid.
+					{
+						RID shader = hiz.cull_shader.version_get_shader(hiz.cull_shader_version, HiZ::CULL_MODE_PASS1);
+						thread_local LocalVector<RD::Uniform> uniforms;
+						uniforms.clear();
+						{
+							RD::Uniform u;
+							u.uniform_type = RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE;
+							u.binding = 0;
+							u.append_id(hiz.nearest_sampler);
+							u.append_id(hiz_tex);
+							uniforms.push_back(u);
+						}
+						{
+							RD::Uniform u;
+							u.uniform_type = RD::UNIFORM_TYPE_STORAGE_BUFFER;
+							u.binding = 1;
+							u.append_id(hiz.input_buffer);
+							uniforms.push_back(u);
+						}
+						{
+							RD::Uniform u;
+							u.uniform_type = RD::UNIFORM_TYPE_STORAGE_BUFFER;
+							u.binding = 2;
+							u.append_id(hiz.vis_buffer);
+							uniforms.push_back(u);
+						}
+						{
+							RD::Uniform u;
+							u.uniform_type = RD::UNIFORM_TYPE_STORAGE_BUFFER;
+							u.binding = 3;
+							u.append_id(hiz.indirect_pass1_buffer);
+							uniforms.push_back(u);
+						}
+						{
+							RD::Uniform u;
+							u.uniform_type = RD::UNIFORM_TYPE_STORAGE_BUFFER;
+							u.binding = 4;
+							u.append_id(hiz.counters_buffer);
+							uniforms.push_back(u);
+						}
+						RID us = uniform_set_cache->get_cache_vec(shader, 0, uniforms);
+
+						HizCullPushConstant pc = {};
+						RendererRD::MaterialStorage::store_camera(rb_data->hiz_prev_view_proj, pc.view_proj);
+						pc.draw_count = slot_count;
+						pc.hiz_width = hiz_w;
+						pc.hiz_height = hiz_h;
+						pc.max_mip = max_mip;
+						pc.prev_hiz_valid = 1u;
+
+						RD::ComputeListID cl = rd->compute_list_begin();
+						rd->compute_list_bind_compute_pipeline(cl, hiz.cull_pipelines[HiZ::CULL_MODE_PASS1]);
+						rd->compute_list_bind_uniform_set(cl, us, 0);
+						rd->compute_list_set_push_constant(cl, &pc, sizeof(pc));
+						rd->compute_list_dispatch(cl, (slot_count + 63u) / 64u, 1, 1);
+						rd->compute_list_end();
+					}
+
+					// Depth Pre-Pass Phase 1: draw predicted-visible geometry.
+					{
+						RenderListParameters phase1_params(render_list[RENDER_LIST_OPAQUE].elements.ptr(), render_list[RENDER_LIST_OPAQUE].element_info.ptr(), depth_element_count, reverse_cull, depth_pass_mode, 0, rb_data.is_null(), p_render_data->directional_light_soft_shadows, rp_uniform_set, false, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, base_specialization, !is_reflection_probe, depth_order_ptr, false, false, hiz.indirect_pass1_buffer, hiz.elem_to_slot.ptr());
+						_render_list_with_draw_list(&phase1_params, depth_framebuffer, RD::DrawFlags(needs_pre_resolve ? RD::DRAW_DEFAULT_ALL : RD::DRAW_CLEAR_ALL), depth_pass_clear, 0.0f, 0u, p_render_data->render_region);
+					}
+
+					// Build current-frame conservative Hi-Z pyramid from Phase 1 depth.
+					_hiz_build_pyramid(rb, rb_data, false);
+
+					// Pass 2: re-test occluded draws against current-frame Hi-Z to eliminate 1-frame popping.
+					{
+						RID shader = hiz.cull_shader.version_get_shader(hiz.cull_shader_version, HiZ::CULL_MODE_PASS2);
+						thread_local LocalVector<RD::Uniform> uniforms;
+						uniforms.clear();
+						{
+							RD::Uniform u;
+							u.uniform_type = RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE;
+							u.binding = 0;
+							u.append_id(hiz.nearest_sampler);
+							u.append_id(hiz_tex);
+							uniforms.push_back(u);
+						}
+						{
+							RD::Uniform u;
+							u.uniform_type = RD::UNIFORM_TYPE_STORAGE_BUFFER;
+							u.binding = 1;
+							u.append_id(hiz.input_buffer);
+							uniforms.push_back(u);
+						}
+						{
+							RD::Uniform u;
+							u.uniform_type = RD::UNIFORM_TYPE_STORAGE_BUFFER;
+							u.binding = 2;
+							u.append_id(hiz.vis_buffer);
+							uniforms.push_back(u);
+						}
+						{
+							RD::Uniform u;
+							u.uniform_type = RD::UNIFORM_TYPE_STORAGE_BUFFER;
+							u.binding = 3;
+							u.append_id(hiz.indirect_pass2_buffer);
+							uniforms.push_back(u);
+						}
+						{
+							RD::Uniform u;
+							u.uniform_type = RD::UNIFORM_TYPE_STORAGE_BUFFER;
+							u.binding = 4;
+							u.append_id(hiz.indirect_color_buffer);
+							uniforms.push_back(u);
+						}
+						{
+							RD::Uniform u;
+							u.uniform_type = RD::UNIFORM_TYPE_STORAGE_BUFFER;
+							u.binding = 5;
+							u.append_id(hiz.counters_buffer);
+							uniforms.push_back(u);
+						}
+						RID us = uniform_set_cache->get_cache_vec(shader, 0, uniforms);
+
+						HizCullPushConstant pc = {};
+						RendererRD::MaterialStorage::store_camera(curr_view_proj, pc.view_proj);
+						pc.draw_count = slot_count;
+						pc.hiz_width = hiz_w;
+						pc.hiz_height = hiz_h;
+						pc.max_mip = max_mip;
+						pc.prev_hiz_valid = 1u;
+
+						RD::ComputeListID cl = rd->compute_list_begin();
+						rd->compute_list_bind_compute_pipeline(cl, hiz.cull_pipelines[HiZ::CULL_MODE_PASS2]);
+						rd->compute_list_bind_uniform_set(cl, us, 0);
+						rd->compute_list_set_push_constant(cl, &pc, sizeof(pc));
+						rd->compute_list_dispatch(cl, (slot_count + 63u) / 64u, 1, 1);
+						rd->compute_list_end();
+					}
+
+					// Prepare conditional indirect Hi-Z refresh dimensions (0 workgroups when phase2_visible == 0).
+					if (!hiz.phase2_order.is_empty()) {
+						{
+							RID shader = hiz.cull_shader.version_get_shader(hiz.cull_shader_version, HiZ::CULL_MODE_PREPARE_REFRESH);
+							RD::Uniform u;
+							u.uniform_type = RD::UNIFORM_TYPE_STORAGE_BUFFER;
+							u.binding = 0;
+							u.append_id(hiz.counters_buffer);
+							RID us = uniform_set_cache->get_cache(shader, 0, u);
+
+							HizCullPushConstant pc = {};
+							pc.draw_count = slot_count;
+							pc.hiz_width = hiz_w;
+							pc.hiz_height = hiz_h;
+							pc.max_mip = max_mip;
+
+							RD::ComputeListID cl = rd->compute_list_begin();
+							rd->compute_list_bind_compute_pipeline(cl, hiz.cull_pipelines[HiZ::CULL_MODE_PREPARE_REFRESH]);
+							rd->compute_list_bind_uniform_set(cl, us, 0);
+							rd->compute_list_set_push_constant(cl, &pc, sizeof(pc));
+							rd->compute_list_dispatch(cl, 1, 1, 1);
+							rd->compute_list_end();
+						}
+
+						// Depth Pre-Pass Phase 2: draw newly disoccluded geometry (preserves Phase 1 depth/normals).
+						RenderListParameters phase2_params(render_list[RENDER_LIST_OPAQUE].elements.ptr(), render_list[RENDER_LIST_OPAQUE].element_info.ptr(), hiz.phase2_order.size(), reverse_cull, depth_pass_mode, 0, rb_data.is_null(), p_render_data->directional_light_soft_shadows, rp_uniform_set, false, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, base_specialization, !is_reflection_probe, hiz.phase2_order.ptr(), false, false, hiz.indirect_pass2_buffer, hiz.elem_to_slot.ptr());
+						_render_list_with_draw_list(&phase2_params, depth_framebuffer, RD::DRAW_DEFAULT_ALL, Vector<Color>(), 0.0f, 0u, p_render_data->render_region);
+
+						// Refresh Hi-Z for next frame only if Phase 2 drew anything (GPU indirect dispatch).
+						_hiz_build_pyramid(rb, rb_data, true);
+					}
+
+					hiz_active_this_frame = true;
+				} else {
+					RenderListParameters render_list_params(render_list[RENDER_LIST_OPAQUE].elements.ptr(), render_list[RENDER_LIST_OPAQUE].element_info.ptr(), depth_element_count, reverse_cull, depth_pass_mode, 0, rb_data.is_null(), p_render_data->directional_light_soft_shadows, rp_uniform_set, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, base_specialization, !is_reflection_probe, depth_order_ptr);
+					_render_list_with_draw_list(&render_list_params, depth_framebuffer, RD::DrawFlags(needs_pre_resolve ? RD::DRAW_DEFAULT_ALL : RD::DRAW_CLEAR_ALL), depth_pass_clear, 0.0f, 0u, p_render_data->render_region);
+					_hiz_build_pyramid(rb, rb_data, false);
+				}
+			} else {
+				// First frame / resize / camera cut warmup: full direct depth pre-pass, then seed Hi-Z pyramid.
+				RenderListParameters render_list_params(render_list[RENDER_LIST_OPAQUE].elements.ptr(), render_list[RENDER_LIST_OPAQUE].element_info.ptr(), depth_element_count, reverse_cull, depth_pass_mode, 0, rb_data.is_null(), p_render_data->directional_light_soft_shadows, rp_uniform_set, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, base_specialization, !is_reflection_probe, depth_order_ptr);
+				_render_list_with_draw_list(&render_list_params, depth_framebuffer, RD::DrawFlags(needs_pre_resolve ? RD::DRAW_DEFAULT_ALL : RD::DRAW_CLEAR_ALL), depth_pass_clear, 0.0f, 0u, p_render_data->render_region);
+				_hiz_build_pyramid(rb, rb_data, false);
+			}
+
+			rb_data->hiz_prev_view_proj = curr_view_proj;
+			rb_data->hiz_prev_cam_origin = cam_origin;
+			rb_data->hiz_prev_valid = true;
+		} else {
+			RenderListParameters render_list_params(render_list[RENDER_LIST_OPAQUE].elements.ptr(), render_list[RENDER_LIST_OPAQUE].element_info.ptr(), depth_element_count, reverse_cull, depth_pass_mode, 0, rb_data.is_null(), p_render_data->directional_light_soft_shadows, rp_uniform_set, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, base_specialization, !is_reflection_probe, depth_order_ptr);
+			_render_list_with_draw_list(&render_list_params, depth_framebuffer, RD::DrawFlags(needs_pre_resolve ? RD::DRAW_DEFAULT_ALL : RD::DRAW_CLEAR_ALL), depth_pass_clear, 0.0f, 0u, p_render_data->render_region);
+		}
 
 		RD::get_singleton()->draw_command_end_label();
 
@@ -2688,7 +3150,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 
 			uint32_t opaque_color_pass_flags = using_motion_pass ? (color_pass_flags & ~uint32_t(COLOR_PASS_FLAG_MOTION_VECTORS)) : color_pass_flags;
 			RID opaque_framebuffer = using_motion_pass ? rb_data->get_color_pass_fb(opaque_color_pass_flags) : color_framebuffer;
-			RenderListParameters render_list_params(render_list[RENDER_LIST_OPAQUE].elements.ptr(), render_list[RENDER_LIST_OPAQUE].element_info.ptr(), render_list[RENDER_LIST_OPAQUE].elements.size(), reverse_cull, PASS_MODE_COLOR, opaque_color_pass_flags, rb_data.is_null(), p_render_data->directional_light_soft_shadows, rp_uniform_set, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, opaque_specialization, !is_reflection_probe, nullptr, depth_pre_pass);
+			RenderListParameters render_list_params(render_list[RENDER_LIST_OPAQUE].elements.ptr(), render_list[RENDER_LIST_OPAQUE].element_info.ptr(), render_list[RENDER_LIST_OPAQUE].elements.size(), reverse_cull, PASS_MODE_COLOR, opaque_color_pass_flags, rb_data.is_null(), p_render_data->directional_light_soft_shadows, rp_uniform_set, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, opaque_specialization, !is_reflection_probe, nullptr, depth_pre_pass, false, hiz_active_this_frame ? hiz.indirect_color_buffer : RID(), hiz_active_this_frame ? hiz.elem_to_slot.ptr() : nullptr);
 			_render_list_with_draw_list(&render_list_params, opaque_framebuffer, RD::DrawFlags(load_color ? RD::DRAW_DEFAULT_ALL : RD::DRAW_CLEAR_COLOR_ALL) | (depth_pre_pass ? RD::DRAW_DEFAULT_ALL : RD::DRAW_CLEAR_DEPTH), c, 0.0f, 0u, p_render_data->render_region);
 		}
 
@@ -5648,6 +6110,7 @@ void RenderForwardClustered::_update_shader_quality_settings() {
 	specialization.directional_penumbra_shadow_samples = directional_penumbra_shadow_samples_get();
 	specialization.use_lightmap_bicubic_filter = lightmap_filter_bicubic_get();
 	specialization.fog_use_legacy_blending = fog_use_legacy_blending_get();
+	specialization.use_tiered_shadow_filter = opt_shadow_filter_tier ? 1 : 0;
 	scene_shader.set_default_specialization(specialization);
 
 	base_uniforms_changed(); //also need this
@@ -5663,6 +6126,8 @@ RenderForwardClustered::RenderForwardClustered() {
 	opt_shared_shadow_cull_disabled = _is_p3a_opt_enabled("HAKUREI_RENDER_OPT_SHARED_SHADOW");
 	opt_far_shadow_shared_wind = _is_p3a_opt_enabled("HAKUREI_RENDER_OPT_FAR_SHADOW_WIND");
 	opt_shadow_filter_tier = _is_p3a_opt_enabled("HAKUREI_RENDER_OPT_SHADOW_TIER");
+	opt_hiz_occlusion = _is_p3b_opt_enabled("HAKUREI_RENDER_OPT_HIZ_OCCLUSION", false);
+	opt_static_csm_cache = _is_p3b_opt_enabled("HAKUREI_RENDER_OPT_STATIC_CSM", true);
 
 	/* SCENE SHADER */
 
@@ -5811,6 +6276,38 @@ RenderForwardClustered::RenderForwardClustered() {
 		RD::get_singleton()->compute_list_end();
 	}
 
+	/* Two-Pass GPU Hi-Z Occlusion Culling (opt-in via HAKUREI_RENDER_OPT_HIZ_OCCLUSION=1) */
+	if (opt_hiz_occlusion) {
+		Vector<String> ds_modes;
+		ds_modes.push_back("\n");
+		hiz.downsample_shader.initialize(ds_modes);
+		hiz.downsample_shader_version = hiz.downsample_shader.version_create();
+		hiz.downsample_pipeline = RD::get_singleton()->compute_pipeline_create(hiz.downsample_shader.version_get_shader(hiz.downsample_shader_version, 0));
+
+		Vector<String> cull_modes;
+		cull_modes.push_back("\n#define MODE_PASS1\n");
+		cull_modes.push_back("\n#define MODE_PASS2\n");
+		cull_modes.push_back("\n#define MODE_PREPARE_REFRESH\n");
+		hiz.cull_shader.initialize(cull_modes);
+		hiz.cull_shader_version = hiz.cull_shader.version_create();
+		for (int i = 0; i < HiZ::CULL_MODE_MAX; i++) {
+			hiz.cull_pipelines[i] = RD::get_singleton()->compute_pipeline_create(hiz.cull_shader.version_get_shader(hiz.cull_shader_version, i));
+		}
+
+		RD::SamplerState sampler;
+		sampler.mag_filter = RD::SAMPLER_FILTER_NEAREST;
+		sampler.min_filter = RD::SAMPLER_FILTER_NEAREST;
+		sampler.mip_filter = RD::SAMPLER_FILTER_NEAREST;
+		sampler.repeat_u = RD::SAMPLER_REPEAT_MODE_CLAMP_TO_EDGE;
+		sampler.repeat_v = RD::SAMPLER_REPEAT_MODE_CLAMP_TO_EDGE;
+		sampler.repeat_w = RD::SAMPLER_REPEAT_MODE_CLAMP_TO_EDGE;
+		sampler.min_lod = 0.0f;
+		sampler.max_lod = 16.0f;
+		hiz.nearest_sampler = RD::get_singleton()->sampler_create(sampler);
+
+		hiz.counters_buffer = RD::get_singleton()->storage_buffer_create(sizeof(uint32_t) * (4u + 16u * 4u), {}, RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT);
+	}
+
 	_update_shader_quality_settings();
 	_update_global_pipeline_data_requirements_from_project();
 
@@ -5861,6 +6358,42 @@ RenderForwardClustered::~RenderForwardClustered() {
 	RD::get_singleton()->free_rid(dfg_lut.pipeline);
 	RD::get_singleton()->free_rid(dfg_lut.texture);
 	dfg_lut.shader.version_free(dfg_lut.shader_version);
+
+	if (hiz.downsample_pipeline.is_valid()) {
+		RD::get_singleton()->free_rid(hiz.downsample_pipeline);
+	}
+	if (hiz.downsample_shader_version.is_valid()) {
+		hiz.downsample_shader.version_free(hiz.downsample_shader_version);
+	}
+	for (int i = 0; i < HiZ::CULL_MODE_MAX; i++) {
+		if (hiz.cull_pipelines[i].is_valid()) {
+			RD::get_singleton()->free_rid(hiz.cull_pipelines[i]);
+		}
+	}
+	if (hiz.cull_shader_version.is_valid()) {
+		hiz.cull_shader.version_free(hiz.cull_shader_version);
+	}
+	if (hiz.nearest_sampler.is_valid()) {
+		RD::get_singleton()->free_rid(hiz.nearest_sampler);
+	}
+	if (hiz.input_buffer.is_valid()) {
+		RD::get_singleton()->free_rid(hiz.input_buffer);
+	}
+	if (hiz.vis_buffer.is_valid()) {
+		RD::get_singleton()->free_rid(hiz.vis_buffer);
+	}
+	if (hiz.indirect_pass1_buffer.is_valid()) {
+		RD::get_singleton()->free_rid(hiz.indirect_pass1_buffer);
+	}
+	if (hiz.indirect_pass2_buffer.is_valid()) {
+		RD::get_singleton()->free_rid(hiz.indirect_pass2_buffer);
+	}
+	if (hiz.indirect_color_buffer.is_valid()) {
+		RD::get_singleton()->free_rid(hiz.indirect_color_buffer);
+	}
+	if (hiz.counters_buffer.is_valid()) {
+		RD::get_singleton()->free_rid(hiz.counters_buffer);
+	}
 
 	if (ltc.lut1_texture.is_valid()) {
 		RS::get_singleton()->free_rid(ltc.lut1_texture);

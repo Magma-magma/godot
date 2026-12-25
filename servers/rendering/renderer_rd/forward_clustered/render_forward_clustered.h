@@ -40,6 +40,8 @@
 #include "servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.h"
 #include "servers/rendering/renderer_rd/renderer_scene_render_rd.h"
 #include "servers/rendering/renderer_rd/shaders/forward_clustered/best_fit_normal.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/forward_clustered/hiz_cull.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/forward_clustered/hiz_downsample.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/forward_clustered/integrate_dfg.glsl.gen.h"
 
 #ifdef METAL_ENABLED
@@ -47,6 +49,7 @@
 #endif
 
 #define RB_SCOPE_FORWARD_CLUSTERED SNAME("forward_clustered")
+#define RB_SCOPE_HIZ SNAME("forward_clustered_hiz")
 
 #define RB_TEX_SPECULAR SNAME("specular")
 #define RB_TEX_SPECULAR_MSAA SNAME("specular_msaa")
@@ -54,6 +57,7 @@
 #define RB_TEX_NORMAL_ROUGHNESS_MSAA SNAME("normal_roughness_msaa")
 #define RB_TEX_VOXEL_GI SNAME("voxel_gi")
 #define RB_TEX_VOXEL_GI_MSAA SNAME("voxel_gi_msaa")
+#define RB_TEX_HIZ SNAME("hiz")
 
 namespace RendererSceneRenderImplementation {
 
@@ -144,6 +148,17 @@ public:
 		RID get_voxelgi(uint32_t p_layer) { return render_buffers->get_texture_slice(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_VOXEL_GI, p_layer, 0); }
 		RID get_voxelgi_msaa(uint32_t p_layer) { return render_buffers->get_texture_slice(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_VOXEL_GI_MSAA, p_layer, 0); }
 
+		Projection hiz_prev_view_proj;
+		Vector3 hiz_prev_cam_origin;
+		Size2i hiz_size;
+		uint32_t hiz_mip_count = 0;
+		bool hiz_prev_valid = false;
+
+		bool ensure_hiz();
+		bool has_hiz() const { return render_buffers && render_buffers->has_texture(RB_SCOPE_HIZ, RB_TEX_HIZ); }
+		RID get_hiz() const { return render_buffers->get_texture(RB_SCOPE_HIZ, RB_TEX_HIZ); }
+		RID get_hiz_mip(uint32_t p_mip) { return render_buffers->get_texture_slice(RB_SCOPE_HIZ, RB_TEX_HIZ, 0, p_mip); }
+
 		void ensure_fsr2(RendererRD::FSR2Effect *p_effect);
 		RendererRD::FSR2Context *get_fsr2_context() const { return fsr2_context; }
 
@@ -199,6 +214,71 @@ private:
 		RID lut2_texture;
 	} ltc;
 
+	struct HizDrawInput {
+		float aabb_min[3];
+		uint32_t count;
+		float aabb_max[3];
+		uint32_t instance_count;
+		uint32_t flags;
+		uint32_t pad0;
+		uint32_t pad1;
+		uint32_t pad2;
+	};
+	static_assert(sizeof(HizDrawInput) == 48);
+
+	struct HizDownsamplePushConstant {
+		int32_t src_size[2];
+		int32_t dst_size[2];
+	};
+	static_assert(sizeof(HizDownsamplePushConstant) == 16);
+
+	struct HizCullPushConstant {
+		float view_proj[16];
+		uint32_t draw_count;
+		uint32_t hiz_width;
+		uint32_t hiz_height;
+		uint32_t max_mip;
+		uint32_t prev_hiz_valid;
+		uint32_t pad0;
+		uint32_t pad1;
+		uint32_t pad2;
+	};
+	static_assert(sizeof(HizCullPushConstant) == 96);
+
+	struct HiZ {
+		enum CullMode {
+			CULL_MODE_PASS1 = 0,
+			CULL_MODE_PASS2 = 1,
+			CULL_MODE_PREPARE_REFRESH = 2,
+			CULL_MODE_MAX = 3,
+		};
+
+		HizDownsampleShaderRD downsample_shader;
+		RID downsample_shader_version;
+		RID downsample_pipeline;
+
+		HizCullShaderRD cull_shader;
+		RID cull_shader_version;
+		RID cull_pipelines[CULL_MODE_MAX];
+
+		RID nearest_sampler;
+
+		RID input_buffer;
+		RID vis_buffer;
+		RID indirect_pass1_buffer;
+		RID indirect_pass2_buffer;
+		RID indirect_color_buffer;
+		RID counters_buffer;
+		uint32_t buffer_capacity = 0;
+
+		LocalVector<HizDrawInput> cpu_inputs;
+		LocalVector<uint32_t> elem_to_slot;
+		LocalVector<uint32_t> phase2_order;
+	} hiz;
+
+	void _hiz_ensure_buffers(uint32_t p_slot_count);
+	void _hiz_build_pyramid(Ref<RenderSceneBuffersRD> p_rb, Ref<RenderBufferDataForwardClustered> p_rb_data, bool p_indirect_refresh);
+
 	enum PassMode {
 		PASS_MODE_COLOR,
 		PASS_MODE_SHADOW,
@@ -244,8 +324,10 @@ private:
 		const uint32_t *element_order = nullptr;
 		bool has_depth_prepass = false;
 		bool far_shadow_pass = false;
+		RID hiz_indirect_buffer;
+		const uint32_t *hiz_slots = nullptr;
 
-		RenderListParameters(GeometryInstanceSurfaceDataCache **p_elements, RenderElementInfo *p_element_info, int p_element_count, bool p_reverse_cull, PassMode p_pass_mode, uint32_t p_color_pass_flags, bool p_no_gi, bool p_use_directional_soft_shadows, RID p_render_pass_uniform_set, bool p_force_wireframe = false, const Vector2 &p_uv_offset = Vector2(), float p_lod_distance_multiplier = 0.0, float p_screen_mesh_lod_threshold = 0.0, uint32_t p_view_count = 1, uint32_t p_element_offset = 0, SceneShaderForwardClustered::ShaderSpecialization p_base_specialization = {}, bool p_use_material_feedback = false, const uint32_t *p_element_order = nullptr, bool p_has_depth_prepass = false, bool p_far_shadow_pass = false) {
+		RenderListParameters(GeometryInstanceSurfaceDataCache **p_elements, RenderElementInfo *p_element_info, int p_element_count, bool p_reverse_cull, PassMode p_pass_mode, uint32_t p_color_pass_flags, bool p_no_gi, bool p_use_directional_soft_shadows, RID p_render_pass_uniform_set, bool p_force_wireframe = false, const Vector2 &p_uv_offset = Vector2(), float p_lod_distance_multiplier = 0.0, float p_screen_mesh_lod_threshold = 0.0, uint32_t p_view_count = 1, uint32_t p_element_offset = 0, SceneShaderForwardClustered::ShaderSpecialization p_base_specialization = {}, bool p_use_material_feedback = false, const uint32_t *p_element_order = nullptr, bool p_has_depth_prepass = false, bool p_far_shadow_pass = false, RID p_hiz_indirect_buffer = RID(), const uint32_t *p_hiz_slots = nullptr) {
 			elements = p_elements;
 			element_info = p_element_info;
 			element_count = p_element_count;
@@ -266,6 +348,8 @@ private:
 			element_order = p_element_order;
 			has_depth_prepass = p_has_depth_prepass;
 			far_shadow_pass = p_far_shadow_pass;
+			hiz_indirect_buffer = p_hiz_indirect_buffer;
+			hiz_slots = p_hiz_slots;
 		}
 	};
 
@@ -824,6 +908,8 @@ private:
 	bool opt_shared_shadow_cull_disabled = false;
 	bool opt_far_shadow_shared_wind = false;
 	bool opt_shadow_filter_tier = false;
+	bool opt_hiz_occlusion = false;
+	bool opt_static_csm_cache = false;
 	LocalVector<uint32_t> depth_prepass_order;
 	DirectionalCascadeCache directional_cascade_cache[4];
 	uint64_t directional_shadow_cache_frame = 0;
