@@ -80,6 +80,7 @@ private:
 			uint64_t format = 0;
 
 			uint32_t vertex_count = 0;
+			uint32_t vertex_revision = 0;
 			RID vertex_buffer;
 			uint32_t vertex_buffer_size = 0;
 
@@ -125,6 +126,7 @@ private:
 
 			LOD *lods = nullptr;
 			uint32_t lod_count = 0;
+			bool auto_shadow_lod = false;
 
 			AABB aabb;
 
@@ -477,6 +479,14 @@ public:
 		return s->lod_count > 0;
 	}
 
+	_FORCE_INLINE_ uint32_t mesh_surface_simplified_shadow_count(void *p_surface, float p_model_scale, float p_texel_size) const {
+		const Mesh::Surface *s = static_cast<const Mesh::Surface *>(p_surface);
+		if (s->auto_shadow_lod && s->lods[0].edge_length * p_model_scale <= p_texel_size * 0.5f) {
+			return s->lods[0].index_count;
+		}
+		return 0;
+	}
+
 	_FORCE_INLINE_ uint32_t mesh_surface_get_vertices_drawn_count(void *p_surface) const {
 		Mesh::Surface *s = reinterpret_cast<Mesh::Surface *>(p_surface);
 		return s->index_count ? s->index_count : s->vertex_count;
@@ -490,6 +500,12 @@ public:
 	_FORCE_INLINE_ uint64_t mesh_surface_get_format(void *p_surface) {
 		Mesh::Surface *s = reinterpret_cast<Mesh::Surface *>(p_surface);
 		return s->format;
+	}
+
+	_FORCE_INLINE_ RID mesh_surface_get_vertex_revision(void *p_surface, uint32_t &r_revision) const {
+		const Mesh::Surface *s = static_cast<const Mesh::Surface *>(p_surface);
+		r_revision = s->vertex_revision;
+		return s->vertex_buffer;
 	}
 
 	_FORCE_INLINE_ Vector4 mesh_surface_get_uv_scale(void *p_surface) {

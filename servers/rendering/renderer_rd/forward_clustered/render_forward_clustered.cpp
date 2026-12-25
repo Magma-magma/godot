@@ -1084,7 +1084,7 @@ _FORCE_INLINE_ static uint32_t _indices_to_primitives(RSE::PrimitiveType p_primi
 	static const uint32_t subtractor[RSE::PRIMITIVE_MAX] = { 0, 0, 1, 0, 2 };
 	return (p_indices - subtractor[p_primitive]) / divisor[p_primitive];
 }
-void RenderForwardClustered::_fill_render_list(RenderListType p_render_list, const RenderDataRD *p_render_data, PassMode p_pass_mode, bool p_using_sdfgi, bool p_using_opaque_gi, bool p_using_motion_pass, bool p_append, bool p_fill_motion_list) {
+void RenderForwardClustered::_fill_render_list(RenderListType p_render_list, const RenderDataRD *p_render_data, PassMode p_pass_mode, bool p_using_sdfgi, bool p_using_opaque_gi, bool p_using_motion_pass, bool p_append, bool p_fill_motion_list, float p_shadow_texel_size) {
 	RendererRD::MeshStorage *mesh_storage = RendererRD::MeshStorage::get_singleton();
 	uint64_t frame = RSG::rasterizer->get_frame_number();
 
@@ -1286,10 +1286,15 @@ void RenderForwardClustered::_fill_render_list(RenderListType p_render_list, con
 					}
 				}
 			} else {
-				surf->sort.lod_index = 0;
+				uint32_t simplified = 0;
+				if (p_shadow_texel_size > 0.0f && (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_USES_SHARED_SHADOW_MATERIAL) &&
+						surf->surface_shadow != surf->surface && inst->data->base_type == RSE::INSTANCE_MESH && inst->mesh_instance.is_null()) {
+					simplified = mesh_storage->mesh_surface_simplified_shadow_count(surf->surface_shadow, inst->lod_model_scale, p_shadow_texel_size);
+				}
+				surf->sort.lod_index = simplified ? 1 : 0;
 				if (p_render_data->render_info) {
 					// This does not include primitives rendered via indirect draw calls.
-					uint32_t to_draw = mesh_storage->mesh_surface_get_vertices_drawn_count(surf->surface);
+					uint32_t to_draw = simplified ? simplified : mesh_storage->mesh_surface_get_vertices_drawn_count(surf->surface);
 					to_draw = _indices_to_primitives(surf->primitive, to_draw);
 					to_draw *= inst->instance_count;
 					if (p_render_list == RENDER_LIST_OPAQUE) { //opaque
@@ -1801,6 +1806,9 @@ void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, boo
 			// Open the pass for directional shadows.
 			light_storage->update_directional_shadow_atlas();
 			const uint32_t dir_count = p_render_data->directional_shadows.size();
+			if (opt_shadow_layers && dir_count != 2 && !p_render_data->reflection_probe.is_valid()) {
+				_free_shadow_layers();
+			}
 			if (opt_shadow_far_cache && !p_render_data->reflection_probe.is_valid() && dir_count == 4) {
 				RID dir_light = p_render_data->render_shadows[p_render_data->directional_shadows[0]].light;
 				RID dir_base = light_storage->light_instance_get_base_light(dir_light);
@@ -3743,8 +3751,39 @@ void RenderForwardClustered::_render_shadow_pass(RID p_light, RID p_shadow_atlas
 		}
 
 	} else {
-		//render shadow
+		const bool use_layers = opt_shadow_layers && light_storage->light_get_type(base) == RSE::LIGHT_DIRECTIONAL &&
+				light_storage->light_directional_get_shadow_mode(base) == RSE::LIGHT_DIRECTIONAL_SHADOW_PARALLEL_2_SPLITS &&
+				atlas_rect.size.width == light_storage->directional_shadow_get_size() && p_pass >= 0 && p_pass < 2 &&
+				get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_DISABLED;
+		if (use_layers) {
+			auto &layer = static_shadow_layers[p_pass];
+			if (layer.atlas_fb != render_fb && layer.depth.is_valid()) {
+				RD::get_singleton()->free_rid(layer.depth);
+				layer.depth = RID();
+			}
+			const uint64_t version = light_storage->light_get_version(base);
+			const bool same_light = layer.atlas_fb == render_fb && layer.light == p_light && layer.light_version == version;
+			layer.same_view = same_light && layer.transform == light_transform && layer.projection == light_projection;
+			if (opt_shadow_hold && same_light && !layer.same_view && layer.within_half_texel(light_transform, light_projection, atlas_rect.size)) {
+				// Render dynamic casters and sample shadows with the same matrix as the cached depth.
+				layer.same_view = true;
+				light_transform = layer.transform;
+				light_projection = layer.projection;
+				light_storage->light_instance_set_shadow_transform(p_light, light_projection, light_transform,
+						light_storage->light_instance_get_shadow_range(p_light, p_pass), light_storage->light_instance_get_directional_shadow_split(p_light, p_pass), p_pass,
+						light_storage->light_instance_get_directional_shadow_texel_size(p_light, p_pass), light_storage->light_instance_get_shadow_bias_scale(p_light, p_pass),
+						light_transform.basis.get_column(2).dot(light_transform.origin - p_main_cam_transform.origin), light_storage->light_instance_get_shadow_uv_scale(p_light, p_pass));
+			}
+			layer.light = p_light;
+			layer.light_version = version;
+			layer.atlas_fb = render_fb;
+			layer.transform = light_transform;
+			layer.projection = light_projection;
+		}
 		_render_shadow_append(render_fb, p_instances, light_projection, light_transform, zfar, 0, 0, reverse_cull_face, using_dual_paraboloid, using_dual_paraboloid_flip, use_pancake, p_lod_distance_multiplier, p_screen_mesh_lod_threshold, atlas_rect, flip_y, p_clear_region, p_open_pass, p_close_pass, p_render_info, p_viewport_size, p_main_cam_transform, far_shadow_pass);
+		if (use_layers) {
+			scene_state.shadow_passes[scene_state.shadow_passes.size() - 1].static_layer = p_pass;
+		}
 	}
 }
 
@@ -3799,7 +3838,11 @@ void RenderForwardClustered::_render_shadow_append(RID p_framebuffer, const Page
 	PassMode pass_mode = p_use_dp ? PASS_MODE_SHADOW_DP : PASS_MODE_SHADOW;
 
 	uint32_t render_list_from = render_list[RENDER_LIST_SECONDARY].elements.size();
-	_fill_render_list(RENDER_LIST_SECONDARY, &render_data, pass_mode, false, false, false, true);
+	float shadow_texel_size = 0.0f;
+	if (!p_use_dp && p_projection.is_orthogonal() && scene_data.screen_mesh_lod_threshold > 0.0f && viewport_size.width > 0 && viewport_size.height > 0) {
+		shadow_texel_size = 2.0f / MAX(Math::abs(p_projection.columns[0][0]) * viewport_size.width, Math::abs(p_projection.columns[1][1]) * viewport_size.height);
+	}
+	_fill_render_list(RENDER_LIST_SECONDARY, &render_data, pass_mode, false, false, false, true, false, shadow_texel_size);
 	uint32_t render_list_size = render_list[RENDER_LIST_SECONDARY].elements.size() - render_list_from;
 	render_list[RENDER_LIST_SECONDARY].sort_by_key_range(render_list_from, render_list_size);
 	_fill_instance_data(RENDER_LIST_SECONDARY, p_render_info ? p_render_info->info[RSE::VIEWPORT_RENDER_INFO_TYPE_SHADOW] : (int *)nullptr, render_list_from, render_list_size, false);
@@ -3856,7 +3899,9 @@ void RenderForwardClustered::_render_shadow_end() {
 
 	for (SceneState::ShadowPass &shadow_pass : scene_state.shadow_passes) {
 		RenderListParameters render_list_parameters(render_list[RENDER_LIST_SECONDARY].elements.ptr() + shadow_pass.element_from, render_list[RENDER_LIST_SECONDARY].element_info.ptr() + shadow_pass.element_from, shadow_pass.element_count, shadow_pass.flip_cull, shadow_pass.pass_mode, 0, true, false, shadow_pass.rp_uniform_set, false, Vector2(), shadow_pass.lod_distance_multiplier, shadow_pass.screen_mesh_lod_threshold, 1, shadow_pass.element_from, {}, false, nullptr, false, shadow_pass.far_shadow_pass);
-		_render_list_with_draw_list(&render_list_parameters, shadow_pass.framebuffer, shadow_pass.clear_depth ? RD::DRAW_CLEAR_DEPTH : RD::DRAW_DEFAULT_ALL, Vector<Color>(), 0.0f, 0, shadow_pass.rect);
+		if (shadow_pass.static_layer < 0 || !_render_shadow_layer(shadow_pass, render_list_parameters)) {
+			_render_list_with_draw_list(&render_list_parameters, shadow_pass.framebuffer, shadow_pass.clear_depth ? RD::DRAW_CLEAR_DEPTH : RD::DRAW_DEFAULT_ALL, Vector<Color>(), 0.0f, 0, shadow_pass.rect);
+		}
 	}
 
 	RD::get_singleton()->draw_command_end_label();
@@ -6139,6 +6184,9 @@ RenderForwardClustered::RenderForwardClustered() {
 	opt_shadow_filter_tier = _is_p3a_opt_enabled("HAKUREI_RENDER_OPT_SHADOW_TIER");
 	opt_hiz_occlusion = _is_p3b_opt_enabled("HAKUREI_RENDER_OPT_HIZ_OCCLUSION", false);
 	opt_static_csm_cache = _is_p3b_opt_enabled("HAKUREI_RENDER_OPT_STATIC_CSM", true);
+	opt_shadow_layers = _is_p3b_opt_enabled("HAKUREI_RENDER_OPT_SHADOW_LAYERS", false);
+	opt_shadow_hold = _is_p3b_opt_enabled("HAKUREI_RENDER_OPT_SHADOW_HOLD", false);
+	trace_shadow_layers = _is_p3b_opt_enabled("HAKUREI_RENDER_TRACE_SHADOW_LAYERS", false);
 
 	gpu_hardware_tier = RD::get_singleton() ? RD::get_singleton()->get_gpu_hardware_tier() : int(RD::GPU_TIER_HIGH);
 	if (gpu_hardware_tier <= int(RD::GPU_TIER_LOW)) {
@@ -6359,6 +6407,7 @@ RenderForwardClustered::RenderForwardClustered() {
 }
 
 RenderForwardClustered::~RenderForwardClustered() {
+	_free_shadow_layers();
 	if (ss_effects != nullptr) {
 		memdelete(ss_effects);
 		ss_effects = nullptr;

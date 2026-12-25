@@ -544,6 +544,7 @@ private:
 			bool clear_depth;
 			bool flip_cull;
 			bool far_shadow_pass = false;
+			int8_t static_layer = -1;
 
 			uint32_t uniform_buffer_index;
 		};
@@ -586,7 +587,7 @@ private:
 	void _render_list_with_draw_list(RenderListParameters *p_params, RID p_framebuffer, BitField<RD::DrawFlags> p_draw_flags = RD::DRAW_DEFAULT_ALL, const Vector<Color> &p_clear_color_values = Vector<Color>(), float p_clear_depth_value = 0.0, uint32_t p_clear_stencil_value = 0, const Rect2 &p_region = Rect2());
 
 	void _fill_instance_data(RenderListType p_render_list, int *p_render_info = nullptr, uint32_t p_offset = 0, int32_t p_max_elements = -1, bool p_update_buffer = true);
-	void _fill_render_list(RenderListType p_render_list, const RenderDataRD *p_render_data, PassMode p_pass_mode, bool p_using_sdfgi = false, bool p_using_opaque_gi = false, bool p_using_motion_pass = false, bool p_append = false, bool p_fill_motion_list = false);
+	void _fill_render_list(RenderListType p_render_list, const RenderDataRD *p_render_data, PassMode p_pass_mode, bool p_using_sdfgi = false, bool p_using_opaque_gi = false, bool p_using_motion_pass = false, bool p_append = false, bool p_fill_motion_list = false, float p_shadow_texel_size = 0.0f);
 
 	HashMap<Size2i, RID> sdfgi_framebuffer_size_cache;
 
@@ -881,6 +882,45 @@ private:
 	void _update_volumetric_fog(Ref<RenderSceneBuffersRD> p_render_buffers, RID p_environment, const Projection &p_cam_projection, const Transform3D &p_cam_transform, const Transform3D &p_prev_cam_inv_transform, RID p_shadow_atlas, int p_directional_light_count, bool p_use_directional_shadows, int p_positional_light_count, int p_voxel_gi_count, const PagedArray<RID> &p_fog_volumes);
 
 	/* Render shadows */
+
+	struct StaticShadowCaster {
+		uintptr_t surface = 0;
+		Transform3D transform;
+		RID vertices;
+		uint32_t vertex_revision = 0;
+		uint32_t lod_cull = 0;
+
+		bool operator<(const StaticShadowCaster &p_other) const { return surface < p_other.surface; }
+		bool operator==(const StaticShadowCaster &p_other) const {
+			return surface == p_other.surface && vertices == p_other.vertices && vertex_revision == p_other.vertex_revision &&
+					lod_cull == p_other.lod_cull && transform == p_other.transform;
+		}
+	};
+
+	struct StaticShadowLayer {
+		RID depth;
+		RID atlas_fb;
+		RID light;
+		uint64_t light_version = 0;
+		Transform3D transform;
+		Projection projection;
+		LocalVector<StaticShadowCaster> casters;
+		bool same_view = false;
+		bool valid = false;
+		uint32_t hits = 0;
+		uint32_t frames = 0;
+		uint32_t unchanged = 0;
+		bool within_half_texel(const Transform3D &p_transform, const Projection &p_projection, const Size2i &p_size) const;
+	};
+	StaticShadowLayer static_shadow_layers[2];
+	LocalVector<StaticShadowCaster> shadow_casters;
+	LocalVector<uint32_t> shadow_static_draws;
+	LocalVector<uint32_t> shadow_dynamic_draws;
+	bool opt_shadow_layers = false;
+	bool opt_shadow_hold = false;
+	bool trace_shadow_layers = false;
+	bool _render_shadow_layer(const SceneState::ShadowPass &p_pass, RenderListParameters &p_params);
+	void _free_shadow_layers();
 
 	struct DirectionalCascadeCache {
 		bool valid = false;
