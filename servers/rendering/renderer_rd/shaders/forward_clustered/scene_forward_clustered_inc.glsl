@@ -182,6 +182,18 @@ bool sc_fast_depth_normals() {
 	return ((sc_packed_1() >> 14) & 1U) != 0;
 }
 
+bool sc_skip_alpha_discard() {
+	return ((sc_packed_1() >> 15) & 1U) != 0;
+}
+
+bool sc_fast_depth_skip_fragment() {
+	return ((sc_packed_1() >> 16) & 1U) != 0;
+}
+
+bool sc_use_tiered_shadow_filter() {
+	return ((sc_packed_1() >> 17) & 1U) != 0;
+}
+
 float sc_luminance_multiplier() {
 	// Not used in clustered renderer but we share some code with the mobile renderer that requires this.
 	return 1.0;
