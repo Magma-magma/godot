@@ -901,6 +901,9 @@ private:
 	};
 
 	bool opt_fast_depth_normals = false;
+	bool opt_selective_depth = false;
+	bool opt_local_shadow_variants = false;
+	bool opt_filter_faint_lights = false;
 	bool opt_shadow_lod_bias = false;
 	bool opt_shadow_far_cache = false;
 	bool opt_early_z_alpha_color = false;

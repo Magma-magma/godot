@@ -4,6 +4,37 @@
 
 #include "area_lights_inc.glsl"
 
+// The clustered renderer packs three per-view bits for each shadow capability.
+// The mobile renderer continues to decide from individual light records.
+bool sc_local_shadow(uint type_index) {
+#ifdef USING_MOBILE_RENDERER
+	return true;
+#else
+	return ((sc_packed_1() >> (18u + type_index)) & 1u) == 0u;
+#endif
+}
+
+bool sc_local_pcss(uint type_index) {
+#ifdef USING_MOBILE_RENDERER
+	return sc_use_light_soft_shadows();
+#else
+	return sc_use_light_soft_shadows() && ((sc_packed_1() >> (21u + type_index)) & 1u) == 0u;
+#endif
+}
+
+// Optional low-energy cutoff. Keep the full lobe on glossy and metallic receivers.
+bool filter_faint_light(vec3 color, float attenuation, half roughness, half metallic) {
+#if defined(USING_MOBILE_RENDERER) || defined(LIGHT_BACKLIGHT_USED) || defined(LIGHT_TRANSMITTANCE_USED) || defined(LIGHT_RIM_USED) || defined(LIGHT_CLEARCOAT_USED) || defined(USE_SHADOW_TO_OPACITY)
+	return false;
+#else
+	if (((sc_packed_1() >> 24u) & 1u) == 0u) {
+		return false;
+	}
+	vec3 energy = abs(color) * attenuation;
+	return roughness >= half(0.55) && metallic < half(0.1) && max(max(energy.x, energy.y), energy.z) < 0.002;
+#endif
+}
+
 // This annotation macro must be placed before any loops that rely on specialization constants as their upper bound.
 // Drivers may choose to unroll these loops based on the possible range of the value that can be deduced from the
 // spec constant, which can lead to their code generation taking a much longer time than desired.
@@ -488,7 +519,7 @@ void light_process_omni(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 	float light_length = length(light_rel_vec);
 	half omni_attenuation = get_omni_attenuation(light_length, omni_lights.data[idx].inv_radius, omni_lights.data[idx].attenuation);
 #if !defined(LIGHT_TRANSMITTANCE_USED) && !defined(LIGHT_RIM_USED)
-	if (omni_attenuation <= HALF_FLT_MIN) {
+	if (omni_attenuation <= HALF_FLT_MIN || filter_faint_light(omni_lights.data[idx].color, float(omni_attenuation), roughness, metallic)) {
 		return;
 	}
 #endif
@@ -516,7 +547,7 @@ void light_process_omni(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 	half shadow = half(1.0);
 #ifndef SHADOWS_DISABLED
 	// Omni light shadow.
-	if (omni_attenuation > HALF_FLT_MIN && omni_lights.data[idx].shadow_opacity > 0.001) {
+	if (sc_local_shadow(0u) && omni_attenuation > HALF_FLT_MIN && omni_lights.data[idx].shadow_opacity > 0.001) {
 		// there is a shadowmap
 		vec2 texel_size = scene_data_block.data.shadow_atlas_pixel_size;
 		vec4 base_uv_rect = omni_lights.data[idx].atlas_rect;
@@ -534,7 +565,7 @@ void light_process_omni(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 		vec3 local_normal = normalize(mat3(omni_lights.data[idx].shadow_matrix) * vec3(normal));
 		vec3 normal_bias = local_normal * omni_lights.data[idx].shadow_normal_bias * (1.0 - abs(dot(local_normal, shadow_dir)));
 
-		if (sc_use_light_soft_shadows() && omni_lights.data[idx].soft_shadow_size > 0.0) {
+		if (sc_local_pcss(0u) && omni_lights.data[idx].soft_shadow_size > 0.0) {
 			//soft shadow
 
 			//find blocker
@@ -837,7 +868,7 @@ void light_process_spot(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 	float spot_rim = max(1e-4, (1.0 - scos) / (1.0 - cone_angle));
 	spot_attenuation *= half(1.0 - pow(spot_rim, spot_lights.data[idx].cone_attenuation));
 #if !defined(LIGHT_TRANSMITTANCE_USED) && !defined(LIGHT_RIM_USED)
-	if (spot_attenuation <= HALF_FLT_MIN) {
+	if (spot_attenuation <= HALF_FLT_MIN || filter_faint_light(spot_lights.data[idx].color, float(spot_attenuation), roughness, metallic)) {
 		return;
 	}
 #endif
@@ -865,7 +896,7 @@ void light_process_spot(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 	half shadow = half(1.0);
 #ifndef SHADOWS_DISABLED
 	// Spot light shadow.
-	if (spot_attenuation > HALF_FLT_MIN && spot_lights.data[idx].shadow_opacity > 0.001) {
+	if (sc_local_shadow(1u) && spot_attenuation > HALF_FLT_MIN && spot_lights.data[idx].shadow_opacity > 0.001) {
 		vec3 normal_bias = vec3(normal) * light_length * spot_lights.data[idx].shadow_normal_bias * (1.0 - abs(dot(normal, light_rel_vec_norm)));
 
 		//there is a shadowmap
@@ -875,7 +906,7 @@ void light_process_spot(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 		splane.z += spot_lights.data[idx].shadow_bias;
 		splane /= splane.w;
 
-		if (sc_use_light_soft_shadows() && spot_lights.data[idx].soft_shadow_size > 0.0) {
+		if (sc_local_pcss(1u) && spot_lights.data[idx].soft_shadow_size > 0.0) {
 			//soft shadow
 
 			//find blocker
@@ -1082,7 +1113,8 @@ void light_process_area(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 	half light_attenuation_raw = saturateHalf(get_omni_attenuation(light_length, area_lights.data[idx].inv_radius, area_lights.data[idx].attenuation));
 	half light_attenuation_ltc = saturateHalf(light_attenuation_raw * light_length * light_length); // solid angle already decreases by inverse square, so attenuation power is 2.0 by default -> subtract 2.0
 #if !defined(LIGHT_TRANSMITTANCE_USED) && !defined(LIGHT_RIM_USED)
-	if (light_attenuation_raw <= HALF_FLT_MIN && light_attenuation_ltc <= HALF_FLT_MIN) {
+	if ((light_attenuation_raw <= HALF_FLT_MIN && light_attenuation_ltc <= HALF_FLT_MIN) ||
+			filter_faint_light(area_lights.data[idx].color, float(light_attenuation_raw) * float(a_len) * float(b_len), roughness, metallic)) {
 		return;
 	}
 #endif
@@ -1095,7 +1127,7 @@ void light_process_area(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 
 #ifndef SHADOWS_DISABLED
 	// Area light shadow.
-	if (light_attenuation_raw > HALF_FLT_MIN && area_lights.data[idx].shadow_opacity > 0.001) {
+	if (sc_local_shadow(2u) && light_attenuation_raw > HALF_FLT_MIN && area_lights.data[idx].shadow_opacity > 0.001) {
 		// there is a shadowmap
 		vec2 texel_size = scene_data_block.data.shadow_atlas_pixel_size;
 		vec4 base_uv_rect = area_lights.data[idx].atlas_rect;
@@ -1112,7 +1144,7 @@ void light_process_area(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 
 		float inv_center_range = area_lights.data[idx].cone_attenuation;
 
-		if (sc_use_light_soft_shadows() && area_lights.data[idx].soft_shadow_size > 0.0) {
+		if (sc_local_pcss(2u) && area_lights.data[idx].soft_shadow_size > 0.0) {
 			//soft shadow
 
 			//find blocker

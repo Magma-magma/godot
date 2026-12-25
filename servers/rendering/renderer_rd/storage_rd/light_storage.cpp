@@ -738,6 +738,8 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 	omni_light_count = 0;
 	spot_light_count = 0;
 	area_light_count = 0;
+	local_shadow_types = 0;
+	local_pcss_types = 0;
 	uint32_t directional_contact_shadows_count = 0;
 
 	r_directional_light_soft_shadows = false;
@@ -1252,6 +1254,16 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 			}
 		} else {
 			light_data.shadow_opacity = 0.0;
+		}
+
+		// Use the final range, atlas residency and fade result that is sent to the shader.
+		// Bits 0..2 match the omni, spot and area light loops in Forward+.
+		if (light_data.shadow_opacity > 0.001f) {
+			const uint32_t type_bit = 1u << (type - RSE::LIGHT_OMNI);
+			local_shadow_types |= type_bit;
+			if (light_data.soft_shadow_size > 0.0f) {
+				local_pcss_types |= type_bit;
+			}
 		}
 
 		light_instance->cull_mask = light->cull_mask;
