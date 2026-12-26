@@ -322,7 +322,7 @@ private:
 	struct InstanceCull {
 		bool enabled = false;
 		bool use_shadows = false;
-		bool use_lod = true;
+		bool use_lod = false;
 		bool trace = false;
 		InstanceCullShaderRD shader;
 		RID version;
@@ -337,7 +337,7 @@ private:
 
 	void _queue_instance_culling(const RenderDataRD *p_render_data, const Size2i &p_size, uint32_t p_from, uint32_t p_count, bool p_far = false, bool p_pancake = false);
 	void _dispatch_instance_culling(InstanceCullBatch &p_batch, bool p_shadow);
-	void _free_instance_culling();
+	void _free_instance_cull_buffers();
 
 	void _hiz_ensure_buffers(uint32_t p_slot_count);
 	void _hiz_build_pyramid(Ref<RenderSceneBuffersRD> p_rb, Ref<RenderBufferDataForwardClustered> p_rb_data, bool p_indirect_refresh);

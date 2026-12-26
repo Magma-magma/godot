@@ -13,7 +13,7 @@ struct Job {
 	vec4 row_y;
 	vec4 row_z;
 	vec4 center_margin;
-	vec4 extent;
+	vec4 extent; // local half-extents, camera billboard cutoff in meters
 	uvec4 source; // first vec4, stride in vec4s, count, optional card data offset
 	uvec4 draws; // first instance, first command, level count, first index count
 	vec4 lod_distances;
@@ -72,7 +72,7 @@ void main() {
 		}
 		if (job.source.w != 0u) {
 			vec3 card = sources.data[base + job.source.w].xyz;
-			float end_m = min(card.y, 224.0);
+			float end_m = min(card.y, job.extent.w);
 			float start_m = min(card.x * params.eye_focal.w, end_m / (1.0 + card.z));
 			if (distance(root, params.eye_focal.xyz) >= min(end_m, start_m * (1.0 + card.z)) + 0.01) {
 				continue;

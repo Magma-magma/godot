@@ -65,6 +65,18 @@ void RenderForwardClustered::_queue_instance_culling(const RenderDataRD *p_rende
 		}
 	}
 	RD *rd = RD::get_singleton();
+	// Only projects opting a MultiMesh into culling need this pipeline.
+	if (instance_cull.version.is_null()) {
+		Vector<String> modes;
+		modes.push_back("\n");
+		instance_cull.shader.initialize(modes);
+		instance_cull.version = instance_cull.shader.version_create();
+		instance_cull.pipeline = rd->compute_pipeline_create(instance_cull.shader.version_get_shader(instance_cull.version, 0));
+		if (instance_cull.pipeline.is_null()) {
+			instance_cull.enabled = false;
+			ERR_FAIL_MSG("Cannot create the MultiMesh culling pipeline. Using regular draws.");
+		}
+	}
 	RendererRD::MeshStorage *meshes = RendererRD::MeshStorage::get_singleton();
 	constexpr uint32_t source_limit = 4 * 1024 * 1024;
 	constexpr uint32_t max_vectors = (64 * 1024 * 1024) / 16;
@@ -114,6 +126,7 @@ void RenderForwardClustered::_queue_instance_culling(const RenderDataRD *p_rende
 			job.extent[j] = box.size[j] * 0.5f;
 		}
 		job.center_margin[3] = source.margin;
+		job.extent[3] = source.card_limit;
 		job.source_offset = source.offset;
 		job.stride = source.stride;
 		job.instance_count = owner->instance_count;
@@ -215,14 +228,16 @@ void RenderForwardClustered::_dispatch_instance_culling(InstanceCullBatch &c, bo
 	}
 }
 
-void RenderForwardClustered::_free_instance_culling() {
+void RenderForwardClustered::_free_instance_cull_buffers() {
 	for (RID buffer : { instance_cull.sources, instance_cull.camera.inputs, instance_cull.camera.commands, instance_cull.camera.output,
-				 instance_cull.shadows.inputs, instance_cull.shadows.commands, instance_cull.shadows.output, instance_cull.pipeline }) {
+				 instance_cull.shadows.inputs, instance_cull.shadows.commands, instance_cull.shadows.output }) {
 		if (buffer.is_valid()) {
 			RD::get_singleton()->free_rid(buffer);
 		}
 	}
-	if (instance_cull.version.is_valid()) {
-		instance_cull.shader.version_free(instance_cull.version);
-	}
+	instance_cull.sources = RID();
+	instance_cull.source_used = 0;
+	instance_cull.camera = InstanceCullBatch();
+	instance_cull.shadows = InstanceCullBatch();
+	instance_cull.shadow_jobs.reset();
 }

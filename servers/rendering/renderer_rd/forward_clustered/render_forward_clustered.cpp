@@ -2637,7 +2637,11 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	bool force_depth_pre_pass = scene_state.used_opaque_stencil || using_ssao || using_ssr || using_sscs || using_ssil || using_external_gi;
 	bool depth_pre_pass = (force_depth_pre_pass || scene_shader.depth_prepass_enabled) && depth_framebuffer.is_valid();
 	instance_cull.camera.clear();
-	if (instance_cull.enabled && !is_reflection_probe && !opt_hiz_occlusion && (!depth_pre_pass || depth_pass_mode != PASS_MODE_DEPTH)) {
+	const bool has_cull_sources = RendererRD::MeshStorage::get_singleton()->has_cull_multimeshes();
+	if (!has_cull_sources && instance_cull.sources.is_valid()) {
+		_free_instance_cull_buffers();
+	}
+	if (instance_cull.enabled && has_cull_sources && !is_reflection_probe && !opt_hiz_occlusion && (!depth_pre_pass || depth_pass_mode != PASS_MODE_DEPTH)) {
 		_queue_instance_culling(p_render_data, screen_size, 0, render_list[RENDER_LIST_OPAQUE].elements.size());
 		_dispatch_instance_culling(instance_cull.camera, false);
 	}
@@ -3884,7 +3888,7 @@ void RenderForwardClustered::_render_shadow_append(RID p_framebuffer, const Page
 	uint32_t render_list_size = render_list[RENDER_LIST_SECONDARY].elements.size() - render_list_from;
 	render_list[RENDER_LIST_SECONDARY].sort_by_key_range(render_list_from, render_list_size);
 	_fill_instance_data(RENDER_LIST_SECONDARY, p_render_info ? p_render_info->info[RSE::VIEWPORT_RENDER_INFO_TYPE_SHADOW] : (int *)nullptr, render_list_from, render_list_size, false);
-	if (instance_cull.enabled && instance_cull.use_shadows && !opt_hiz_occlusion && !p_use_dp && p_projection.is_orthogonal()) {
+	if (instance_cull.enabled && instance_cull.use_shadows && !opt_hiz_occlusion && !p_use_dp && p_projection.is_orthogonal() && RendererRD::MeshStorage::get_singleton()->has_cull_multimeshes()) {
 		_queue_instance_culling(&render_data, viewport_size, render_list_from, render_list_size, p_far_shadow_pass, p_use_pancake);
 	}
 
@@ -6232,9 +6236,10 @@ RenderForwardClustered::RenderForwardClustered() {
 	opt_far_shadow_shared_wind = _is_p3a_opt_enabled("HAKUREI_RENDER_OPT_FAR_SHADOW_WIND");
 	opt_shadow_filter_tier = _is_p3a_opt_enabled("HAKUREI_RENDER_OPT_SHADOW_TIER");
 	opt_hiz_occlusion = _is_p3b_opt_enabled("HAKUREI_RENDER_OPT_HIZ_OCCLUSION", false);
-	instance_cull.enabled = _is_p3b_opt_enabled("HAKUREI_RENDER_OPT_INSTANCE_CULL", false);
-	instance_cull.use_shadows = _is_p3b_opt_enabled("HAKUREI_RENDER_OPT_INSTANCE_SHADOWS", false);
-	instance_cull.use_lod = _is_p3b_opt_enabled("HAKUREI_RENDER_OPT_INSTANCE_LOD", true);
+	instance_cull.enabled = _is_p3b_opt_enabled("HAKUREI_RENDER_OPT_INSTANCE_CULL", true);
+	instance_cull.use_shadows = _is_p3b_opt_enabled("HAKUREI_RENDER_OPT_INSTANCE_SHADOWS", true);
+	// Per-instance LOD changes leaf coverage and the shadows cast by nearby canopies.
+	instance_cull.use_lod = _is_p3b_opt_enabled("HAKUREI_RENDER_OPT_INSTANCE_LOD", false);
 	instance_cull.trace = _is_p3b_opt_enabled("HAKUREI_RENDER_TRACE_INSTANCE_CULL", false);
 	opt_static_csm_cache = _is_p3b_opt_enabled("HAKUREI_RENDER_OPT_STATIC_CSM", true);
 	opt_shadow_layers = _is_p3b_opt_enabled("HAKUREI_RENDER_OPT_SHADOW_LAYERS", false);
@@ -6415,15 +6420,6 @@ RenderForwardClustered::RenderForwardClustered() {
 		RD::get_singleton()->compute_list_end();
 	}
 
-	if (instance_cull.enabled && !opt_hiz_occlusion) {
-		Vector<String> modes;
-		modes.push_back("\n");
-		instance_cull.shader.initialize(modes);
-		instance_cull.version = instance_cull.shader.version_create();
-		instance_cull.pipeline = RD::get_singleton()->compute_pipeline_create(instance_cull.shader.version_get_shader(instance_cull.version, 0));
-		instance_cull.enabled = instance_cull.pipeline.is_valid();
-	}
-
 	/* Two-Pass GPU Hi-Z Occlusion Culling (opt-in via HAKUREI_RENDER_OPT_HIZ_OCCLUSION=1) */
 	if (opt_hiz_occlusion) {
 		Vector<String> ds_modes;
@@ -6469,7 +6465,13 @@ RenderForwardClustered::RenderForwardClustered() {
 }
 
 RenderForwardClustered::~RenderForwardClustered() {
-	_free_instance_culling();
+	_free_instance_cull_buffers();
+	if (instance_cull.pipeline.is_valid()) {
+		RD::get_singleton()->free_rid(instance_cull.pipeline);
+	}
+	if (instance_cull.version.is_valid()) {
+		instance_cull.shader.version_free(instance_cull.version);
+	}
 	_free_shadow_layers();
 	if (ss_effects != nullptr) {
 		memdelete(ss_effects);

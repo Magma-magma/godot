@@ -2984,10 +2984,10 @@
 			<param index="0" name="multimesh" type="RID" />
 			<param index="1" name="enabled" type="bool" />
 			<param index="2" name="margin" type="float" default="0.0" />
-			<param index="3" name="card_range" type="bool" default="false" />
+			<param index="3" name="card_limit" type="float" default="0.0" />
 			<description>
-				Allows Forward+ to compact static 3D instances for opaque camera passes. Shadow passes retain the original buffer. Set [param margin] to cover vertex displacement in world units. Use only with shaders independent of [code]INSTANCE_ID[/code] and buffers updated through the MultiMesh API.
-				[param card_range] enables the tree-to-billboard cutoff. Custom data must supply the transition scale, maximum distance in meters and relative fade width in its first three channels.
+				Allows Forward+ to cull static 3D instances separately for the opaque camera view and each directional shadow cascade. Set [param margin] to cover vertex displacement in world units. Use only with shaders independent of [code]INSTANCE_ID[/code] and buffers uploaded with [method multimesh_set_buffer]. Reallocating instance data clears this setting. Recent transform changes use the regular draw path while motion vectors are active.
+				A positive [param card_limit] enables a camera-only cutoff for instances that fade into billboards. Custom data must supply a scale per focal pixel, a maximum distance in meters and a relative transition width in its first three channels. The final cutoff distance is the minimum of [param card_limit], the maximum distance, and the scale times the focal length in pixels times one plus the relative width. Shadows ignore this cutoff.
 			</description>
 		</method>
 		<method name="multimesh_set_mesh">

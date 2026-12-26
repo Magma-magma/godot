@@ -1869,7 +1869,10 @@ void MeshStorage::_multimesh_allocate_data(RID p_multimesh, int p_instances, RSE
 	multimesh->xform_format = p_transform_format;
 	multimesh->uses_colors = p_use_colors;
 	multimesh->cull_copy = RID();
-	multimesh->cull_instances = false;
+	if (multimesh->cull_instances) {
+		--cull_multimesh_count;
+		multimesh->cull_instances = false;
+	}
 	multimesh->color_offset_cache = p_transform_format == RSE::MULTIMESH_TRANSFORM_2D ? 8 : 12;
 	multimesh->uses_custom_data = p_use_custom_data;
 	multimesh->custom_data_offset_cache = multimesh->color_offset_cache + (p_use_colors ? 4 : 0);
@@ -2495,15 +2498,23 @@ Vector<float> MeshStorage::_multimesh_get_buffer(RID p_multimesh) const {
 	}
 }
 
-void MeshStorage::multimesh_set_instance_culling(RID p_multimesh, bool p_enabled, float p_margin, bool p_card_range) {
+void MeshStorage::multimesh_set_instance_culling(RID p_multimesh, bool p_enabled, float p_margin, float p_card_limit) {
 	MultiMesh *multimesh = multimesh_owner.get_or_null(p_multimesh);
 	ERR_FAIL_NULL(multimesh);
 	ERR_FAIL_COND(p_margin < 0.0f || !Math::is_finite(p_margin));
-	ERR_FAIL_COND(p_enabled && (multimesh->indirect || multimesh->xform_format != RSE::MULTIMESH_TRANSFORM_3D || (p_card_range && !multimesh->uses_custom_data)));
-	multimesh->cull_instances = p_enabled;
+	ERR_FAIL_COND(p_card_limit < 0.0f || !Math::is_finite(p_card_limit));
+	ERR_FAIL_COND(p_enabled && (multimesh->indirect || multimesh->xform_format != RSE::MULTIMESH_TRANSFORM_3D || (p_card_limit > 0.0f && !multimesh->uses_custom_data)));
+	if (multimesh->cull_instances != p_enabled) {
+		if (p_enabled) {
+			++cull_multimesh_count;
+		} else {
+			--cull_multimesh_count;
+		}
+		multimesh->cull_instances = p_enabled;
+		multimesh->cull_copy = RID();
+	}
 	multimesh->cull_margin = p_margin;
-	multimesh->cull_card_range = p_card_range;
-	multimesh->cull_copy = RID();
+	multimesh->cull_card_limit = p_card_limit;
 }
 
 bool MeshStorage::multimesh_prepare_cull_source(RID p_multimesh, RID p_pool, uint32_t p_generation, uint32_t p_capacity, uint32_t &r_offset, InstanceCullSource &r_source) {
@@ -2529,7 +2540,8 @@ bool MeshStorage::multimesh_prepare_cull_source(RID p_multimesh, RID p_pool, uin
 	}
 	r_source.offset = mm->cull_offset / 16;
 	r_source.stride = mm->stride_cache / 4;
-	r_source.card_offset = mm->cull_card_range ? mm->custom_data_offset_cache / 4 : 0;
+	r_source.card_offset = mm->cull_card_limit > 0.0f ? mm->custom_data_offset_cache / 4 : 0;
+	r_source.card_limit = mm->cull_card_limit;
 	r_source.margin = mm->cull_margin;
 	return true;
 }

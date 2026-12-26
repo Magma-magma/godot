@@ -465,7 +465,7 @@ public:
 	FUNC2(multimesh_instance_reset_physics_interpolation, RID, int)
 	FUNC1(multimesh_instances_reset_physics_interpolation, RID)
 
-	FUNC4(multimesh_set_instance_culling, RID, bool, float, bool)
+	FUNC4(multimesh_set_instance_culling, RID, bool, float, float)
 	FUNC2(multimesh_set_visible_instances, RID, int)
 	FUNC1RC(int, multimesh_get_visible_instances, RID)
 
