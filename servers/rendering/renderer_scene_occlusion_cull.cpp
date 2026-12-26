@@ -51,14 +51,17 @@ void RendererSceneOcclusionCull::HZBuffer::clear() {
 		debug_image.unref();
 	}
 
-	ERR_FAIL_NULL(RenderingServer::get_singleton());
-	RS::get_singleton()->free_rid(debug_texture);
+	if (debug_texture.is_valid()) {
+		ERR_FAIL_NULL(RenderingServer::get_singleton());
+		RS::get_singleton()->free_rid(debug_texture);
+		debug_texture = RID();
+	}
 }
 
 void RendererSceneOcclusionCull::HZBuffer::resize(const Size2i &p_size) {
 	occlusion_buffer_size = p_size;
 
-	if (p_size == Size2i()) {
+	if (p_size.x <= 0 || p_size.y <= 0) {
 		clear();
 		return;
 	}
@@ -108,7 +111,6 @@ void RendererSceneOcclusionCull::HZBuffer::resize(const Size2i &p_size) {
 		data[i] = FLT_MAX;
 	}
 
-	debug_data.resize(sizes[0].x * sizes[0].y);
 	if (debug_texture.is_valid()) {
 		RS::get_singleton()->free_rid(debug_texture);
 		debug_texture = RID();
@@ -124,41 +126,40 @@ void RendererSceneOcclusionCull::HZBuffer::update_mips() {
 	}
 
 	for (uint32_t mip = 1; mip < mips.size(); mip++) {
-		for (int y = 0; y < sizes[mip].y; y++) {
-			for (int x = 0; x < sizes[mip].x; x++) {
-				int prev_x = x * 2;
-				int prev_y = y * 2;
+		const Size2i src_size = sizes[mip - 1];
+		const Size2i dst_size = sizes[mip];
+		const float *src = mips[mip - 1];
+		float *dst = mips[mip];
 
-				int prev_w = sizes[mip - 1].width;
-				int prev_h = sizes[mip - 1].height;
-
-				bool odd_w = (prev_w % 2) != 0;
-				bool odd_h = (prev_h % 2) != 0;
-
-#define CHECK_OFFSET(xx, yy) max_depth = MAX(max_depth, mips[mip - 1][MIN(prev_h - 1, prev_y + (yy)) * prev_w + MIN(prev_w - 1, prev_x + (xx))])
-
-				float max_depth = mips[mip - 1][prev_y * sizes[mip - 1].x + prev_x];
-				CHECK_OFFSET(0, 1);
-				CHECK_OFFSET(1, 0);
-				CHECK_OFFSET(1, 1);
-
-				if (odd_w) {
-					CHECK_OFFSET(2, 0);
-					CHECK_OFFSET(2, 1);
+		// Odd source dimensions need overlapping three-texel footprints. An axis
+		// already reduced to one texel repeats its only sample.
+		const int dx = src_size.x > 1 ? 1 : 0;
+		const int dy = src_size.y > 1 ? src_size.x : 0;
+		const bool extra_x = src_size.x > 1 && (src_size.x & 1);
+		const bool extra_y = src_size.y > 1 && (src_size.y & 1);
+		for (int y = 0; y < dst_size.y; y++) {
+			const float *top = src + 2 * y * src_size.x;
+			const float *bottom = top + dy;
+			for (int x = 0; x < dst_size.x; x++) {
+				const int i = 2 * x;
+				float max_depth = MAX(top[i], bottom[i]);
+				max_depth = MAX(max_depth, top[i + dx]);
+				max_depth = MAX(max_depth, bottom[i + dx]);
+				if (extra_x) {
+					max_depth = MAX(max_depth, top[i + 2]);
+					max_depth = MAX(max_depth, bottom[i + 2]);
 				}
-
-				if (odd_h) {
-					CHECK_OFFSET(0, 2);
-					CHECK_OFFSET(1, 2);
+				if (extra_y) {
+					const float *last = bottom + dy;
+					max_depth = MAX(max_depth, last[i]);
+					max_depth = MAX(max_depth, last[i + dx]);
+					if (extra_x) {
+						max_depth = MAX(max_depth, last[i + 2]);
+					}
 				}
-
-				if (odd_w && odd_h) {
-					CHECK_OFFSET(2, 2);
-				}
-
-				mips[mip][y * sizes[mip].x + x] = max_depth;
-#undef CHECK_OFFSET
+				dst[x] = max_depth;
 			}
+			dst += dst_size.x;
 		}
 	}
 }
@@ -172,6 +173,7 @@ RID RendererSceneOcclusionCull::HZBuffer::get_debug_texture() {
 		debug_image.instantiate();
 	}
 
+	debug_data.resize(sizes[0].x * sizes[0].y);
 	unsigned char *ptrw = debug_data.ptrw();
 	for (int i = 0; i < debug_data.size(); i++) {
 		ptrw[i] = MIN(Math::log(1.0 + mips[0][i]) / Math::log(1.0 + debug_tex_range), 1.0) * 255;

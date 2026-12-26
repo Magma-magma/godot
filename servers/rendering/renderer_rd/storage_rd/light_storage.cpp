@@ -215,6 +215,7 @@ void LightStorage::light_set_color(RID p_light, const Color &p_color) {
 	ERR_FAIL_NULL(light);
 
 	light->color = p_color;
+	light->linear_color = p_color.srgb_to_linear();
 }
 
 void LightStorage::light_set_param(RID p_light, RSE::LightParam p_param, float p_value) {
@@ -738,6 +739,7 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 	omni_light_count = 0;
 	spot_light_count = 0;
 	area_light_count = 0;
+	area_uses_texture = false;
 	uint32_t directional_contact_shadows_count = 0;
 
 	r_directional_light_soft_shadows = false;
@@ -781,10 +783,9 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 					light_data.energy *= RSG::camera_attributes->camera_attributes_get_exposure_normalization_factor(p_render_data->camera_attributes);
 				}
 
-				Color linear_col = light->color.srgb_to_linear();
-				light_data.color[0] = linear_col.r;
-				light_data.color[1] = linear_col.g;
-				light_data.color[2] = linear_col.b;
+				light_data.color[0] = light->linear_color.r;
+				light_data.color[1] = light->linear_color.g;
+				light_data.color[2] = light->linear_color.b;
 
 				light_data.specular = light->param[RSE::LIGHT_PARAM_SPECULAR];
 				light_data.volumetric_fog_energy = light->param[RSE::LIGHT_PARAM_VOLUMETRIC_FOG_ENERGY];
@@ -1020,7 +1021,6 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 		Transform3D light_transform = light_instance->transform;
 
 		float sign = light->negative ? -1 : 1;
-		Color linear_col = light->color.srgb_to_linear();
 
 		light_data.attenuation = light->param[RSE::LIGHT_PARAM_ATTENUATION];
 
@@ -1069,9 +1069,9 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 			energy *= RSG::camera_attributes->camera_attributes_get_exposure_normalization_factor(p_render_data->camera_attributes);
 		}
 
-		light_data.color[0] = linear_col.r * energy;
-		light_data.color[1] = linear_col.g * energy;
-		light_data.color[2] = linear_col.b * energy;
+		light_data.color[0] = light->linear_color.r * energy;
+		light_data.color[1] = light->linear_color.g * energy;
+		light_data.color[2] = light->linear_color.b * energy;
 		light_data.specular_amount = light->param[RSE::LIGHT_PARAM_SPECULAR] * 2.0;
 		light_data.volumetric_fog_energy = light->param[RSE::LIGHT_PARAM_VOLUMETRIC_FOG_ENERGY];
 		light_data.bake_mode = light->bake_mode;
@@ -1150,6 +1150,7 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 
 		RID area_texture = light->area_texture;
 		if (area_texture.is_valid() && type == RSE::LIGHT_AREA) {
+			area_uses_texture = true;
 			Rect2 rect = texture_storage->area_light_atlas_get_texture_rect(area_texture);
 			light_data.projector_rect[0] = rect.position.x;
 			light_data.projector_rect[1] = rect.position.y;
@@ -2790,7 +2791,7 @@ void LightStorage::update_directional_shadow_atlas() {
 		tf.format = get_shadow_atlas_depth_format(directional_shadow.use_16_bits);
 		tf.width = directional_shadow.size;
 		tf.height = directional_shadow.size;
-		tf.usage_bits = get_shadow_atlas_depth_usage_bits();
+		tf.usage_bits = get_shadow_atlas_depth_usage_bits() | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
 
 		directional_shadow.depth = RD::get_singleton()->texture_create(tf, RD::TextureView());
 		Vector<RID> fb_tex;

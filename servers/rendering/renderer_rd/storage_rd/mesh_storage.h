@@ -76,19 +76,6 @@ private:
 
 	struct Mesh {
 		struct Surface {
-			RSE::PrimitiveType primitive = RSE::PRIMITIVE_POINTS;
-			uint64_t format = 0;
-
-			uint32_t vertex_count = 0;
-			RID vertex_buffer;
-			uint32_t vertex_buffer_size = 0;
-
-			RID attribute_buffer;
-			uint32_t attribute_buffer_size = 0;
-
-			RID skin_buffer;
-			uint32_t skin_buffer_size = 0;
-
 			// A different pipeline needs to be allocated
 			// depending on the inputs available in the
 			// material.
@@ -98,22 +85,14 @@ private:
 
 			struct Version {
 				uint64_t input_mask = 0;
-				uint32_t current_buffer = 0;
-				uint32_t previous_buffer = 0;
+				// Mesh instances alternate between two vertex buffers.
+				uint8_t current_buffer = 0;
+				uint8_t previous_buffer = 0;
 				bool input_motion_vectors = false;
 				bool point_size_emulated = false;
 				RD::VertexFormatID vertex_format = 0;
 				RID vertex_array;
 			};
-
-			SpinLock version_lock; //needed to access versions
-			Version *versions = nullptr; //allocated on demand
-			uint32_t version_count = 0;
-
-			RID index_buffer;
-			uint32_t index_buffer_size = 0;
-			RID index_array;
-			uint32_t index_count = 0;
 
 			struct LOD {
 				float edge_length = 0.0;
@@ -123,11 +102,32 @@ private:
 				RID index_array;
 			};
 
+			// Keep the vertex version lookup, index selection and shadow stamp together.
+			Version *versions = nullptr;
 			LOD *lods = nullptr;
+			RID index_array;
+			RID vertex_buffer;
+			uint32_t version_count = 0;
 			uint32_t lod_count = 0;
+			uint32_t index_count = 0;
+			uint32_t geometry_revision = 0;
+			uint32_t vertex_count = 0;
+			RSE::PrimitiveType primitive = RSE::PRIMITIVE_POINTS;
+			SpinLock version_lock;
 
 			AABB aabb;
-
+			uint64_t format = 0;
+			RID material;
+			RID uniform_set;
+			RID index_buffer;
+			RID attribute_buffer;
+			RID skin_buffer;
+			RID blend_shape_buffer;
+			uint32_t vertex_buffer_size = 0;
+			uint32_t index_buffer_size = 0;
+			uint32_t attribute_buffer_size = 0;
+			uint32_t skin_buffer_size = 0;
+			uint32_t blend_shape_buffer_size = 0;
 			Vector<AABB> bone_aabbs;
 
 			// Transform used in runtime bone AABBs compute.
@@ -135,22 +135,6 @@ private:
 			Transform3D mesh_to_skeleton_xform;
 
 			Vector4 uv_scale;
-
-			RID blend_shape_buffer;
-			uint32_t blend_shape_buffer_size = 0;
-
-			RID material;
-
-			uint32_t render_index = 0;
-			uint64_t render_pass = 0;
-
-			uint32_t multimesh_render_index = 0;
-			uint64_t multimesh_render_pass = 0;
-
-			uint32_t particles_render_index = 0;
-			uint64_t particles_render_pass = 0;
-
-			RID uniform_set;
 		};
 
 		uint32_t blend_shape_count = 0;
@@ -171,6 +155,9 @@ private:
 		List<MeshInstance *> instances;
 
 		RID shadow_mesh;
+		RID auto_shadow_mesh;
+		bool is_auto_shadow_mesh = false;
+		bool auto_shadow_disabled = false;
 		HashSet<Mesh *> shadow_owners;
 
 		String path;
@@ -213,6 +200,8 @@ private:
 	RD::VertexFormatID _mesh_surface_generate_vertex_format(uint64_t p_surface_format, uint64_t p_input_mask, bool p_instanced_surface, bool p_input_motion_vectors, bool p_point_size_emulated, uint32_t &r_position_stride);
 	void _mesh_surface_generate_version_for_input_mask(Mesh::Surface::Version &v, Mesh::Surface *s, uint64_t p_input_mask, bool p_input_motion_vectors, bool p_point_size_emulated, MeshInstance::Surface *mis = nullptr, uint32_t p_current_buffer = 0, uint32_t p_previous_buffer = 0);
 	void _mesh_surface_clear(Mesh *p_mesh, int p_surface);
+	void _mesh_free_auto_shadow_mesh(Mesh *p_mesh);
+	void _mesh_try_add_auto_shadow_surface(Mesh *p_mesh, const RenderingServerTypes::SurfaceData &p_surface, uint64_t p_surface_version);
 
 	void _mesh_instance_clear(MeshInstance *mi);
 	void _mesh_instance_add_surface(MeshInstance *mi, Mesh *mesh, uint32_t p_surface);
@@ -229,43 +218,53 @@ private:
 	struct MultiMesh {
 		RID mesh;
 		int instances = 0;
-		RSE::MultimeshTransformFormat xform_format = RSE::MULTIMESH_TRANSFORM_3D;
+		int visible_instances = -1;
+
+		// Keep the fields read by multimesh_prepare_cull_source together.
+		uint64_t motion_vectors_last_change = -1;
+		uint64_t cull_generation = 0;
+		uint32_t cull_offset = 0;
+		uint32_t cull_frame = 0;
+		uint32_t stride_cache = 0;
+		uint32_t custom_data_offset_cache = 0;
+		float cull_card_limit = 0.0f;
+		float cull_margin = 0.0f;
+		bool buffer_set = false;
+		bool cull_instances = false;
+		bool cull_source_dirty = false;
+		bool motion_vectors_enabled = false;
+
 		bool uses_colors = false;
 		bool uses_custom_data = false;
-		int visible_instances = -1;
-		AABB aabb;
-		AABB custom_aabb;
-		bool aabb_dirty = false;
-		bool buffer_set = false;
 		bool indirect = false;
-		bool motion_vectors_enabled = false;
+		bool dirty = false;
 		uint32_t motion_vectors_current_offset = 0;
 		uint32_t motion_vectors_previous_offset = 0;
-		uint64_t motion_vectors_last_change = -1;
-		uint32_t stride_cache = 0;
 		uint32_t color_offset_cache = 0;
-		uint32_t custom_data_offset_cache = 0;
-
-		Vector<float> data_cache; //used if individual setting is used
-		bool *data_cache_dirty_regions = nullptr;
-		uint32_t data_cache_dirty_region_count = 0;
-		bool *previous_data_cache_dirty_regions = nullptr;
-		uint32_t previous_data_cache_dirty_region_count = 0;
-
+		RSE::MultimeshTransformFormat xform_format = RSE::MULTIMESH_TRANSFORM_3D;
 		RID buffer; //storage buffer
 		RID uniform_set_3d;
 		RID uniform_set_2d;
 		RID command_buffer; //used if indirect setting is used
 
-		bool dirty = false;
+		Vector<float> data_cache; //used if individual setting is used
+		bool *data_cache_dirty_regions = nullptr;
+		bool *previous_data_cache_dirty_regions = nullptr;
+		uint32_t data_cache_dirty_region_count = 0;
+		uint32_t previous_data_cache_dirty_region_count = 0;
 		MultiMesh *dirty_list = nullptr;
 
+		AABB aabb;
+		AABB custom_aabb;
+		bool aabb_dirty = false;
 		RendererMeshStorage::MultiMeshInterpolator interpolator;
 
 		Dependency dependency;
 	};
 
 	mutable RID_Owner<MultiMesh, true> multimesh_owner;
+	uint32_t cull_multimesh_count = 0;
+	uint64_t last_cull_generation = 0;
 
 	MultiMesh *multimesh_dirty_list = nullptr;
 
@@ -445,7 +444,16 @@ public:
 		Mesh *mesh = mesh_owner.get_or_null(p_mesh);
 		ERR_FAIL_NULL_V(mesh, RID());
 
-		return mesh->shadow_mesh;
+		if (mesh->shadow_mesh.is_valid()) {
+			return mesh->shadow_mesh;
+		}
+		if (mesh->auto_shadow_mesh.is_valid()) {
+			Mesh *sm = mesh_owner.get_or_null(mesh->auto_shadow_mesh);
+			if (sm != nullptr && sm->surface_count == mesh->surface_count) {
+				return mesh->auto_shadow_mesh;
+			}
+		}
+		return RID();
 	}
 
 	_FORCE_INLINE_ RSE::PrimitiveType mesh_surface_get_primitive(void *p_surface) {
@@ -456,6 +464,14 @@ public:
 	_FORCE_INLINE_ uint32_t mesh_surface_get_vertex_count(void *p_surface) {
 		Mesh::Surface *surface = reinterpret_cast<Mesh::Surface *>(p_surface);
 		return surface->vertex_count;
+	}
+
+	_FORCE_INLINE_ uint32_t mesh_surface_get_lod_count(void *p_surface) const {
+		return static_cast<Mesh::Surface *>(p_surface)->lod_count;
+	}
+
+	_FORCE_INLINE_ float mesh_surface_get_lod_error(void *p_surface, uint32_t p_level) const {
+		return static_cast<Mesh::Surface *>(p_surface)->lods[p_level - 1].edge_length;
 	}
 
 	_FORCE_INLINE_ bool mesh_surface_has_lod(void *p_surface) const {
@@ -476,6 +492,12 @@ public:
 	_FORCE_INLINE_ uint64_t mesh_surface_get_format(void *p_surface) {
 		Mesh::Surface *s = reinterpret_cast<Mesh::Surface *>(p_surface);
 		return s->format;
+	}
+
+	_FORCE_INLINE_ RID mesh_surface_get_geometry_revision(void *p_surface, uint32_t &r_revision) const {
+		const Mesh::Surface *s = static_cast<const Mesh::Surface *>(p_surface);
+		r_revision = s->geometry_revision;
+		return s->vertex_buffer;
 	}
 
 	_FORCE_INLINE_ Vector4 mesh_surface_get_uv_scale(void *p_surface) {
@@ -510,6 +532,16 @@ public:
 			return s->index_array;
 		} else {
 			return s->lods[p_lod - 1].index_array;
+		}
+	}
+
+	_FORCE_INLINE_ uint32_t mesh_surface_get_index_count(void *p_surface, uint32_t p_lod) const {
+		Mesh::Surface *s = reinterpret_cast<Mesh::Surface *>(p_surface);
+
+		if (p_lod == 0) {
+			return s->index_count;
+		} else {
+			return s->lods[p_lod - 1].index_count;
 		}
 	}
 
@@ -563,7 +595,7 @@ public:
 		//there will never be more than, at much, 3 or 4 versions, so iterating is the fastest way
 
 		for (uint32_t i = 0; i < mis->version_count; i++) {
-			if (mis->versions[i].input_mask != p_input_mask || mis->versions[i].input_motion_vectors != p_input_motion_vectors) {
+			if (mis->versions[i].input_mask != p_input_mask || mis->versions[i].input_motion_vectors != p_input_motion_vectors || mis->versions[i].point_size_emulated != p_point_size_emulated) {
 				// Find the version that matches the inputs required.
 				continue;
 			}
@@ -595,45 +627,6 @@ public:
 	_FORCE_INLINE_ RID mesh_get_default_rd_buffer(DefaultRDBuffer p_buffer) {
 		ERR_FAIL_INDEX_V(p_buffer, DEFAULT_RD_BUFFER_MAX, RID());
 		return mesh_default_rd_buffers[p_buffer];
-	}
-
-	_FORCE_INLINE_ uint32_t mesh_surface_get_render_pass_index(RID p_mesh, uint32_t p_surface_index, uint64_t p_render_pass, uint32_t *r_index) {
-		Mesh *mesh = mesh_owner.get_or_null(p_mesh);
-		Mesh::Surface *s = mesh->surfaces[p_surface_index];
-
-		if (s->render_pass != p_render_pass) {
-			(*r_index)++;
-			s->render_pass = p_render_pass;
-			s->render_index = *r_index;
-		}
-
-		return s->render_index;
-	}
-
-	_FORCE_INLINE_ uint32_t mesh_surface_get_multimesh_render_pass_index(RID p_mesh, uint32_t p_surface_index, uint64_t p_render_pass, uint32_t *r_index) {
-		Mesh *mesh = mesh_owner.get_or_null(p_mesh);
-		Mesh::Surface *s = mesh->surfaces[p_surface_index];
-
-		if (s->multimesh_render_pass != p_render_pass) {
-			(*r_index)++;
-			s->multimesh_render_pass = p_render_pass;
-			s->multimesh_render_index = *r_index;
-		}
-
-		return s->multimesh_render_index;
-	}
-
-	_FORCE_INLINE_ uint32_t mesh_surface_get_particles_render_pass_index(RID p_mesh, uint32_t p_surface_index, uint64_t p_render_pass, uint32_t *r_index) {
-		Mesh *mesh = mesh_owner.get_or_null(p_mesh);
-		Mesh::Surface *s = mesh->surfaces[p_surface_index];
-
-		if (s->particles_render_pass != p_render_pass) {
-			(*r_index)++;
-			s->particles_render_pass = p_render_pass;
-			s->particles_render_index = *r_index;
-		}
-
-		return s->particles_render_index;
 	}
 
 	_FORCE_INLINE_ RD::VertexFormatID mesh_surface_get_vertex_format(void *p_surface, uint64_t p_input_mask, bool p_instanced_surface, bool p_input_motion_vectors, bool p_point_size_emulated) {
@@ -685,6 +678,26 @@ public:
 	virtual RID _multimesh_get_buffer_rd_rid(RID p_multimesh) const override;
 	virtual Vector<float> _multimesh_get_buffer(RID p_multimesh) const override;
 
+	virtual void multimesh_set_instance_culling(RID p_multimesh, bool p_enabled, float p_margin, float p_card_limit) override;
+	_FORCE_INLINE_ bool has_cull_multimeshes() const { return cull_multimesh_count != 0; }
+	struct InstanceCullPool {
+		static constexpr uint32_t MAX_BYTES = 4 * 1024 * 1024;
+		RID buffer;
+		uint32_t capacity = 0;
+		uint32_t used = 0;
+		uint64_t generation = 0;
+		uint32_t frame = 0;
+		uint32_t referenced = 0;
+		bool overflow = false;
+	};
+	struct InstanceCullSource {
+		uint32_t offset;
+		uint32_t stride;
+		uint32_t card_offset;
+		float card_limit;
+		float margin;
+	};
+	bool multimesh_prepare_cull_source(RID p_multimesh, InstanceCullPool &r_pool, InstanceCullSource &r_source);
 	virtual void _multimesh_set_visible_instances(RID p_multimesh, int p_visible) override;
 	virtual int _multimesh_get_visible_instances(RID p_multimesh) const override;
 

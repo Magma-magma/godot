@@ -647,11 +647,8 @@ void MaterialStorage::ShaderData::get_instance_param_list(List<RendererMaterialS
 }
 
 bool MaterialStorage::ShaderData::is_parameter_texture(const StringName &p_param) const {
-	if (!uniforms.has(p_param)) {
-		return false;
-	}
-
-	return uniforms[p_param].is_texture();
+	const ShaderLanguage::ShaderNode::Uniform *uniform = uniforms.getptr(p_param);
+	return uniform && uniform->is_texture();
 }
 
 RD::PipelineColorBlendState::Attachment MaterialStorage::ShaderData::blend_mode_to_blend_attachment(BlendMode p_mode) {
@@ -1186,7 +1183,7 @@ bool MaterialStorage::MaterialData::update_parameters_uniform_set(const HashMap<
 			uniform_buffer[p_use_linear_color] = RID();
 		}
 
-		ubo_data[p_use_linear_color].resize(p_ubo_size);
+		ERR_FAIL_COND_V(ubo_data[p_use_linear_color].resize(p_ubo_size) != OK, false);
 		if (ubo_data[p_use_linear_color].size()) {
 			uniform_buffer[p_use_linear_color] = RD::get_singleton()->uniform_buffer_create(ubo_data[p_use_linear_color].size());
 			memset(ubo_data[p_use_linear_color].ptrw(), 0, ubo_data[p_use_linear_color].size()); //clear
@@ -1201,9 +1198,15 @@ bool MaterialStorage::MaterialData::update_parameters_uniform_set(const HashMap<
 	}
 
 	//check whether buffer changed
-	if (p_uniform_dirty && ubo_data[p_use_linear_color].size()) {
-		update_uniform_buffer(p_uniforms, p_uniform_offsets, p_parameters, ubo_data[p_use_linear_color].ptrw(), ubo_data[p_use_linear_color].size(), p_use_linear_color);
-		RD::get_singleton()->buffer_update(uniform_buffer[p_use_linear_color], 0, ubo_data[p_use_linear_color].size(), ubo_data[p_use_linear_color].ptrw());
+	if (p_uniform_dirty && p_ubo_size) {
+		uint8_t *data = ubo_data[p_use_linear_color].ptrw();
+		update_uniform_buffer(p_uniforms, p_uniform_offsets, p_parameters, data, p_ubo_size, p_use_linear_color);
+		RD::get_singleton()->buffer_update(uniform_buffer[p_use_linear_color], 0, p_ubo_size, data);
+	}
+
+	// A shader layout change also dirties the textures. UBO-only updates can reuse the bindings.
+	if (!p_textures_dirty && uniform_set.is_valid() && RD::get_singleton()->uniform_set_is_valid(uniform_set)) {
+		return false;
 	}
 
 	uint32_t tex_uniform_count = 0U;
@@ -1233,11 +1236,6 @@ bool MaterialStorage::MaterialData::update_parameters_uniform_set(const HashMap<
 		return false;
 	}
 
-	if (!p_textures_dirty && uniform_set.is_valid() && RD::get_singleton()->uniform_set_is_valid(uniform_set)) {
-		//no reason to update uniform set, only UBO (or nothing) was needed to update
-		return false;
-	}
-
 	Vector<RD::Uniform> uniforms;
 
 	{
@@ -1249,7 +1247,7 @@ bool MaterialStorage::MaterialData::update_parameters_uniform_set(const HashMap<
 			uniforms.push_back(u);
 		}
 
-		const RID *textures = texture_cache.ptrw();
+		const RID *textures = texture_cache.ptr();
 		for (int i = 0, k = 0; i < p_texture_uniforms.size(); i++) {
 			const int array_size = p_texture_uniforms[i].array_size;
 
@@ -1893,8 +1891,9 @@ Vector<StringName> MaterialStorage::global_shader_parameter_get_list() const {
 }
 
 void MaterialStorage::global_shader_parameter_set(const StringName &p_name, const Variant &p_value) {
-	ERR_FAIL_COND(!global_shader_uniforms.variables.has(p_name));
-	GlobalShaderUniforms::Variable &gv = global_shader_uniforms.variables[p_name];
+	GlobalShaderUniforms::Variable *variable = global_shader_uniforms.variables.getptr(p_name);
+	ERR_FAIL_NULL_MSG(variable, vformat("Unknown global shader parameter '%s'.", p_name));
+	GlobalShaderUniforms::Variable &gv = *variable;
 	gv.value = p_value;
 	if (gv.override.get_type() == Variant::NIL) {
 		if (gv.buffer_index >= 0) {
@@ -1914,13 +1913,14 @@ void MaterialStorage::global_shader_parameter_set(const StringName &p_name, cons
 }
 
 void MaterialStorage::global_shader_parameter_set_override(const StringName &p_name, const Variant &p_value) {
-	if (!global_shader_uniforms.variables.has(p_name)) {
+	GlobalShaderUniforms::Variable *variable = global_shader_uniforms.variables.getptr(p_name);
+	if (!variable) {
 		return; //variable may not exist
 	}
 
 	ERR_FAIL_COND(p_value.get_type() == Variant::OBJECT);
 
-	GlobalShaderUniforms::Variable &gv = global_shader_uniforms.variables[p_name];
+	GlobalShaderUniforms::Variable &gv = *variable;
 
 	gv.override = p_value;
 
@@ -1949,19 +1949,13 @@ Variant MaterialStorage::global_shader_parameter_get(const StringName &p_name) c
 		ERR_FAIL_V_MSG(Variant(), "This function should never be used outside the editor, it can severely damage performance.");
 	}
 
-	if (!global_shader_uniforms.variables.has(p_name)) {
-		return Variant();
-	}
-
-	return global_shader_uniforms.variables[p_name].value;
+	const GlobalShaderUniforms::Variable *variable = global_shader_uniforms.variables.getptr(p_name);
+	return variable ? variable->value : Variant();
 }
 
 RSE::GlobalShaderParameterType MaterialStorage::global_shader_parameter_get_type_internal(const StringName &p_name) const {
-	if (!global_shader_uniforms.variables.has(p_name)) {
-		return RSE::GLOBAL_VAR_TYPE_MAX;
-	}
-
-	return global_shader_uniforms.variables[p_name].type;
+	const GlobalShaderUniforms::Variable *variable = global_shader_uniforms.variables.getptr(p_name);
+	return variable ? variable->type : RSE::GLOBAL_VAR_TYPE_MAX;
 }
 
 RSE::GlobalShaderParameterType MaterialStorage::global_shader_parameter_get_type(const StringName &p_name) const {
@@ -2593,11 +2587,8 @@ void MaterialStorage::material_set_param(RID p_material, const StringName &p_par
 Variant MaterialStorage::material_get_param(RID p_material, const StringName &p_param) const {
 	Material *material = material_owner.get_or_null(p_material);
 	ERR_FAIL_NULL_V(material, Variant());
-	if (material->params.has(p_param)) {
-		return material->params[p_param];
-	} else {
-		return Variant();
-	}
+	const Variant *value = material->params.getptr(p_param);
+	return value ? *value : Variant();
 }
 
 void MaterialStorage::material_set_next_pass(RID p_material, RID p_next_material) {

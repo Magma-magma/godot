@@ -256,7 +256,7 @@ private:
 
 	struct AreaLightAtlas {
 		struct Texture {
-			int users;
+			int users = 0;
 			Rect2 uv_rect;
 		};
 

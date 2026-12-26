@@ -61,7 +61,7 @@ private:
 	struct Light {
 		RSE::LightType type;
 		float param[RSE::LIGHT_PARAM_MAX];
-		Color color = Color(1, 1, 1, 1);
+		Color linear_color = Color(1, 1, 1, 1);
 		RID projector;
 		bool shadow = false;
 		bool negative = false;
@@ -83,6 +83,7 @@ private:
 		RID area_texture;
 		uint64_t version = 0;
 		bool allow_contact_shadows = true;
+		Color color = Color(1, 1, 1, 1);
 
 		Dependency dependency;
 	};
@@ -182,6 +183,7 @@ private:
 	uint32_t omni_light_count = 0;
 	uint32_t spot_light_count = 0;
 	uint32_t area_light_count = 0;
+	bool area_uses_texture = false;
 	LightData *omni_lights = nullptr;
 	LightData *spot_lights = nullptr;
 	LightData *area_lights = nullptr;
@@ -565,6 +567,13 @@ public:
 		return light->color;
 	}
 
+	Color light_get_linear_color(RID p_light) const {
+		const Light *light = light_owner.get_or_null(p_light);
+		ERR_FAIL_NULL_V(light, Color());
+
+		return light->linear_color;
+	}
+
 	_FORCE_INLINE_ bool light_is_distance_fade_enabled(RID p_light) {
 		const Light *light = light_owner.get_or_null(p_light);
 		return light->distance_fade;
@@ -837,6 +846,7 @@ public:
 	RID get_omni_light_buffer() { return omni_light_buffer; }
 	RID get_spot_light_buffer() { return spot_light_buffer; }
 	RID get_area_light_buffer() { return area_light_buffer; }
+	bool has_area_texture() const { return area_uses_texture; }
 	RID get_directional_light_buffer() { return directional_light_buffer; }
 	uint32_t get_max_directional_lights() { return max_directional_lights; }
 	uint32_t get_directional_light_blend_splits(uint32_t p_directional_light_count) const {

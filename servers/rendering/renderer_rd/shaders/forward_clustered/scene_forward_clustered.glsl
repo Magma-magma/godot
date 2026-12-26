@@ -1051,6 +1051,7 @@ layout(location = 2) out vec2 motion_vector;
 #endif
 
 #include "../scene_forward_gi_inc.glsl"
+#define CLUSTERED_AREA_LIGHTS
 #include "../scene_forward_lights_inc.glsl"
 
 #endif //!defined(MODE_RENDER_DEPTH) && !defined(MODE_UNSHADED)
@@ -1317,10 +1318,17 @@ void fragment_shader(in SceneData scene_data) {
 #endif
 
 #if defined(MODE_RENDER_NORMAL_ROUGHNESS) && !defined(MODE_RENDER_MATERIAL) && !defined(MODE_RENDER_SDF) && !defined(MODE_RENDER_VOXEL_GI)
-	if (!sc_fast_depth_normals()) {
+#ifdef NORMAL_USED
+	vec3 fast_depth_geo_normal = normal_highp;
+#endif
+	if (!sc_fast_depth_skip_fragment()) {
 #CODE : FRAGMENT
-	} else {
+	}
+	if (sc_fast_depth_normals()) {
 		roughness_highp = 0.85;
+#ifdef NORMAL_USED
+		normal_highp = fast_depth_geo_normal;
+#endif
 	}
 #else
 	{
@@ -1365,6 +1373,7 @@ void fragment_shader(in SceneData scene_data) {
 		alpha = 1.0;
 	}
 #else
+	// A different cutout can contribute the same depth in the prepass.
 	if (alpha < alpha_scissor_threshold) {
 		discard;
 	}
@@ -2520,11 +2529,16 @@ void fragment_shader(in SceneData scene_data) {
 							vec4 pssm_coord = (directional_lights.data[i].shadow_matrix3 * v);
 							pssm_coord /= pssm_coord.w;
 
-							float range_pos = dot(directional_lights.data[i].direction, v.xyz);
-							float range_begin = directional_lights.data[i].shadow_range_begin.z;
-							float test_radius = (range_pos - range_begin) * directional_lights.data[i].softshadow_angle;
-							vec2 tex_scale = directional_lights.data[i].uv_scale3 * test_radius;
-							float s = sample_directional_soft_shadow(directional_shadow_atlas, pssm_coord.xyz, tex_scale * directional_lights.data[i].soft_shadow_scale, scene_data.taa_frame_count);
+							float s;
+							if (sc_use_tiered_shadow_filter()) {
+								s = textureProj(sampler2DShadow(directional_shadow_atlas, shadow_sampler), vec4(pssm_coord.xy, pssm_coord.z, 1.0));
+							} else {
+								float range_pos = dot(directional_lights.data[i].direction, v.xyz);
+								float range_begin = directional_lights.data[i].shadow_range_begin.z;
+								float test_radius = (range_pos - range_begin) * directional_lights.data[i].softshadow_angle;
+								vec2 tex_scale = directional_lights.data[i].uv_scale3 * test_radius;
+								s = sample_directional_soft_shadow(directional_shadow_atlas, pssm_coord.xyz, tex_scale * directional_lights.data[i].soft_shadow_scale, scene_data.taa_frame_count);
+							}
 
 							if (blend_count == 0) {
 								shadow = s;
@@ -2545,11 +2559,16 @@ void fragment_shader(in SceneData scene_data) {
 							vec4 pssm_coord = (directional_lights.data[i].shadow_matrix4 * v);
 							pssm_coord /= pssm_coord.w;
 
-							float range_pos = dot(directional_lights.data[i].direction, v.xyz);
-							float range_begin = directional_lights.data[i].shadow_range_begin.w;
-							float test_radius = (range_pos - range_begin) * directional_lights.data[i].softshadow_angle;
-							vec2 tex_scale = directional_lights.data[i].uv_scale4 * test_radius;
-							float s = sample_directional_soft_shadow(directional_shadow_atlas, pssm_coord.xyz, tex_scale * directional_lights.data[i].soft_shadow_scale, scene_data.taa_frame_count);
+							float s;
+							if (sc_use_tiered_shadow_filter()) {
+								s = textureProj(sampler2DShadow(directional_shadow_atlas, shadow_sampler), vec4(pssm_coord.xy, pssm_coord.z, 1.0));
+							} else {
+								float range_pos = dot(directional_lights.data[i].direction, v.xyz);
+								float range_begin = directional_lights.data[i].shadow_range_begin.w;
+								float test_radius = (range_pos - range_begin) * directional_lights.data[i].softshadow_angle;
+								vec2 tex_scale = directional_lights.data[i].uv_scale4 * test_radius;
+								s = sample_directional_soft_shadow(directional_shadow_atlas, pssm_coord.xyz, tex_scale * directional_lights.data[i].soft_shadow_scale, scene_data.taa_frame_count);
+							}
 
 							if (blend_count == 0) {
 								shadow = s;
@@ -2564,6 +2583,7 @@ void fragment_shader(in SceneData scene_data) {
 
 						vec4 pssm_coord;
 						float blur_factor;
+						bool far_cascade = false;
 
 						if (depth_z < directional_lights.data[i].shadow_split_offsets.x) {
 							vec4 v = vec4(vertex, 1.0);
@@ -2588,6 +2608,7 @@ void fragment_shader(in SceneData scene_data) {
 							pssm_coord = (directional_lights.data[i].shadow_matrix3 * v);
 							// Adjust shadow blur with reference to the first split to reduce discrepancy between shadow splits.
 							blur_factor = directional_lights.data[i].shadow_split_offsets.x / directional_lights.data[i].shadow_split_offsets.z;
+							far_cascade = true;
 						} else {
 							vec4 v = vec4(vertex, 1.0);
 
@@ -2596,15 +2617,21 @@ void fragment_shader(in SceneData scene_data) {
 							pssm_coord = (directional_lights.data[i].shadow_matrix4 * v);
 							// Adjust shadow blur with reference to the first split to reduce discrepancy between shadow splits.
 							blur_factor = directional_lights.data[i].shadow_split_offsets.x / directional_lights.data[i].shadow_split_offsets.w;
+							far_cascade = true;
 						}
 
 						pssm_coord /= pssm_coord.w;
 
-						shadow = sample_directional_pcf_shadow(directional_shadow_atlas, scene_data.directional_shadow_pixel_size * directional_lights.data[i].soft_shadow_scale * (blur_factor + (1.0 - blur_factor) * float(directional_lights.data[i].blend_splits)), pssm_coord, scene_data.taa_frame_count);
+						if (sc_use_tiered_shadow_filter() && far_cascade) {
+							shadow = textureProj(sampler2DShadow(directional_shadow_atlas, shadow_sampler), vec4(pssm_coord.xy, pssm_coord.z, 1.0));
+						} else {
+							shadow = sample_directional_pcf_shadow(directional_shadow_atlas, scene_data.directional_shadow_pixel_size * directional_lights.data[i].soft_shadow_scale * (blur_factor + (1.0 - blur_factor) * float(directional_lights.data[i].blend_splits)), pssm_coord, scene_data.taa_frame_count);
+						}
 
 						if (directional_lights.data[i].blend_splits) {
 							float pssm_blend = 0.0;
 							float blur_factor2 = 1.0;
+							bool far_cascade2 = false;
 
 							if (depth_z < directional_lights.data[i].shadow_split_offsets.x) {
 								pssm_blend = smoothstep(directional_lights.data[i].shadow_split_offsets.x - directional_lights.data[i].shadow_split_offsets.x * 0.1, directional_lights.data[i].shadow_split_offsets.x, depth_z);
@@ -2623,6 +2650,7 @@ void fragment_shader(in SceneData scene_data) {
 									pssm_coord = (directional_lights.data[i].shadow_matrix3 * v);
 									// Adjust shadow blur with reference to the first split to reduce discrepancy between shadow splits.
 									blur_factor2 = directional_lights.data[i].shadow_split_offsets.x / directional_lights.data[i].shadow_split_offsets.z;
+									far_cascade2 = true;
 								}
 							} else if (depth_z < directional_lights.data[i].shadow_split_offsets.z) {
 								pssm_blend = smoothstep(directional_lights.data[i].shadow_split_offsets.z - directional_lights.data[i].shadow_split_offsets.z * 0.1, directional_lights.data[i].shadow_split_offsets.z, depth_z);
@@ -2632,13 +2660,19 @@ void fragment_shader(in SceneData scene_data) {
 									pssm_coord = (directional_lights.data[i].shadow_matrix4 * v);
 									// Adjust shadow blur with reference to the first split to reduce discrepancy between shadow splits.
 									blur_factor2 = directional_lights.data[i].shadow_split_offsets.x / directional_lights.data[i].shadow_split_offsets.w;
+									far_cascade2 = true;
 								}
 							}
 
 							if (pssm_blend > 0.0) {
 								pssm_coord /= pssm_coord.w;
 
-								float shadow2 = sample_directional_pcf_shadow(directional_shadow_atlas, scene_data.directional_shadow_pixel_size * directional_lights.data[i].soft_shadow_scale * (blur_factor2 + (1.0 - blur_factor2) * float(directional_lights.data[i].blend_splits)), pssm_coord, scene_data.taa_frame_count);
+								float shadow2;
+								if (sc_use_tiered_shadow_filter() && far_cascade2) {
+									shadow2 = textureProj(sampler2DShadow(directional_shadow_atlas, shadow_sampler), vec4(pssm_coord.xy, pssm_coord.z, 1.0));
+								} else {
+									shadow2 = sample_directional_pcf_shadow(directional_shadow_atlas, scene_data.directional_shadow_pixel_size * directional_lights.data[i].soft_shadow_scale * (blur_factor2 + (1.0 - blur_factor2) * float(directional_lights.data[i].blend_splits)), pssm_coord, scene_data.taa_frame_count);
+								}
 								shadow = mix(shadow, shadow2, pssm_blend);
 							}
 						}
@@ -2969,6 +3003,15 @@ void fragment_shader(in SceneData scene_data) {
 		item_from = subgroupBroadcastFirst(subgroupMin(item_from));
 		item_to = subgroupBroadcastFirst(subgroupMax(item_to));
 
+		// The specular LTC lookup depends on the shaded fragment, independent of the light.
+		mat3 area_matrix = mat3(1.0);
+		vec2 area_fresnel = vec2(0.0);
+#if !defined(SPECULAR_DISABLED) || (defined(LIGHT_CODE_USED) && defined(AREA_LIGHT_CODE_USED))
+		if (sc_plain_area_lights() && item_from < item_to) {
+			ltc_lookup_specular(vec3(hvec3(normal)), vec3(hvec3(view)), float(half(roughness)), SAMPLER_LINEAR_CLAMP, ltc_lut1, ltc_lut2, area_matrix, area_fresnel);
+		}
+#endif
+
 		for (uint i = item_from; i < item_to; i++) {
 			uint mask = cluster_buffer.data[cluster_area_offset + i];
 			mask &= cluster_get_range_clip_mask(i, item_min, item_max);
@@ -2993,6 +3036,7 @@ void fragment_shader(in SceneData scene_data) {
 				}
 
 				light_process_area(light_index, vertex, view, normal, vertex_ddx, vertex_ddy, f0, roughness, metallic, scene_data.taa_frame_count, albedo, alpha, screen_uv, energy_compensation,
+						area_matrix, area_fresnel,
 #ifdef LIGHT_BACKLIGHT_USED
 						backlight,
 #endif

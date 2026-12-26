@@ -139,63 +139,24 @@ public:
 
 	struct Instance;
 
-	struct PlaneSign {
-		_ALWAYS_INLINE_ PlaneSign() {}
-		_ALWAYS_INLINE_ PlaneSign(const Plane &p_plane) {
-			if (p_plane.normal.x > 0) {
-				signs[0] = 0;
-			} else {
-				signs[0] = 3;
-			}
-			if (p_plane.normal.y > 0) {
-				signs[1] = 1;
-			} else {
-				signs[1] = 4;
-			}
-			if (p_plane.normal.z > 0) {
-				signs[2] = 2;
-			} else {
-				signs[2] = 5;
-			}
-		}
-
-		uint32_t signs[3];
-	};
-
 	struct Frustum {
-		Vector<Plane> planes;
-		Vector<PlaneSign> plane_signs;
-		const Plane *planes_ptr;
-		const PlaneSign *plane_signs_ptr;
-		uint32_t plane_count;
+		// Camera projections and directional cascades each supply six planes.
+		// The indices select the minimum-distance corner of InstanceBounds.
+		struct BoundPlane {
+			Plane plane;
+			uint8_t x;
+			uint8_t y;
+			uint8_t z;
+		};
+		static constexpr int PLANE_COUNT = 6;
+		BoundPlane planes[PLANE_COUNT];
 
-		_ALWAYS_INLINE_ Frustum() {}
-		_ALWAYS_INLINE_ Frustum(const Frustum &p_frustum) {
-			planes = p_frustum.planes;
-			plane_signs = p_frustum.plane_signs;
-
-			planes_ptr = planes.ptr();
-			plane_signs_ptr = plane_signs.ptr();
-			plane_count = p_frustum.plane_count;
-		}
-		_ALWAYS_INLINE_ void operator=(const Frustum &p_frustum) {
-			planes = p_frustum.planes;
-			plane_signs = p_frustum.plane_signs;
-
-			planes_ptr = planes.ptr();
-			plane_signs_ptr = plane_signs.ptr();
-			plane_count = p_frustum.plane_count;
-		}
-		_ALWAYS_INLINE_ Frustum(const Vector<Plane> &p_planes) {
-			planes = p_planes;
-			planes_ptr = planes.ptrw();
-			plane_count = planes.size();
-			for (int i = 0; i < planes.size(); i++) {
-				PlaneSign ps(p_planes[i]);
-				plane_signs.push_back(ps);
-			}
-
-			plane_signs_ptr = plane_signs.ptr();
+		_ALWAYS_INLINE_ void set_plane(int p_index, const Plane &p_plane) {
+			BoundPlane &p = planes[p_index];
+			p.plane = p_plane;
+			p.x = p_plane.normal.x > 0 ? 0 : 3;
+			p.y = p_plane.normal.y > 0 ? 1 : 4;
+			p.z = p_plane.normal.z > 0 ? 2 : 5;
 		}
 	};
 
@@ -219,13 +180,9 @@ public:
 			// This is not a full SAT check and the possibility of false positives exist,
 			// but the tradeoff vs performance is still very good.
 
-			for (uint32_t i = 0; i < p_frustum.plane_count; i++) {
-				Vector3 min(
-						bounds[p_frustum.plane_signs_ptr[i].signs[0]],
-						bounds[p_frustum.plane_signs_ptr[i].signs[1]],
-						bounds[p_frustum.plane_signs_ptr[i].signs[2]]);
-
-				if (p_frustum.planes_ptr[i].distance_to(min) >= 0.0) {
+			for (const Frustum::BoundPlane &p : p_frustum.planes) {
+				const Vector3 min(bounds[p.x], bounds[p.y], bounds[p.z]);
+				if (p.plane.distance_to(min) >= 0.0) {
 					return false;
 				}
 			}
@@ -880,7 +837,9 @@ public:
 	mutable HashSet<Instance *> heightfield_particle_colliders_update_list;
 
 	PagedArrayPool<Instance *> instance_cull_page_pool;
-	PagedArrayPool<RenderGeometryInstance *> geometry_instance_cull_page_pool;
+	// Each worker can hold a partial page for the camera and for each cascade.
+	// Keep those pages at 4 KiB on 64-bit targets to bound tail copies at merge.
+	PagedArrayPool<RenderGeometryInstance *> geometry_instance_cull_page_pool{ 512 };
 	PagedArrayPool<RID> rid_cull_page_pool;
 
 	PagedArray<Instance *> instance_cull_result;
@@ -954,7 +913,7 @@ public:
 			}
 		}
 
-		void append_from(InstanceCullResult &p_cull_result) {
+		void append_from(InstanceCullResult &p_cull_result, uint32_t p_shadow_count, uint32_t p_region_count) {
 			geometry_instances.merge_unordered(p_cull_result.geometry_instances);
 			lights.merge_unordered(p_cull_result.lights);
 			light_instances.merge_unordered(p_cull_result.light_instances);
@@ -965,16 +924,20 @@ public:
 			mesh_instances.merge_unordered(p_cull_result.mesh_instances);
 			fog_volumes.merge_unordered(p_cull_result.fog_volumes);
 
-			for (int i = 0; i < RendererSceneRender::MAX_DIRECTIONAL_LIGHTS; i++) {
+			for (uint32_t i = 0; i < p_shadow_count; i++) {
 				for (int j = 0; j < RendererSceneRender::MAX_DIRECTIONAL_LIGHT_CASCADES; j++) {
 					directional_shadows[i].cascade_geometry_instances[j].merge_unordered(p_cull_result.directional_shadows[i].cascade_geometry_instances[j]);
 				}
 			}
 
-			for (int i = 0; i < SDFGI_MAX_CASCADES * SDFGI_MAX_REGIONS_PER_CASCADE; i++) {
+			if (p_region_count == 0) {
+				return;
+			}
+			for (uint32_t i = 0; i < p_region_count; i++) {
 				sdfgi_region_geometry_instances[i].merge_unordered(p_cull_result.sdfgi_region_geometry_instances[i]);
 			}
 
+			// Regions can reference nonconsecutive cascade indices.
 			for (int i = 0; i < SDFGI_MAX_CASCADES; i++) {
 				sdfgi_cascade_lights[i].merge_unordered(p_cull_result.sdfgi_cascade_lights[i]);
 			}

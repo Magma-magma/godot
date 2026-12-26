@@ -3482,6 +3482,9 @@
 		<member name="rendering/shader_compiler/shader_cache/enabled" type="bool" setter="" getter="" default="true">
 			Enable the shader cache, which stores compiled shaders to disk to prevent stuttering from shader compilation the next time the shader is needed.
 		</member>
+		<member name="rendering/shader_compiler/shader_cache/reuse_across_builds" type="bool" setter="" getter="" default="false">
+			If [code]true[/code], Vulkan builds with the bundled GLSL compiler reuse local shader bytecode across engine revisions. The cache key includes the engine version, compiler and container sources, expanded shader stages, defines, and material code. Exported shader files retain their original keys.
+		</member>
 		<member name="rendering/shader_compiler/shader_cache/strip_debug" type="bool" setter="" getter="" default="false">
 		</member>
 		<member name="rendering/shader_compiler/shader_cache/strip_debug.release" type="bool" setter="" getter="" default="true">

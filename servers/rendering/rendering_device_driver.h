@@ -440,6 +440,7 @@ public:
 
 	struct CommandQueueSubmit {
 		VectorView<SemaphoreID> wait_semaphores;
+		// Missing stage masks default to ALL_COMMANDS.
 		VectorView<BitField<PipelineStageBits>> wait_stages;
 		VectorView<CommandBufferID> cmd_buffers;
 		VectorView<SemaphoreID> signal_semaphores;
@@ -975,6 +976,7 @@ public:
 	virtual uint64_t get_resource_native_handle(DriverResource p_type, ID p_driver_id) = 0;
 	virtual uint64_t get_total_memory_used() = 0;
 	virtual uint64_t get_lazily_memory_used() = 0;
+	virtual uint64_t get_device_local_memory_bytes() const { return 0; }
 	virtual uint64_t limit_get(Limit p_limit) = 0;
 	virtual uint64_t api_trait_get(ApiTrait p_trait);
 	virtual bool has_feature(Features p_feature) = 0;

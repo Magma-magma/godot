@@ -38,6 +38,7 @@ class JoltConcavePolygonShape3D final : public JoltShape3D {
 	bool back_face_collision = false;
 
 	virtual JPH::ShapeRefC _build() const override;
+	JPH::ShapeSettings::ShapeResult _create_mesh() const;
 
 	AABB _calculate_aabb() const;
 
@@ -53,6 +54,9 @@ public:
 	virtual void set_margin(float p_margin) override {}
 
 	virtual AABB get_aabb() const override { return aabb; }
+
+	int get_vertex_count() const { return (int)faces.size(); }
+	void prepare_mesh();
 
 	String to_string() const;
 };

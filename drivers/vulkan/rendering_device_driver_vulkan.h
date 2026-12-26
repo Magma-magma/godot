@@ -131,6 +131,7 @@ class RenderingDeviceDriverVulkan : public RenderingDeviceDriver {
 		PFN_vkCreateAccelerationStructureKHR CreateAccelerationStructureKHR = nullptr;
 		PFN_vkDestroyAccelerationStructureKHR DestroyAccelerationStructureKHR = nullptr;
 		PFN_vkGetAccelerationStructureBuildSizesKHR GetAccelerationStructureBuildSizesKHR = nullptr;
+		PFN_vkGetAccelerationStructureDeviceAddressKHR GetAccelerationStructureDeviceAddressKHR = nullptr;
 		PFN_vkCmdBuildAccelerationStructuresKHR CmdBuildAccelerationStructuresKHR = nullptr;
 		PFN_vkCreateRayTracingPipelinesKHR CreateRaytracingPipelinesKHR = nullptr;
 		PFN_vkGetRayTracingShaderGroupHandlesKHR GetRayTracingShaderGroupHandlesKHR = nullptr;
@@ -489,12 +490,22 @@ public:
 	/**** SHADER ****/
 	/****************/
 private:
+	struct ShaderSpecialization {
+		BinaryMutex mutex;
+		Vector<RenderingShaderContainer::Shader> encoded;
+		TightLocalVector<PipelineSpecializationConstant> constants;
+		Vector<PackedByteArray> specialized;
+		TightLocalVector<respv::Shader> stages;
+
+		Vector<PackedByteArray> specialize(Span<PipelineSpecializationConstant> p_constants);
+	};
+
 	struct ShaderInfo {
 		String name;
 		VkShaderStageFlags vk_push_constant_stages = 0;
 		TightLocalVector<VkPipelineShaderStageCreateInfo> vk_stages_create_info;
 		TightLocalVector<VkDescriptorSetLayout> vk_descriptor_set_layouts;
-		TightLocalVector<respv::Shader> respv_stage_shaders;
+		ShaderSpecialization *specialization = nullptr;
 		TightLocalVector<Vector<uint8_t>> spirv_stage_bytes;
 		TightLocalVector<uint64_t> original_stage_size;
 		VkPipelineLayout vk_pipeline_layout = VK_NULL_HANDLE;
@@ -558,6 +569,8 @@ private:
 
 	bool adreno_5xx_empty_descriptor_set_layout_workaround = false;
 
+	void _command_bind_uniform_sets(VkPipelineBindPoint p_bind_point, CommandBufferID p_cmd_buffer, VectorView<UniformSetID> p_uniform_sets, ShaderID p_shader, uint32_t p_first_set_index, uint32_t p_set_count, uint32_t p_dynamic_offsets);
+
 public:
 	virtual UniformSetID uniform_set_create(VectorView<BoundUniform> p_uniforms, ShaderID p_shader, uint32_t p_set_index, int p_linear_pool_index) override final;
 	virtual void linear_uniform_set_pools_reset(int p_linear_pool_index) override final;
@@ -597,12 +610,12 @@ private:
 		uint32_t driver_version = 0;
 		uint8_t uuid[VK_UUID_SIZE] = {};
 		uint8_t driver_abi = 0;
+		uint8_t padding[3] = {};
 	};
 
 	struct PipelineCache {
-		String file_path;
+		PipelineCacheHeader header;
 		size_t current_size = 0;
-		Vector<uint8_t> buffer; // Header then data.
 		VkPipelineCache vk_cache = VK_NULL_HANDLE;
 	};
 
@@ -712,6 +725,7 @@ public:
 
 	struct AccelerationStructureInfo {
 		VkAccelerationStructureKHR vk_acceleration_structure = VK_NULL_HANDLE;
+		VkDeviceAddress instance_reference = 0;
 		// Buffer used for the structure
 		RDD::BufferID buffer;
 
@@ -800,6 +814,7 @@ public:
 	virtual uint64_t get_resource_native_handle(DriverResource p_type, ID p_driver_id) override final;
 	virtual uint64_t get_total_memory_used() override final;
 	virtual uint64_t get_lazily_memory_used() override final;
+	virtual uint64_t get_device_local_memory_bytes() const override final;
 	virtual uint64_t limit_get(Limit p_limit) override final;
 	virtual uint64_t api_trait_get(ApiTrait p_trait) override final;
 	virtual bool has_feature(Features p_feature) override final;

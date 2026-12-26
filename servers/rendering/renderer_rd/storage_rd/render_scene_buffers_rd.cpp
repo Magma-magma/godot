@@ -86,17 +86,19 @@ void RenderSceneBuffersRD::update_sizes(NamedTexture &p_named_texture) {
 	ERR_FAIL_COND(p_named_texture.texture.is_null());
 
 	p_named_texture.sizes.resize(p_named_texture.format.mipmaps);
+	Size2i *sizes = p_named_texture.sizes.ptrw();
 
 	Size2i mipmap_size = Size2i(p_named_texture.format.width, p_named_texture.format.height);
 	for (uint32_t mipmap = 0; mipmap < p_named_texture.format.mipmaps; mipmap++) {
-		p_named_texture.sizes.ptrw()[mipmap] = mipmap_size;
+		sizes[mipmap] = mipmap_size;
 
 		mipmap_size = Size2i(mipmap_size.width >> 1, mipmap_size.height >> 1).maxi(1);
 	}
 }
 
 void RenderSceneBuffersRD::free_named_texture(NamedTexture &p_named_texture) {
-	if (p_named_texture.texture.is_valid()) {
+	// Named views and slices share their source's context. RD frees them with the source.
+	if (!p_named_texture.is_view && p_named_texture.texture.is_valid()) {
 		RD::get_singleton()->free_rid(p_named_texture.texture);
 	}
 	p_named_texture.texture = RID();
@@ -333,8 +335,8 @@ RID RenderSceneBuffersRD::create_texture_from_format(const StringName &p_context
 	NTKey key(p_context, p_texture_name);
 
 	// check if this is a known texture
-	if (named_textures.has(key)) {
-		return named_textures[key].texture;
+	if (const NamedTexture *existing = named_textures.getptr(key)) {
+		return existing->texture;
 	}
 
 	// Add a new entry..
@@ -366,36 +368,40 @@ RID RenderSceneBuffersRD::create_texture_view(const StringName &p_context, const
 	NTKey view_key(p_context, p_view_name);
 
 	// check if this is a known texture
-	if (named_textures.has(view_key)) {
-		return named_textures[view_key].texture;
+	if (const NamedTexture *existing = named_textures.getptr(view_key)) {
+		return existing->texture;
 	}
 
-	NTKey key(p_context, p_texture_name);
-
-	ERR_FAIL_COND_V(!named_textures.has(key), RID());
-
-	NamedTexture &named_texture = named_textures[key];
+	const NamedTexture *named_texture = named_textures.getptr(NTKey(p_context, p_texture_name));
+	ERR_FAIL_NULL_V(named_texture, RID());
 	NamedTexture &view_texture = named_textures[view_key];
 
-	view_texture.format = named_texture.format;
-	view_texture.is_unique = named_texture.is_unique;
+	view_texture.format = named_texture->format;
+	view_texture.is_unique = named_texture->is_unique;
+	view_texture.is_view = true;
+	view_texture.sizes = named_texture->sizes;
 
-	view_texture.texture = RD::get_singleton()->texture_create_shared(p_view, named_texture.texture);
+	view_texture.texture = RD::get_singleton()->texture_create_shared(p_view, named_texture->texture);
 
 	Array arr = { p_context, p_view_name };
 	RD::get_singleton()->set_resource_name(view_texture.texture, String("RenderBuffer View {0}/{1}").format(arr));
-
-	update_sizes(named_texture);
 
 	return view_texture.texture;
 }
 
 RID RenderSceneBuffersRD::get_texture(const StringName &p_context, const StringName &p_texture_name) const {
-	NTKey key(p_context, p_texture_name);
+	const NamedTexture *texture = named_textures.getptr(NTKey(p_context, p_texture_name));
+	ERR_FAIL_NULL_V(texture, RID());
+	return texture->texture;
+}
 
-	ERR_FAIL_COND_V(!named_textures.has(key), RID());
-
-	return named_textures[key].texture;
+void RenderSceneBuffersRD::swap_textures(const StringName &p_context, const StringName &p_first, const StringName &p_second) {
+	NamedTexture *first = named_textures.getptr(NTKey(p_context, p_first));
+	NamedTexture *second = named_textures.getptr(NTKey(p_context, p_second));
+	ERR_FAIL_NULL(first);
+	ERR_FAIL_NULL(second);
+	// Keep the cached layer views, dimensions and ownership with the texture.
+	SWAP(*first, *second);
 }
 
 Ref<RDTextureFormat> RenderSceneBuffersRD::_get_texture_format(const StringName &p_context, const StringName &p_texture_name) const {
@@ -417,11 +423,9 @@ RID RenderSceneBuffersRD::_get_texture_slice_view(const StringName &p_context, c
 }
 
 const RD::TextureFormat RenderSceneBuffersRD::get_texture_format(const StringName &p_context, const StringName &p_texture_name) const {
-	NTKey key(p_context, p_texture_name);
-
-	ERR_FAIL_COND_V(!named_textures.has(key), RD::TextureFormat());
-
-	return named_textures[key].format;
+	const NamedTexture *texture = named_textures.getptr(NTKey(p_context, p_texture_name));
+	ERR_FAIL_NULL_V(texture, RD::TextureFormat());
+	return texture->format;
 }
 
 RID RenderSceneBuffersRD::get_texture_slice(const StringName &p_context, const StringName &p_texture_name, const uint32_t p_layer, const uint32_t p_mipmap, const uint32_t p_layers, const uint32_t p_mipmaps) {
@@ -429,11 +433,9 @@ RID RenderSceneBuffersRD::get_texture_slice(const StringName &p_context, const S
 }
 
 RID RenderSceneBuffersRD::get_texture_slice_view(const StringName &p_context, const StringName &p_texture_name, const uint32_t p_layer, const uint32_t p_mipmap, const uint32_t p_layers, const uint32_t p_mipmaps, RD::TextureView p_view) {
-	NTKey key(p_context, p_texture_name);
-
-	// check if this is a known texture
-	ERR_FAIL_COND_V(!named_textures.has(key), RID());
-	NamedTexture &named_texture = named_textures[key];
+	NamedTexture *texture = named_textures.getptr(NTKey(p_context, p_texture_name));
+	ERR_FAIL_NULL_V(texture, RID());
+	NamedTexture &named_texture = *texture;
 	ERR_FAIL_COND_V(named_texture.texture.is_null(), RID());
 
 	// check if we're in bounds
@@ -453,8 +455,8 @@ RID RenderSceneBuffersRD::get_texture_slice_view(const StringName &p_context, co
 
 	// see if we have this
 	NTSliceKey slice_key(p_layer, p_layers, p_mipmap, p_mipmaps, p_view, slice_type);
-	if (named_texture.slices.has(slice_key)) {
-		return named_texture.slices[slice_key];
+	if (const RID *existing = named_texture.slices.getptr(slice_key)) {
+		return *existing;
 	}
 
 	// create our slice
@@ -481,34 +483,21 @@ RID RenderSceneBuffersRD::get_texture_slice_view(const StringName &p_context, co
 }
 
 Size2i RenderSceneBuffersRD::get_texture_slice_size(const StringName &p_context, const StringName &p_texture_name, const uint32_t p_mipmap) {
-	NTKey key(p_context, p_texture_name);
-
-	// check if this is a known texture
-	ERR_FAIL_COND_V(!named_textures.has(key), Size2i());
-	NamedTexture &named_texture = named_textures[key];
-	ERR_FAIL_COND_V(named_texture.texture.is_null(), Size2i());
-
-	// check if we're in bounds
-	ERR_FAIL_UNSIGNED_INDEX_V(p_mipmap, named_texture.format.mipmaps, Size2i());
-
-	// return our size
-	return named_texture.sizes[p_mipmap];
+	const NamedTexture *texture = named_textures.getptr(NTKey(p_context, p_texture_name));
+	ERR_FAIL_NULL_V(texture, Size2i());
+	ERR_FAIL_COND_V(texture->texture.is_null(), Size2i());
+	ERR_FAIL_UNSIGNED_INDEX_V(p_mipmap, texture->format.mipmaps, Size2i());
+	return texture->sizes[p_mipmap];
 }
 
 void RenderSceneBuffersRD::clear_context(const StringName &p_context) {
-	Vector<NTKey> to_free; // free these
-
-	// Find all entries for our context, we don't want to free them yet or our loop fails.
-	for (KeyValue<NTKey, NamedTexture> &E : named_textures) {
-		if (E.key.context == p_context) {
-			to_free.push_back(E.key);
+	for (auto it = named_textures.begin(); it;) {
+		auto current = it;
+		++it;
+		if (current->key.context == p_context) {
+			free_named_texture(current->value);
+			named_textures.remove(current);
 		}
-	}
-
-	// Now free these and remove them from our textures
-	for (NTKey &key : to_free) {
-		free_named_texture(named_textures[key]);
-		named_textures.erase(key);
 	}
 }
 
@@ -589,17 +578,15 @@ bool RenderSceneBuffersRD::has_custom_data(const StringName &p_name) {
 void RenderSceneBuffersRD::set_custom_data(const StringName &p_name, Ref<RenderBufferCustomDataRD> p_data) {
 	if (p_data.is_valid()) {
 		data_buffers[p_name] = p_data;
-	} else if (has_custom_data(p_name)) {
+	} else {
 		data_buffers.erase(p_name);
 	}
 }
 
 Ref<RenderBufferCustomDataRD> RenderSceneBuffersRD::get_custom_data(const StringName &p_name) const {
-	ERR_FAIL_COND_V(!data_buffers.has(p_name), Ref<RenderBufferCustomDataRD>());
-
-	Ref<RenderBufferCustomDataRD> ret = data_buffers[p_name];
-
-	return ret;
+	const Ref<RenderBufferCustomDataRD> *data = data_buffers.getptr(p_name);
+	ERR_FAIL_NULL_V(data, Ref<RenderBufferCustomDataRD>());
+	return *data;
 }
 
 // Depth texture

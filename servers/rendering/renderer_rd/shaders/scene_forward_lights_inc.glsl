@@ -559,9 +559,18 @@ void light_process_omni(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 			tangent *= omni_lights.data[idx].soft_shadow_size * omni_lights.data[idx].soft_shadow_scale;
 			bitangent *= omni_lights.data[idx].soft_shadow_size * omni_lights.data[idx].soft_shadow_scale;
 
+			uint n_samples = sc_penumbra_shadow_samples();
+#ifdef USING_MOBILE_RENDERER
+			const bool tiered_early_out = false;
+#else
+			bool tiered_early_out = sc_use_tiered_shadow_filter() && n_samples >= 8u && (n_samples & 1u) == 0u;
+#endif
+			uint half_n = n_samples >> 1;
+
 			SPEC_CONSTANT_LOOP_ANNOTATION
-			for (uint i = 0; i < sc_penumbra_shadow_samples(); i++) {
-				vec2 disk = disk_rotation * scene_data_block.data.penumbra_shadow_kernel[i].xy;
+			for (uint i = 0; i < n_samples; i++) {
+				uint k = tiered_early_out ? ((i < half_n) ? (i << 1) : (((i - half_n) << 1) + 1u)) : i;
+				vec2 disk = disk_rotation * scene_data_block.data.penumbra_shadow_kernel[k].xy;
 
 				vec3 pos = local_vert + tangent * disk.x + bitangent * disk.y;
 
@@ -584,6 +593,9 @@ void light_process_omni(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 					blocker_average += d;
 					blocker_count += 1.0;
 				}
+				if (tiered_early_out && i + 1u == half_n && (blocker_count == 0.0 || blocker_count == float(half_n))) {
+					break;
+				}
 			}
 
 			if (blocker_count > 0.0) {
@@ -598,8 +610,9 @@ void light_process_omni(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 				shadow = half(0.0);
 
 				SPEC_CONSTANT_LOOP_ANNOTATION
-				for (uint i = 0; i < sc_penumbra_shadow_samples(); i++) {
-					vec2 disk = disk_rotation * scene_data_block.data.penumbra_shadow_kernel[i].xy;
+				for (uint i = 0; i < n_samples; i++) {
+					uint k = tiered_early_out ? ((i < half_n) ? (i << 1) : (((i - half_n) << 1) + 1u)) : i;
+					vec2 disk = disk_rotation * scene_data_block.data.penumbra_shadow_kernel[k].xy;
 					vec3 pos = local_vert + tangent * disk.x + bitangent * disk.y;
 
 					pos = normalize(pos);
@@ -617,9 +630,13 @@ void light_process_omni(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 					pos.xy = pos.xy * 0.5 + 0.5;
 					pos.xy = uv_rect.xy + pos.xy * uv_rect.zw;
 					shadow += half(textureProj(sampler2DShadow(shadow_atlas, shadow_sampler), vec4(pos.xy, z_norm, 1.0)));
+					if (tiered_early_out && i + 1u == half_n && (shadow <= half(0.001) || shadow >= half(float(half_n) - 0.001))) {
+						shadow *= half(2.0);
+						break;
+					}
 				}
 
-				shadow /= half(sc_penumbra_shadow_samples());
+				shadow /= half(n_samples);
 				shadow = mix(half(1.0), shadow, half(omni_lights.data[idx].shadow_opacity));
 
 			} else {
@@ -880,14 +897,26 @@ void light_process_spot(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 			float uv_size = spot_lights.data[idx].soft_shadow_size * z_norm * spot_lights.data[idx].soft_shadow_scale;
 			vec2 clamp_max = spot_lights.data[idx].atlas_rect.xy + spot_lights.data[idx].atlas_rect.zw;
 
+			uint n_samples = sc_penumbra_shadow_samples();
+#ifdef USING_MOBILE_RENDERER
+			const bool tiered_early_out = false;
+#else
+			bool tiered_early_out = sc_use_tiered_shadow_filter() && n_samples >= 8u && (n_samples & 1u) == 0u;
+#endif
+			uint half_n = n_samples >> 1;
+
 			SPEC_CONSTANT_LOOP_ANNOTATION
-			for (uint i = 0; i < sc_penumbra_shadow_samples(); i++) {
-				vec2 suv = shadow_uv + (disk_rotation * scene_data_block.data.penumbra_shadow_kernel[i].xy) * uv_size;
+			for (uint i = 0; i < n_samples; i++) {
+				uint k = tiered_early_out ? ((i < half_n) ? (i << 1) : (((i - half_n) << 1) + 1u)) : i;
+				vec2 suv = shadow_uv + (disk_rotation * scene_data_block.data.penumbra_shadow_kernel[k].xy) * uv_size;
 				suv = clamp(suv, spot_lights.data[idx].atlas_rect.xy, clamp_max);
 				float d = textureLod(sampler2D(shadow_atlas, SAMPLER_LINEAR_CLAMP), suv, 0.0).r;
 				if (d > splane.z) {
 					blocker_average += d;
 					blocker_count += 1.0;
+				}
+				if (tiered_early_out && i + 1u == half_n && (blocker_count == 0.0 || blocker_count == float(half_n))) {
+					break;
 				}
 			}
 
@@ -900,13 +929,18 @@ void light_process_spot(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 				shadow = half(0.0);
 
 				SPEC_CONSTANT_LOOP_ANNOTATION
-				for (uint i = 0; i < sc_penumbra_shadow_samples(); i++) {
-					vec2 suv = shadow_uv + (disk_rotation * scene_data_block.data.penumbra_shadow_kernel[i].xy) * uv_size;
+				for (uint i = 0; i < n_samples; i++) {
+					uint k = tiered_early_out ? ((i < half_n) ? (i << 1) : (((i - half_n) << 1) + 1u)) : i;
+					vec2 suv = shadow_uv + (disk_rotation * scene_data_block.data.penumbra_shadow_kernel[k].xy) * uv_size;
 					suv = clamp(suv, spot_lights.data[idx].atlas_rect.xy, clamp_max);
 					shadow += half(textureProj(sampler2DShadow(shadow_atlas, shadow_sampler), vec4(suv, splane.z, 1.0)));
+					if (tiered_early_out && i + 1u == half_n && (shadow <= half(0.001) || shadow >= half(float(half_n) - 0.001))) {
+						shadow *= half(2.0);
+						break;
+					}
 				}
 
-				shadow /= half(sc_penumbra_shadow_samples());
+				shadow /= half(n_samples);
 				shadow = mix(half(1.0), shadow, half(spot_lights.data[idx].shadow_opacity));
 
 			} else {
@@ -1000,6 +1034,9 @@ void light_process_spot(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 
 // implementation of area lights with Linearly Transformed Cosines (LTC): https://eheitzresearch.wordpress.com/415-2/
 void light_process_area(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3 vertex_ddx, vec3 vertex_ddy, hvec3 f0, half roughness, half metallic, float taa_frame_count, hvec3 albedo, inout half alpha, vec2 screen_uv, hvec3 energy_compensation,
+#ifdef CLUSTERED_AREA_LIGHTS
+		mat3 area_matrix, vec2 area_fresnel,
+#endif
 #ifdef LIGHT_BACKLIGHT_USED
 		hvec3 backlight,
 #endif
@@ -1103,9 +1140,18 @@ void light_process_area(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 			tangent *= area_lights.data[idx].soft_shadow_size * area_lights.data[idx].soft_shadow_scale;
 			bitangent *= area_lights.data[idx].soft_shadow_size * area_lights.data[idx].soft_shadow_scale;
 
+			uint n_samples = sc_penumbra_shadow_samples();
+#ifdef USING_MOBILE_RENDERER
+			const bool tiered_early_out = false;
+#else
+			bool tiered_early_out = sc_use_tiered_shadow_filter() && n_samples >= 8u && (n_samples & 1u) == 0u;
+#endif
+			uint half_n = n_samples >> 1;
+
 			SPEC_CONSTANT_LOOP_ANNOTATION
-			for (uint i = 0; i < sc_penumbra_shadow_samples(); i++) {
-				vec2 disk = disk_rotation * scene_data_block.data.penumbra_shadow_kernel[i].xy;
+			for (uint i = 0; i < n_samples; i++) {
+				uint k = tiered_early_out ? ((i < half_n) ? (i << 1) : (((i - half_n) << 1) + 1u)) : i;
+				vec2 disk = disk_rotation * scene_data_block.data.penumbra_shadow_kernel[k].xy;
 
 				vec3 pos = local_vert + tangent * disk.x + bitangent * disk.y;
 
@@ -1124,6 +1170,9 @@ void light_process_area(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 					blocker_average += d;
 					blocker_count += 1.0;
 				}
+				if (tiered_early_out && i + 1u == half_n && (blocker_count == 0.0 || blocker_count == float(half_n))) {
+					break;
+				}
 			}
 
 			if (blocker_count > 0.0) {
@@ -1138,8 +1187,9 @@ void light_process_area(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 				shadow = half(0.0);
 
 				SPEC_CONSTANT_LOOP_ANNOTATION
-				for (uint i = 0; i < sc_penumbra_shadow_samples(); i++) {
-					vec2 disk = disk_rotation * scene_data_block.data.penumbra_shadow_kernel[i].xy;
+				for (uint i = 0; i < n_samples; i++) {
+					uint k = tiered_early_out ? ((i < half_n) ? (i << 1) : (((i - half_n) << 1) + 1u)) : i;
+					vec2 disk = disk_rotation * scene_data_block.data.penumbra_shadow_kernel[k].xy;
 					vec3 pos = local_vert + tangent * disk.x + bitangent * disk.y;
 
 					pos = normalize(pos);
@@ -1153,9 +1203,13 @@ void light_process_area(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 					pos.xy = pos.xy * 0.5 + 0.5;
 					pos.xy = uv_rect.xy + pos.xy * uv_rect.zw;
 					shadow += half(textureProj(sampler2DShadow(shadow_atlas, shadow_sampler), vec4(pos.xy, z_norm, 1.0)));
+					if (tiered_early_out && i + 1u == half_n && (shadow <= half(0.001) || shadow >= half(float(half_n) - 0.001))) {
+						shadow *= half(2.0);
+						break;
+					}
 				}
 
-				shadow /= half(sc_penumbra_shadow_samples());
+				shadow /= half(n_samples);
 				shadow = mix(half(1.0), shadow, half(area_lights.data[idx].shadow_opacity));
 
 			} else {
@@ -1203,7 +1257,15 @@ void light_process_area(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 	ltc_evaluate(vec3(normal), vec3(eye_vec), mat3(1), points, area_lights.data[idx].projector_rect, max_mipmap, area_light_atlas, SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP, ltc_diffuse, ltc_diffuse_tex_color);
 
 #if !defined(SPECULAR_DISABLED) || (defined(LIGHT_CODE_USED) && defined(AREA_LIGHT_CODE_USED))
-	ltc_evaluate_specular(vec3(normal), vec3(eye_vec), roughness, points, area_lights.data[idx].projector_rect, max_mipmap, area_light_atlas, SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP, SAMPLER_LINEAR_CLAMP, ltc_lut1, ltc_lut2, ltc_specular, ltc_fresnel, ltc_specular_tex_color);
+#ifdef CLUSTERED_AREA_LIGHTS
+	if (sc_plain_area_lights()) {
+		ltc_fresnel = area_fresnel;
+		ltc_evaluate(vec3(normal), vec3(eye_vec), area_matrix, points, area_lights.data[idx].projector_rect, max_mipmap, area_light_atlas, SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP, ltc_specular, ltc_specular_tex_color);
+	} else
+#endif
+	{
+		ltc_evaluate_specular(vec3(normal), vec3(eye_vec), roughness, points, area_lights.data[idx].projector_rect, max_mipmap, area_light_atlas, SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP, SAMPLER_LINEAR_CLAMP, ltc_lut1, ltc_lut2, ltc_specular, ltc_fresnel, ltc_specular_tex_color);
+	}
 	half f90 = clamp(dot(f0, hvec3(50.0 * 0.33)), metallic, half(1.0));
 	fresnel_color = f0 * max(half(ltc_fresnel.x), half(0.0)) + (f90 - f0) * max(half(ltc_fresnel.y), half(0.0));
 #endif
