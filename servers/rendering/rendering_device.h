@@ -1712,13 +1712,14 @@ private:
 		uint64_t operations_processed = 0;
 		uint64_t operations_submitted = 0;
 		uint64_t operations_counter = 0;
+		uint64_t operation_required = 0;
 		BinaryMutex operations_mutex;
 	};
 
 	TightLocalVector<TransferWorker *> transfer_worker_pool;
 	uint32_t transfer_worker_pool_size = 0;
 	uint32_t transfer_worker_pool_max_size = 1;
-	TightLocalVector<uint64_t> transfer_worker_operation_used_by_draw;
+	SafeFlag new_transfer_requests;
 	LocalVector<uint32_t> transfer_worker_pool_available_list;
 	LocalVector<RDD::TextureBarrier> transfer_worker_pool_texture_barriers;
 	BinaryMutex transfer_worker_pool_mutex;
@@ -1847,11 +1848,14 @@ private:
 		// Dedicated async compute pool, command buffers, and cross-queue semaphores (optional, Vulkan/D3D12).
 		RDD::CommandPoolID async_command_pool;
 		RDG::CommandBufferPool async_command_buffer_pool;
-		LocalVector<RDD::CommandBufferID> async_cmd_buffers;
-		LocalVector<RDD::SemaphoreID> async_sem_to_compute;
-		LocalVector<RDD::SemaphoreID> async_sem_to_gfx;
+		struct AsyncSlot {
+			RDD::CommandBufferID commands;
+			RDD::SemaphoreID to_compute;
+			RDD::SemaphoreID after_upload;
+			RDD::SemaphoreID to_graphics;
+		};
+		LocalVector<AsyncSlot> async_slots;
 		uint32_t async_slots_used = 0;
-		uint32_t async_active_slot = 0;
 		RDD::SemaphoreID async_pending_wait_semaphore;
 
 		// Signaled by the command buffer submission. Present must wait on this semaphore.

@@ -7091,7 +7091,6 @@ RenderingDevice::TransferWorker *RenderingDevice::_acquire_transfer_worker(uint3
 			transfer_worker->command_buffer = driver->command_buffer_create(transfer_worker->command_pool);
 			transfer_worker->index = transfer_worker_index;
 			transfer_worker_pool[transfer_worker_index] = transfer_worker;
-			transfer_worker_operation_used_by_draw[transfer_worker_index] = 0;
 			transfer_worker->thread_mutex.lock();
 		}
 	}
@@ -7207,8 +7206,10 @@ void RenderingDevice::_flush_barriers_for_transfer_worker(TransferWorker *p_tran
 void RenderingDevice::_check_transfer_worker_operation(uint32_t p_transfer_worker_index, uint64_t p_transfer_worker_operation) {
 	TransferWorker *transfer_worker = transfer_worker_pool[p_transfer_worker_index];
 	MutexLock lock(transfer_worker->operations_mutex);
-	uint64_t &dst_operation = transfer_worker_operation_used_by_draw[transfer_worker->index];
-	dst_operation = MAX(dst_operation, p_transfer_worker_operation);
+	if (p_transfer_worker_operation > transfer_worker->operation_required) {
+		transfer_worker->operation_required = p_transfer_worker_operation;
+		new_transfer_requests.set();
+	}
 }
 
 void RenderingDevice::_check_transfer_worker_buffer(Buffer *p_buffer) {
@@ -7242,12 +7243,17 @@ void RenderingDevice::_check_transfer_worker_index_array(IndexArray *p_index_arr
 }
 
 void RenderingDevice::_submit_transfer_workers(RDD::CommandBufferID p_draw_command_buffer) {
+	// On shutdown all workers must submit, including uploads no draw referenced.
+	if (p_draw_command_buffer && !new_transfer_requests.is_set()) {
+		return;
+	}
+	new_transfer_requests.clear();
 	MutexLock transfer_worker_lock(transfer_worker_pool_mutex);
 	for (uint32_t i = 0; i < transfer_worker_pool_size; i++) {
 		TransferWorker *worker = transfer_worker_pool[i];
 		if (p_draw_command_buffer) {
 			MutexLock lock(worker->operations_mutex);
-			if (worker->operations_processed >= transfer_worker_operation_used_by_draw[worker->index]) {
+			if (worker->operations_processed >= worker->operation_required) {
 				// The operation used by the draw has already been processed, we don't need to wait on the worker.
 				continue;
 			}
@@ -8112,7 +8118,6 @@ void RenderingDevice::_begin_frame(bool p_presented) {
 	frames[frame].command_buffer_pool.buffers_used = 0;
 	frames[frame].command_buffer_pool_submitted = 0;
 	frames[frame].async_slots_used = 0;
-	frames[frame].async_active_slot = 0;
 	frames[frame].async_pending_wait_semaphore = RDD::SemaphoreID();
 	frames[frame].async_command_buffer_pool.buffers_used = 0;
 
@@ -8311,26 +8316,26 @@ bool RenderingDevice::async_compute_begin(const TypedArray<RID> &p_read_textures
 	}
 
 	// Allocate/reuse async slot for this frame.
-	const uint32_t slot = f.async_slots_used;
-	while (slot >= f.async_cmd_buffers.size()) {
+	if (f.async_slots_used == f.async_slots.size()) {
 		RDD::CommandBufferID acb = driver->command_buffer_create(f.async_command_pool);
 		RDD::SemaphoreID s_to_c = driver->semaphore_create();
+		RDD::SemaphoreID s_after_upload = driver->semaphore_create();
 		RDD::SemaphoreID s_to_g = driver->semaphore_create();
-		if (!acb || !s_to_c || !s_to_g) {
+		if (!acb || !s_to_c || !s_after_upload || !s_to_g) {
 			if (s_to_c) {
 				driver->semaphore_free(s_to_c);
+			}
+			if (s_after_upload) {
+				driver->semaphore_free(s_after_upload);
 			}
 			if (s_to_g) {
 				driver->semaphore_free(s_to_g);
 			}
 			return false;
 		}
-		f.async_cmd_buffers.push_back(acb);
-		f.async_sem_to_compute.push_back(s_to_c);
-		f.async_sem_to_gfx.push_back(s_to_g);
+		f.async_slots.push_back({ acb, s_to_c, s_after_upload, s_to_g });
 	}
-	f.async_slots_used++;
-	f.async_active_slot = slot;
+	const Frame::AsyncSlot &slot = f.async_slots[f.async_slots_used++];
 
 	if (f.async_pending_wait_semaphore) {
 		while (f.semaphores_to_wait_stages.size() < f.semaphores_to_wait_on.size()) {
@@ -8341,11 +8346,10 @@ bool RenderingDevice::async_compute_begin(const TypedArray<RID> &p_read_textures
 		f.async_pending_wait_semaphore = RDD::SemaphoreID();
 	}
 
-	// Submit Phase 1 on main graphics queue signaling async_sem_to_compute.
-	_submit_current_graphics_segment(f.async_sem_to_compute[slot]);
+	_submit_current_graphics_segment(slot.to_compute);
 
 	// Switch draw_graph recording onto the dedicated async compute command buffer.
-	driver->command_buffer_begin(f.async_cmd_buffers[slot]);
+	driver->command_buffer_begin(slot.commands);
 	draw_graph.set_compute_only_queue(true);
 	draw_graph.begin(false);
 	async_compute_active = true;
@@ -8362,8 +8366,8 @@ void RenderingDevice::async_compute_end() {
 	ERR_FAIL_COND_MSG(draw_list.active || compute_list.active || raytracing_list.active, "Cannot end async compute while a command list is still active.");
 
 	Frame &f = frames[frame];
-	const uint32_t slot = f.async_active_slot;
-	RDD::CommandBufferID async_cb = f.async_cmd_buffers[slot];
+	const Frame::AsyncSlot &slot = f.async_slots[f.async_slots_used - 1];
+	RDD::CommandBufferID async_cb = slot.commands;
 
 #ifdef DEBUG_ENABLED
 	bool reorder_commands = draw_graph_reorder_commands;
@@ -8379,20 +8383,40 @@ void RenderingDevice::async_compute_end() {
 	}
 	driver->command_buffer_end(async_cb);
 
+	// Creating a descriptor after async_compute_begin() can introduce a new upload.
+	// Keep its layout transition on graphics so both queues see the initialized resource.
+	RDD::SemaphoreID inputs_ready = slot.to_compute;
+	if (new_transfer_requests.is_set()) {
+		const RDD::CommandBufferID uploads = _acquire_gfx_split_buffer(f);
+		ERR_FAIL_COND(!uploads);
+		driver->command_buffer_begin(uploads);
+		_submit_transfer_workers(uploads);
+		_submit_transfer_barriers(uploads);
+		driver->command_buffer_end(uploads);
+		f.semaphores_to_wait_on.push_back(inputs_ready);
+		inputs_ready = slot.after_upload;
+		RDD::CommandQueueSubmit upload_submit;
+		upload_submit.wait_semaphores = f.semaphores_to_wait_on;
+		upload_submit.cmd_buffers = uploads;
+		upload_submit.signal_semaphores = inputs_ready;
+		driver->command_queue_execute_batched(main_queue, upload_submit, RDD::FenceID(), {});
+		f.semaphores_to_wait_on.clear();
+	}
+
 	// Submit compute workload immediately to the hardware async compute queue, waiting specifically at COMPUTE_SHADER_BIT.
 	const BitField<RDD::PipelineStageBits> compute_wait_stage = RDD::PIPELINE_STAGE_COMPUTE_SHADER_BIT;
 	RDD::CommandQueueSubmit async_submit;
-	async_submit.wait_semaphores = f.async_sem_to_compute[slot];
+	async_submit.wait_semaphores = inputs_ready;
 	async_submit.wait_stages = compute_wait_stage;
 	async_submit.cmd_buffers = async_cb;
-	async_submit.signal_semaphores = f.async_sem_to_gfx[slot];
+	async_submit.signal_semaphores = slot.to_graphics;
 	driver->command_queue_execute_batched(async_compute_queue, async_submit, RDD::FenceID(), VectorView<RDD::SwapChainID>());
 
-	f.async_pending_wait_semaphore = f.async_sem_to_gfx[slot];
+	f.async_pending_wait_semaphore = slot.to_graphics;
 	draw_graph.set_compute_only_queue(false);
 	async_compute_active = false;
 
-	// Resume main graphics queue recording immediately (without waiting on async_sem_to_gfx) so Shadow Render overlaps.
+	// Record shadows on graphics now. The opaque pass waits for compute later.
 	RDD::CommandBufferID next_gfx = _acquire_gfx_split_buffer(f);
 	ERR_FAIL_COND(!next_gfx);
 	f.active_command_buffer = next_gfx;
@@ -8775,9 +8799,8 @@ Error RenderingDevice::initialize(RenderingContextDriver *p_context, DisplayServ
 	// Use the processor count as the max amount of transfer workers that can be created.
 	transfer_worker_pool_max_size = OS::get_singleton()->get_processor_count();
 
-	// Pre-allocate to avoid locking a mutex when indexing into them.
+	// Pre-allocate to keep the worker table stable during concurrent lookups.
 	transfer_worker_pool.resize(transfer_worker_pool_max_size);
-	transfer_worker_operation_used_by_draw.resize(transfer_worker_pool_max_size);
 
 	frames.resize(frame_count);
 
@@ -9294,11 +9317,10 @@ void RenderingDevice::finalize() {
 		if (frames[i].async_command_pool) {
 			driver->command_pool_free(frames[i].async_command_pool);
 		}
-		for (uint32_t j = 0; j < frames[i].async_sem_to_compute.size(); j++) {
-			driver->semaphore_free(frames[i].async_sem_to_compute[j]);
-		}
-		for (uint32_t j = 0; j < frames[i].async_sem_to_gfx.size(); j++) {
-			driver->semaphore_free(frames[i].async_sem_to_gfx[j]);
+		for (const Frame::AsyncSlot &slot : frames[i].async_slots) {
+			driver->semaphore_free(slot.to_compute);
+			driver->semaphore_free(slot.after_upload);
+			driver->semaphore_free(slot.to_graphics);
 		}
 		RDG::CommandBufferPool &async_pool = frames[i].async_command_buffer_pool;
 		for (uint32_t j = 0; j < async_pool.buffers.size(); j++) {
