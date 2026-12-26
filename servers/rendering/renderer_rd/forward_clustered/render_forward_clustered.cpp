@@ -6197,7 +6197,7 @@ RenderForwardClustered::RenderForwardClustered() {
 	instance_cull.trace = _is_p3b_opt_enabled("HAKUREI_RENDER_TRACE_INSTANCE_CULL", false);
 	opt_static_csm_cache = _is_p3b_opt_enabled("HAKUREI_RENDER_OPT_STATIC_CSM", true);
 	opt_shadow_layers = _is_p3b_opt_enabled("HAKUREI_RENDER_OPT_SHADOW_LAYERS", true);
-	opt_shadow_hold = _is_p3b_opt_enabled("HAKUREI_RENDER_OPT_SHADOW_HOLD", true);
+	opt_shadow_hold = _is_render_opt_enabled("HAKUREI_RENDER_OPT_SHADOW_HOLD");
 	trace_shadow_layers = _is_p3b_opt_enabled("HAKUREI_RENDER_TRACE_SHADOW_LAYERS", false);
 
 	gpu_hardware_tier = RD::get_singleton() ? RD::get_singleton()->get_gpu_hardware_tier() : int(RD::GPU_TIER_HIGH);
