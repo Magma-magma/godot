@@ -1076,7 +1076,8 @@ Error RenderingDevice::_staging_buffer_allocate(StagingBuffers &p_staging_buffer
 void RenderingDevice::_trim_upload_staging_blocks() {
 	// Keep a peak frame per in-flight frame plus one more for a new burst.
 	// Async downloads retain block indices until readback and cannot be compacted.
-	const int target = MAX(8u, MAX(1u, upload_peak_blocks) * (frames.size() + 1));
+	const uint32_t reserve = 8u * 1024 * 1024 / upload_staging_buffers.block_size;
+	const int target = MAX(reserve, MAX(1u, upload_peak_blocks) * (frames.size() + 1));
 	upload_peak_blocks = 0;
 	StagingBuffers &uploads = upload_staging_buffers;
 	const int count = uploads.blocks.size();
@@ -1120,7 +1121,8 @@ void RenderingDevice::_staging_buffer_execute_required_action(StagingBuffers &p_
 				p_staging_buffers.blocks.write[i].fill_amount = 0;
 			}
 
-			// Claim for current frame.
+			// The flush began a new frame and reset the count of claimed blocks.
+			p_staging_buffers.blocks_used = 1;
 			p_staging_buffers.blocks.write[p_staging_buffers.current].frame_used = frames_drawn;
 		} break;
 		case STAGING_REQUIRED_ACTION_STALL_PREVIOUS: {
@@ -7349,12 +7351,13 @@ void RenderingDevice::_trim_transfer_worker_buffers() {
 		return;
 	}
 
-	constexpr uint32_t reserve = 2 * 1024 * 1024;
 	for (uint32_t index : transfer_worker_pool_available_list) {
 		TransferWorker *worker = transfer_worker_pool[index];
 		MutexLock worker_lock(worker->thread_mutex);
 		const uint32_t peak = worker->staging_buffer_peak;
 		worker->staging_buffer_peak = 0;
+		// Retain capacity for recurring streaming bursts only on active workers.
+		const uint32_t reserve = (peak == 0 ? 2u : 8u) * 1024 * 1024;
 		if (worker->recording || worker->staging_buffer_size_allocated <= reserve || peak > worker->staging_buffer_size_allocated / 4) {
 			continue;
 		}
@@ -8237,11 +8240,16 @@ void RenderingDevice::_begin_frame(bool p_presented) {
 		download_staging_buffers.blocks_used = 0;
 	}
 
-	if ((frames_drawn % 128) == 0) {
-		_trim_upload_staging_blocks();
-	}
-	if ((frames_drawn % 512) == 0) {
-		_trim_transfer_worker_buffers();
+	// Synchronous readbacks can flush thousands of command buffers during
+	// a single load. Advance the demand window only at swap_buffers() or sync().
+	if (p_presented) {
+		upload_frame_count++;
+		if ((upload_frame_count % 128) == 0) {
+			_trim_upload_staging_blocks();
+		}
+		if ((upload_frame_count % 512) == 0) {
+			_trim_transfer_worker_buffers();
+		}
 	}
 
 	if (frames[frame].timestamp_count) {
@@ -8966,6 +8974,7 @@ Error RenderingDevice::initialize(RenderingContextDriver *p_context, DisplayServ
 	upload_staging_buffers.current = 0;
 	upload_staging_buffers.blocks_used = 0;
 	upload_peak_blocks = 0;
+	upload_frame_count = 0;
 	upload_staging_buffers.usage_bits = RDD::BUFFER_USAGE_TRANSFER_FROM_BIT;
 
 	download_staging_buffers.current = 0;

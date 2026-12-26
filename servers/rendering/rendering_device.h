@@ -200,6 +200,7 @@ private:
 	StagingBuffers upload_staging_buffers;
 	StagingBuffers download_staging_buffers;
 	uint32_t upload_peak_blocks = 0;
+	uint32_t upload_frame_count = 0;
 
 	struct Buffer {
 		RDD::BufferID driver_id;
