@@ -928,26 +928,39 @@ void ShaderRD::enable_group(int p_group) {
 
 	group_enabled.write[p_group] = true;
 
-	// Versions compiled on demand already have real RIDs for this group.
-	int first_variant = -1;
+	for (const RID &version_rid : version_owner.get_owned_list()) {
+		version_precompile_group(version_rid, p_group);
+	}
+}
+
+void ShaderRD::version_precompile_group(RID p_version, int p_group) {
+	ERR_FAIL_INDEX(p_group, group_enabled.size());
+	ERR_FAIL_COND(!group_enabled[p_group] && inactive_group_mode != InactiveGroupMode::COMPILE_ON_DEMAND);
+	Version *version = version_owner.get_or_null(p_version);
+	ERR_FAIL_NULL(version);
+
+	MutexLock lock(version->mutex);
+	if (version->dirty) {
+		// First use will already start all globally enabled groups.
+		if (version->initialize_needed || group_enabled[p_group]) {
+			return;
+		}
+		_compile_enabled_groups(version);
+	}
+	if (version->variants.is_empty() || version->group_compilation_tasks[p_group] != 0) {
+		return;
+	}
 	if (inactive_group_mode == InactiveGroupMode::COMPILE_ON_DEMAND) {
+		// A finished group has real RIDs for all of its enabled variants.
 		for (int variant : group_to_variant_map[p_group]) {
 			if (variants_enabled[variant]) {
-				first_variant = variant;
-				break;
+				if (version->variants[variant].is_null()) {
+					_compile_version_start(version, p_group);
+				}
+				return;
 			}
 		}
-	}
-	for (const RID &version_rid : version_owner.get_owned_list()) {
-		Version *version = version_owner.get_or_null(version_rid);
-		MutexLock lock(version->mutex);
-		// New or dirty versions start all enabled groups together on first use.
-		if (version->dirty || version->variants.is_empty() || version->group_compilation_tasks[p_group] != 0) {
-			continue;
-		}
-		if (first_variant >= 0 && version->variants[first_variant].is_valid()) {
-			continue;
-		}
+	} else {
 		_compile_version_start(version, p_group);
 	}
 }

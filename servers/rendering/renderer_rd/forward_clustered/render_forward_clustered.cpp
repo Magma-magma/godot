@@ -2501,7 +2501,6 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	}
 
 	if (scene_state.used_lightmap || scene_state.lightmaps_used > 0) {
-		scene_shader.shader.enable_group(SceneShaderForwardClustered::SHADER_GROUP_LIGHTMAP);
 		global_pipeline_data_required.use_lightmaps = true;
 	}
 
@@ -5367,6 +5366,10 @@ void RenderForwardClustered::_geometry_instance_add_surface_with_material(Geomet
 	}
 
 #if PRELOAD_PIPELINES_ON_SURFACE_CACHE_CONSTRUCTION
+	// Start these jobs together before pipeline generation asks for vertex masks.
+	if (ginstance->lightmap_instance.is_valid() || ginstance->lightmap_sh) {
+		scene_shader.shader.version_precompile_group(sdcache->shader->version, SceneShaderForwardClustered::SHADER_GROUP_LIGHTMAP);
+	}
 	geometry_surface_compilation_dirty_list.add(&sdcache->compilation_element);
 #endif
 }
