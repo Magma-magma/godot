@@ -31,6 +31,7 @@
 #include "render_forward_clustered.h"
 
 #include "core/object/callable_mp.h"
+#include "core/profiling/profiling.h"
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/mesh_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/render_data_rd.h"
@@ -50,6 +51,7 @@ static void report_instance_draws(const PackedByteArray &p_commands, int64_t p_b
 }
 
 void RenderForwardClustered::_queue_instance_culling(const RenderDataRD *p_render_data, const Size2i &p_size, uint32_t p_from, uint32_t p_count, bool p_far, bool p_pancake) {
+	GodotProfileZone("Forward+ queue instance culling");
 	const RenderSceneDataRD &scene = *p_render_data->scene_data;
 	const bool shadow = scene.shadow_pass;
 	if ((!shadow && (scene.view_count != 1 || scene.cam_orthogonal)) || get_debug_draw_mode() != RSE::VIEWPORT_DEBUG_DRAW_DISABLED) {
@@ -174,6 +176,7 @@ void RenderForwardClustered::_queue_instance_culling(const RenderDataRD *p_rende
 }
 
 void RenderForwardClustered::_dispatch_instance_culling(InstanceCullBatch &c, bool p_shadow) {
+	GodotProfileZone("Forward+ dispatch instance culling");
 	if (c.jobs.is_empty()) {
 		return;
 	}

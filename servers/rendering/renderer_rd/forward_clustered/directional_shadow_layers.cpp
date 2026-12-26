@@ -30,6 +30,7 @@
 
 #include "render_forward_clustered.h"
 
+#include "core/profiling/profiling.h"
 #include "servers/rendering/renderer_rd/framebuffer_cache_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/light_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/mesh_storage.h"
@@ -68,6 +69,7 @@ bool RenderForwardClustered::StaticShadowLayer::within_half_texel(const Transfor
 }
 
 bool RenderForwardClustered::_render_shadow_layer(const SceneState::ShadowPass &p_pass, RenderListParameters &p_params) {
+	GodotProfileZone("Forward+ directional shadow layer");
 	StaticShadowLayer &layer = static_shadow_layers[p_pass.static_layer];
 	RendererRD::MeshStorage *meshes = RendererRD::MeshStorage::get_singleton();
 	shadow_casters.clear();

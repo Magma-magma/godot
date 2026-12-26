@@ -8531,6 +8531,7 @@ bool RenderingDevice::async_compute_has_pending_work() const {
 }
 
 bool RenderingDevice::async_compute_begin(const TypedArray<RID> &p_read_textures, const TypedArray<RID> &p_write_textures) {
+	GodotProfileZone("Begin async compute");
 	ERR_RENDER_THREAD_GUARD_V(false);
 
 	if (!is_main_instance || !async_compute_queue || async_compute_active) {
@@ -8633,6 +8634,7 @@ bool RenderingDevice::async_compute_begin(const TypedArray<RID> &p_read_textures
 }
 
 void RenderingDevice::async_compute_end() {
+	GodotProfileZone("End async compute");
 	ERR_RENDER_THREAD_GUARD();
 
 	if (!async_compute_active) {
