@@ -489,10 +489,12 @@ public:
 private:
 	struct ShaderSpecialization {
 		BinaryMutex mutex;
-		Vector<RenderingShaderContainer::Shader> pending;
+		Vector<RenderingShaderContainer::Shader> encoded;
+		TightLocalVector<PipelineSpecializationConstant> constants;
+		Vector<PackedByteArray> specialized;
 		TightLocalVector<respv::Shader> stages;
 
-		void prepare();
+		Vector<PackedByteArray> specialize(Span<PipelineSpecializationConstant> p_constants);
 	};
 
 	struct ShaderInfo {

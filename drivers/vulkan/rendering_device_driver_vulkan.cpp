@@ -4567,36 +4567,101 @@ static bool _decode_vulkan_stage(const RenderingShaderContainer::Shader &p_shade
 	return !r_spirv.is_empty();
 }
 
-void RenderingDeviceDriverVulkan::ShaderSpecialization::prepare() {
-	// Several pipeline workers can specialize the same shader at once.
-	// Only the first request parses the modules. Later optimizations read immutable stages.
+#if RECORD_PIPELINE_STATISTICS
+static thread_local LocalVector<uint64_t> respv_run_time;
+#endif
+
+Vector<PackedByteArray> RenderingDeviceDriverVulkan::ShaderSpecialization::specialize(Span<PipelineSpecializationConstant> p_constants) {
+	DEV_ASSERT(!p_constants.is_empty());
 	MutexLock lock(mutex);
-	if (pending.is_empty()) {
-		return;
+	if (constants.span() == p_constants) {
+		return specialized;
 	}
 
-	PackedByteArray code;
-	PackedByteArray scratch;
-	stages.reserve(pending.size());
-	for (const RenderingShaderContainer::Shader &stage : pending) {
-		if (!_decode_vulkan_stage(stage, code, scratch)) {
-			ERR_PRINT("Failed to decode shader for specialization. Using the original Vulkan module.");
-			stages.push_back(respv::Shader());
+	// Most shaders use one set of constants across several graphics pipelines.
+	// On the second distinct set, switch permanently to sharing immutable parsed stages.
+	const bool first = !encoded.is_empty() && specialized.is_empty();
+	if (!encoded.is_empty()) {
+		PackedByteArray code;
+		PackedByteArray scratch;
+		stages.reserve(encoded.size());
+		for (const RenderingShaderContainer::Shader &stage : encoded) {
+			if (!_decode_vulkan_stage(stage, code, scratch)) {
+				ERR_PRINT("Failed to decode shader for specialization. Using the original Vulkan module.");
+				stages.push_back(respv::Shader());
+				continue;
+			}
+			respv::Shader parsed(code.ptr(), code.size(), true);
+			// Inlining owns its words. An empty stage uses the original Vulkan module.
+			parsed.extSpirvWords = nullptr;
+			parsed.extSpirvWordCount = 0;
+			if (first) {
+				stages.push_back(std::move(parsed));
+			} else {
+				// Compact the long-lived parser vectors to their used lengths.
+				stages.push_back(parsed);
+			}
+		}
+		if (!first) {
+			encoded.clear();
+			constants.reset();
+			// Earlier pipeline workers hold their own reference to these bytes.
+			specialized.clear();
+		}
+	}
+	if (!first) {
+		lock.temp_unlock();
+	}
+
+	thread_local LocalVector<respv::SpecConstant> spec_constants;
+	spec_constants.resize(p_constants.size());
+	for (uint32_t j = 0; j < p_constants.size(); j++) {
+		spec_constants[j].specId = p_constants[j].constant_id;
+		spec_constants[j].values.resize(1);
+		spec_constants[j].values[0] = p_constants[j].int_value;
+	}
+
+	thread_local std::vector<uint8_t> optimized;
+	respv::Options options;
+#if RESPV_DONT_REMOVE_DEAD_CODE
+	options.removeDeadCode = false;
+#endif
+	Vector<PackedByteArray> result;
+	result.resize(stages.size());
+	for (uint32_t i = 0; i < stages.size(); i++) {
+		if (stages[i].empty()) {
+#if RESPV_VERBOSE
+			print_line("re-spirv failed to parse the shader, skipping optimization.");
+#endif
 			continue;
 		}
-		respv::Shader parsed(code.ptr(), code.size(), true);
-		// Inlining owns its words. An empty stage uses the Vulkan specialization path.
-		parsed.extSpirvWords = nullptr;
-		parsed.extSpirvWordCount = 0;
-#if RESPV_VERBOSE
-		if (parsed.empty()) {
-			print_line("re-spirv failed to parse the shader, skipping optimization.");
-		}
+#if RECORD_PIPELINE_STATISTICS
+		const uint64_t start_time = OS::get_singleton()->get_ticks_usec();
 #endif
-		// Compact the parser's temporary vectors to their used lengths.
-		stages.push_back(parsed);
+		if (!respv::Optimizer::run(stages[i], spec_constants.ptr(), spec_constants.size(), optimized, options)) {
+#if RESPV_VERBOSE
+			print_line("re-spirv failed to optimize the shader.");
+#endif
+			continue;
+		}
+		result.write[i] = PackedByteArray(Span(optimized.data(), optimized.size()));
+#if RECORD_PIPELINE_STATISTICS
+		respv_run_time[i] = OS::get_singleton()->get_ticks_usec() - start_time;
+#endif
+#if RESPV_VERBOSE
+		String values;
+		for (uint32_t j = 0; j < p_constants.size(); j++) {
+			values += vformat("%d: %d ", p_constants[j].constant_id, p_constants[j].int_value);
+		}
+		print_line(vformat("re-spirv transformed stage %d from %d bytes to %d bytes with constants %s.", i, stages[i].inlinedSpirvWords.size() * sizeof(uint32_t), optimized.size(), values));
+#endif
 	}
-	pending.clear();
+	if (first) {
+		constants = p_constants;
+		specialized = result;
+		stages.reset();
+	}
+	return result;
 }
 
 RDD::ShaderID RenderingDeviceDriverVulkan::shader_create_from_container(const Ref<RenderingShaderContainer> &p_shader_container, const Vector<ImmutableSampler> &p_immutable_samplers) {
@@ -4848,7 +4913,7 @@ RDD::ShaderID RenderingDeviceDriverVulkan::shader_create_from_container(const Re
 	if (defer_respv) {
 		shader_info_ptr->specialization = memnew(ShaderSpecialization);
 		// Share just the encoded stages. The full container and reflection can now be released.
-		shader_info_ptr->specialization->pending = p_shader_container->shaders;
+		shader_info_ptr->specialization->encoded = p_shader_container->shaders;
 	}
 	return ShaderID(shader_info_ptr);
 }
@@ -6476,13 +6541,10 @@ RDD::PipelineID RenderingDeviceDriverVulkan::render_pipeline_create(
 			"Can't create Vulkan pipeline without shader module. Make sure shader modules are destroyed only after all associated pipelines are created.");
 	VkPipelineShaderStageCreateInfo *vk_pipeline_stages = ALLOCA_ARRAY(VkPipelineShaderStageCreateInfo, shader_info->vk_stages_create_info.size());
 
-	thread_local std::vector<uint8_t> respv_optimized_data;
-	thread_local LocalVector<respv::SpecConstant> respv_spec_constants;
 	thread_local LocalVector<VkShaderModule> respv_shader_modules;
 	thread_local LocalVector<VkSpecializationMapEntry> specialization_entries;
 
 #if RECORD_PIPELINE_STATISTICS
-	thread_local LocalVector<uint64_t> respv_run_time;
 	thread_local LocalVector<uint64_t> respv_size;
 	uint32_t stage_count = shader_info->vk_stages_create_info.size();
 	respv_run_time.clear();
@@ -6494,15 +6556,9 @@ RDD::PipelineID RenderingDeviceDriverVulkan::render_pipeline_create(
 	respv_shader_modules.clear();
 	specialization_entries.clear();
 
-	ShaderSpecialization *specialization = shader_info->specialization;
-	if (p_specialization_constants.size() && specialization) {
-		specialization->prepare();
-		respv_spec_constants.resize(p_specialization_constants.size());
-		for (uint32_t j = 0; j < p_specialization_constants.size(); j++) {
-			respv_spec_constants[j].specId = p_specialization_constants[j].constant_id;
-			respv_spec_constants[j].values.resize(1);
-			respv_spec_constants[j].values[0] = p_specialization_constants[j].int_value;
-		}
+	Vector<PackedByteArray> specialized;
+	if (p_specialization_constants.size() && shader_info->specialization) {
+		specialized = shader_info->specialization->specialize(Span(p_specialization_constants.ptr(), p_specialization_constants.size()));
 	}
 
 	for (uint32_t i = 0; i < shader_info->vk_stages_create_info.size(); i++) {
@@ -6510,55 +6566,29 @@ RDD::PipelineID RenderingDeviceDriverVulkan::render_pipeline_create(
 
 		if (p_specialization_constants.size()) {
 			bool use_pipeline_spec_constants = true;
-			if (specialization && !specialization->stages[i].empty()) {
+			if (!specialized.is_empty() && !specialized[i].is_empty()) {
 #if RECORD_PIPELINE_STATISTICS
-				uint64_t respv_start_time = OS::get_singleton()->get_ticks_usec();
+				const uint64_t respv_start_time = OS::get_singleton()->get_ticks_usec();
 #endif
-				// Attempt to optimize the shader using re-spirv before relying on the driver.
-				respv::Options respv_options;
-#if RESPV_DONT_REMOVE_DEAD_CODE
-				respv_options.removeDeadCode = false;
-#endif
-				if (respv::Optimizer::run(specialization->stages[i], respv_spec_constants.ptr(), respv_spec_constants.size(), respv_optimized_data, respv_options)) {
-#if RESPV_VERBOSE
-					String spec_constants;
-					for (uint32_t j = 0; j < p_specialization_constants.size(); j++) {
-						spec_constants += vformat("%d: %d", p_specialization_constants[j].constant_id, p_specialization_constants[j].int_value);
-						if (j < p_specialization_constants.size() - 1) {
-							spec_constants += ", ";
-						}
-					}
+				VkShaderModule shader_module = VK_NULL_HANDLE;
+				VkShaderModuleCreateInfo shader_module_create_info = {};
+				shader_module_create_info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+				shader_module_create_info.pCode = (const uint32_t *)specialized[i].ptr();
+				shader_module_create_info.codeSize = specialized[i].size();
 
-					print_line(vformat("re-spirv transformed the shader from %d bytes to %d bytes with constants %s (%d).", specialization->stages[i].inlinedSpirvWords.size() * sizeof(uint32_t), respv_optimized_data.size(), spec_constants, p_shader.id));
-#endif
+				POWERVR_ROGUE_SHADER_CRASH_WORKAROUND_MUTEX_LOCK
+				VkResult err = vkCreateShaderModule(vk_device, &shader_module_create_info, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_SHADER_MODULE), &shader_module);
+				POWERVR_ROGUE_SHADER_CRASH_WORKAROUND_MUTEX_UNLOCK
 
-					// Create the shader module with the optimized output.
-					VkShaderModule shader_module = VK_NULL_HANDLE;
-					VkShaderModuleCreateInfo shader_module_create_info = {};
-					shader_module_create_info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-					shader_module_create_info.pCode = (const uint32_t *)(respv_optimized_data.data());
-					shader_module_create_info.codeSize = respv_optimized_data.size();
-
-					POWERVR_ROGUE_SHADER_CRASH_WORKAROUND_MUTEX_LOCK
-					VkResult err = vkCreateShaderModule(vk_device, &shader_module_create_info, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_SHADER_MODULE), &shader_module);
-					POWERVR_ROGUE_SHADER_CRASH_WORKAROUND_MUTEX_UNLOCK
-
-					if (err == VK_SUCCESS) {
-						// Replace the module used in the creation info.
-						vk_pipeline_stages[i].module = shader_module;
-						respv_shader_modules.push_back(shader_module);
-						use_pipeline_spec_constants = false;
-					}
-
-#if RECORD_PIPELINE_STATISTICS
-					respv_run_time[i] = OS::get_singleton()->get_ticks_usec() - respv_start_time;
-					respv_size[i] = respv_optimized_data.size();
-#endif
-				} else {
-#if RESPV_VERBOSE
-					print_line("re-spirv failed to optimize the shader.");
-#endif
+				if (err == VK_SUCCESS) {
+					vk_pipeline_stages[i].module = shader_module;
+					respv_shader_modules.push_back(shader_module);
+					use_pipeline_spec_constants = false;
 				}
+#if RECORD_PIPELINE_STATISTICS
+				respv_run_time[i] += OS::get_singleton()->get_ticks_usec() - respv_start_time;
+				respv_size[i] = specialized[i].size();
+#endif
 			}
 
 			if (use_pipeline_spec_constants) {
