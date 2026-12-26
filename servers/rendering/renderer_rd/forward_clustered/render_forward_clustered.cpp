@@ -5352,6 +5352,9 @@ void RenderForwardClustered::_geometry_instance_add_surface_with_material(Geomet
 	}
 	if (ginstance->data->base_type == RSE::INSTANCE_MULTIMESH && sdcache->primitive == RSE::PRIMITIVE_TRIANGLES) {
 		sdcache->flags |= GeometryInstanceSurfaceDataCache::FLAG_CULL_MULTIMESH;
+	} else if (ginstance->data->base_type == RSE::INSTANCE_MESH && ginstance->mesh_instance.is_null() && ginstance->data->skeleton.is_null()) {
+		// set_skeleton() and set_mesh_instance() both invalidate the surface cache.
+		sdcache->flags |= GeometryInstanceSurfaceDataCache::FLAG_RIGID_MESH;
 	}
 	if (p_material->shader_data->uses_tangent && !p_material->shader_data->writes_tangent && !(format & RSE::ARRAY_FORMAT_TANGENT)) {
 		String shader_path = p_material->shader_data->path.is_empty() ? "" : "(" + p_material->shader_data->path + ")";

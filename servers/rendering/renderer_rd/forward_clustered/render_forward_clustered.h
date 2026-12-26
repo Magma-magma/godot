@@ -683,6 +683,7 @@ private:
 			FLAG_MASKED_DEPTH = 1 << 21,
 			FLAG_COMPRESSED_ATTRIBUTES = 1 << 22,
 			FLAG_CULL_MULTIMESH = 1 << 23,
+			FLAG_RIGID_MESH = 1 << 24,
 		};
 
 		union {
@@ -950,18 +951,13 @@ private:
 	/* Render shadows */
 
 	struct StaticShadowCaster {
-		uintptr_t surface = 0;
+		uint64_t surface = 0;
 		uint64_t transform_frame = 0;
 		RID vertices;
 		uint32_t geometry_revision = 0;
 		uint32_t lod_cull = 0;
 
 		bool operator<(const StaticShadowCaster &p_other) const { return surface < p_other.surface; }
-		bool operator==(const StaticShadowCaster &p_other) const {
-			return surface == p_other.surface && vertices == p_other.vertices && geometry_revision == p_other.geometry_revision &&
-					lod_cull == p_other.lod_cull && transform_frame == p_other.transform_frame;
-		}
-		bool operator!=(const StaticShadowCaster &p_other) const { return !(*this == p_other); }
 	};
 
 	struct StaticShadowLayer {
@@ -978,6 +974,11 @@ private:
 		uint32_t hits = 0;
 		uint32_t frames = 0;
 		uint32_t unchanged = 0;
+		bool matches_casters(const LocalVector<StaticShadowCaster> &p_current) const {
+			static_assert(std::has_unique_object_representations_v<StaticShadowCaster>);
+			return casters.size() == p_current.size() &&
+					(casters.is_empty() || memcmp(casters.ptr(), p_current.ptr(), casters.size() * sizeof(StaticShadowCaster)) == 0);
+		}
 		bool within_half_texel(const Transform3D &p_transform, const Projection &p_projection, const Size2i &p_size) const;
 	};
 	StaticShadowLayer static_shadow_layers[2];

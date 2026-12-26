@@ -101,8 +101,8 @@ bool RenderForwardClustered::_render_shadow_layer(const SceneState::ShadowPass &
 			const GeometryInstanceSurfaceDataCache *surface = p_params.elements[i];
 			const GeometryInstanceForwardClustered *owner = surface->owner;
 			const bool far = p_pass.far_shadow_pass && (surface->flags & GeometryInstanceSurfaceDataCache::FLAG_USES_SHARED_SHADOW_MATERIAL_FAR);
-			if ((!far && !(surface->flags & GeometryInstanceSurfaceDataCache::FLAG_USES_SHARED_SHADOW_MATERIAL)) ||
-					owner->data->base_type != RSE::INSTANCE_MESH || owner->mesh_instance.is_valid() || owner->data->skeleton.is_valid() ||
+			if (!(surface->flags & GeometryInstanceSurfaceDataCache::FLAG_RIGID_MESH) ||
+					(!far && !(surface->flags & GeometryInstanceSurfaceDataCache::FLAG_USES_SHARED_SHADOW_MATERIAL)) ||
 					owner->instance_count != 1 || owner->prev_transform_change_frame + 8 >= frame) {
 				fixed = false;
 				break;
@@ -128,7 +128,7 @@ bool RenderForwardClustered::_render_shadow_layer(const SceneState::ShadowPass &
 
 	// The render list is already sorted by draw key. Compare in that order first.
 	// Parallel culling can still reorder equal keys, so check the full set on a mismatch.
-	bool unchanged = layer.same_view && layer.casters.span() == shadow_casters.span();
+	bool unchanged = layer.same_view && layer.matches_casters(shadow_casters);
 	if (!unchanged && layer.same_view && layer.casters.size() == shadow_casters.size()) {
 		GodotProfileZone("Forward+ reorder shadow casters");
 		if (!layer.casters_sorted) {
@@ -136,7 +136,7 @@ bool RenderForwardClustered::_render_shadow_layer(const SceneState::ShadowPass &
 			layer.casters_sorted = true;
 		}
 		shadow_casters.sort();
-		unchanged = layer.casters.span() == shadow_casters.span();
+		unchanged = layer.matches_casters(shadow_casters);
 	}
 	if (trace_shadow_layers) {
 		layer.frames++;
