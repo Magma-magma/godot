@@ -964,6 +964,7 @@ private:
 			return surface == p_other.surface && vertices == p_other.vertices && geometry_revision == p_other.geometry_revision &&
 					lod_cull == p_other.lod_cull && transform_frame == p_other.transform_frame;
 		}
+		bool operator!=(const StaticShadowCaster &p_other) const { return !(*this == p_other); }
 	};
 
 	struct StaticShadowLayer {
@@ -974,6 +975,7 @@ private:
 		Transform3D transform;
 		Projection projection;
 		LocalVector<StaticShadowCaster> casters;
+		bool casters_sorted = false;
 		bool same_view = false;
 		bool valid = false;
 		uint32_t hits = 0;

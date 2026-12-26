@@ -126,11 +126,17 @@ bool RenderForwardClustered::_render_shadow_layer(const SceneState::ShadowPass &
 		first = end;
 	}
 
-	// Parallel culling can change submission order without changing the set of casters.
-	shadow_casters.sort();
-	bool unchanged = layer.same_view && layer.casters.size() == shadow_casters.size();
-	for (uint32_t i = 0; unchanged && i < shadow_casters.size(); i++) {
-		unchanged = layer.casters[i] == shadow_casters[i];
+	// The render list is already sorted by draw key. Compare in that order first.
+	// Parallel culling can still reorder equal keys, so check the full set on a mismatch.
+	bool unchanged = layer.same_view && layer.casters.span() == shadow_casters.span();
+	if (!unchanged && layer.same_view && layer.casters.size() == shadow_casters.size()) {
+		GodotProfileZone("Forward+ reorder shadow casters");
+		if (!layer.casters_sorted) {
+			layer.casters.sort();
+			layer.casters_sorted = true;
+		}
+		shadow_casters.sort();
+		unchanged = layer.casters.span() == shadow_casters.span();
 	}
 	if (trace_shadow_layers) {
 		layer.frames++;
@@ -143,6 +149,7 @@ bool RenderForwardClustered::_render_shadow_layer(const SceneState::ShadowPass &
 	// Seed a layer only after two identical sets. Keep the single draw list during movement.
 	if (!unchanged || shadow_static_draws.is_empty()) {
 		SWAP(layer.casters, shadow_casters);
+		layer.casters_sorted = false;
 		layer.valid = false;
 		return false;
 	}
