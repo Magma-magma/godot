@@ -4083,6 +4083,7 @@ RID RenderingDevice::vertex_array_create(uint32_t p_vertex_count, VertexFormatID
 		}
 
 		vertex_array.buffers.write[atf.binding] = buffer->driver_id;
+		vertex_array.has_dynamic_buffers |= buffer->usage.has_flag(RDD::BUFFER_USAGE_DYNAMIC_PERSISTENT_BIT);
 
 		if (unique_buffers.has(buf)) {
 			// No need to add dependencies multiple times.
@@ -5967,7 +5968,7 @@ void RenderingDevice::draw_list_bind_vertex_array(DrawListID p_list, RID p_verte
 #endif
 	draw_list.validation.vertex_array_size = vertex_array->vertex_count;
 
-	draw_graph.add_draw_list_bind_vertex_buffers(vertex_array->buffers, vertex_array->offsets);
+	draw_graph.add_draw_list_bind_vertex_buffers(vertex_array->buffers, vertex_array->offsets, vertex_array->has_dynamic_buffers);
 
 	for (int i = 0; i < vertex_array->draw_trackers.size(); i++) {
 		draw_graph.add_draw_list_usage(vertex_array->draw_trackers[i], RDG::RESOURCE_USAGE_VERTEX_BUFFER_READ);
@@ -5998,6 +5999,7 @@ void RenderingDevice::draw_list_bind_vertex_buffers_format(DrawListID p_list, Ve
 
 	FixedVector<RDD::BufferID, 32> driver_buffers;
 	driver_buffers.resize_initialized(p_vertex_buffers.size());
+	bool has_dynamic_buffers = false;
 
 	FixedVector<RDG::ResourceTracker *, 32> draw_trackers;
 
@@ -6052,6 +6054,7 @@ void RenderingDevice::draw_list_bind_vertex_buffers_format(DrawListID p_list, Ve
 #endif
 
 		driver_buffers[i] = buffer->driver_id;
+		has_dynamic_buffers |= buffer->usage.has_flag(RDD::BUFFER_USAGE_DYNAMIC_PERSISTENT_BIT);
 
 		if (buffer->draw_tracker != nullptr) {
 			draw_trackers.push_back(buffer->draw_tracker);
@@ -6060,7 +6063,7 @@ void RenderingDevice::draw_list_bind_vertex_buffers_format(DrawListID p_list, Ve
 
 	draw_list.state.vertex_array = RID();
 
-	draw_graph.add_draw_list_bind_vertex_buffers(driver_buffers, offsets_span);
+	draw_graph.add_draw_list_bind_vertex_buffers(driver_buffers, offsets_span, has_dynamic_buffers);
 
 	for (RDG::ResourceTracker *tracker : draw_trackers) {
 		draw_graph.add_draw_list_usage(tracker, RDG::RESOURCE_USAGE_VERTEX_BUFFER_READ);
@@ -6176,10 +6179,10 @@ bool RenderingDevice::_bind_uniform_sets(ListBindings &state) {
 			// Each graph instruction packs eight four-bit frame indices. End the
 			// batch before the next set would exceed that capacity.
 			constexpr uint32_t offsets_per_bind = 32 / 4;
-			dynamic_buffers += uniform_set->dynamic_buffer_count;
-			if (dynamic_buffers > offsets_per_bind && i != first) {
+			if (dynamic_buffers + uniform_set->dynamic_buffer_count > offsets_per_bind && i != first) {
 				break;
 			}
+			dynamic_buffers += uniform_set->dynamic_buffer_count;
 			_uniform_set_update_shared(uniform_set);
 			_uniform_set_update_clears(uniform_set);
 			if constexpr (p_compute) {
@@ -6192,9 +6195,9 @@ bool RenderingDevice::_bind_uniform_sets(ListBindings &state) {
 		} while (descriptor_set_batching && (pending & (1u << i)));
 
 		if constexpr (p_compute) {
-			draw_graph.add_compute_list_bind_uniform_sets(state.pipeline_shader_driver_id, VectorView(ids, i - first), first, i - first);
+			draw_graph.add_compute_list_bind_uniform_sets(state.pipeline_shader_driver_id, VectorView(ids, i - first), first, i - first, dynamic_buffers != 0);
 		} else {
-			draw_graph.add_draw_list_bind_uniform_sets(state.pipeline_shader_driver_id, VectorView(ids, i - first), first, i - first);
+			draw_graph.add_draw_list_bind_uniform_sets(state.pipeline_shader_driver_id, VectorView(ids, i - first), first, i - first, dynamic_buffers != 0);
 		}
 	}
 	state.bound_sets = state.required_sets;

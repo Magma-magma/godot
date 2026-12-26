@@ -822,10 +822,10 @@ private:
 	HashMap<VertexFormatID, VertexDescriptionCache> vertex_formats;
 
 	struct VertexArray {
-		RID buffer;
 		VertexFormatID description;
 		int vertex_count = 0;
 		uint32_t max_instances_allowed = 0;
+		bool has_dynamic_buffers = false;
 
 		Vector<RDD::BufferID> buffers; // Not owned, just referenced.
 		Vector<RDG::ResourceTracker *> draw_trackers; // Not owned, just referenced.
