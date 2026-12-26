@@ -244,6 +244,50 @@ void clip_quad_to_horizon(inout vec3 L[5], out int vertex_count) {
 	}
 }
 
+#ifdef CLUSTERED_AREA_LIGHTS
+// A half-plane cuts a rectangle in at most two edges. Rotate the first
+// surviving corner to slot 0 and clip the two ends of the surviving run.
+void clip_area_rectangle(inout vec3 L[5], out int n) {
+	bvec4 above = greaterThan(vec4(L[0].y, L[1].y, L[2].y, L[3].y), vec4(0.0));
+	if (all(above)) {
+		L[4] = L[0];
+		n = 4;
+		return;
+	}
+	if (!any(above)) {
+		n = 0;
+		return;
+	}
+
+	bool start1 = above.y && !above.x;
+	bool start2 = above.z && !above.y;
+	bool start3 = above.w && !above.z;
+	vec3 a = start1 ? L[1] : start2 ? L[2] : start3 ? L[3] : L[0];
+	vec3 b = start1 ? L[2] : start2 ? L[3] : start3 ? L[0] : L[1];
+	vec3 c = start1 ? L[3] : start2 ? L[0] : start3 ? L[1] : L[2];
+	vec3 d = start1 ? L[0] : start2 ? L[1] : start3 ? L[2] : L[3];
+	vec3 entry = -d.y * a + a.y * d;
+	L[0] = a;
+	if (b.y <= 0.0) {
+		L[1] = -b.y * a + a.y * b;
+		L[2] = entry;
+		L[3] = a;
+		n = 3;
+	} else if (c.y <= 0.0) {
+		L[1] = b;
+		L[2] = -c.y * b + b.y * c;
+		L[3] = entry;
+		n = 4;
+	} else {
+		L[1] = b;
+		L[2] = c;
+		L[3] = -d.y * c + c.y * d;
+		n = 5;
+	}
+	L[4] = n == 5 ? entry : a;
+}
+#endif
+
 float ltc_integrate_clipped_quad(vec3 L[5], vec3 L_proj[5], int vertices_above_horizon) {
 	float I;
 	I = integrate_edge(L_proj[0], L_proj[1], L[0], L[1]);
@@ -282,7 +326,15 @@ void ltc_evaluate(vec3 normal, vec3 eye_vec, mat3 M_inv, vec3 points[4], vec4 te
 	L_unclipped[3] = L[3];
 
 	int n;
+#ifdef CLUSTERED_AREA_LIGHTS
+	if ((sc_packed_1() & (1u << 27u)) != 0u) {
+		clip_area_rectangle(L, n);
+	} else {
+		clip_quad_to_horizon(L, n);
+	}
+#else
 	clip_quad_to_horizon(L, n);
+#endif
 	if (n == 0) {
 		integral = 0.0;
 		return;

@@ -2,6 +2,9 @@
 
 #extension GL_EXT_control_flow_attributes : require
 
+#ifndef USING_MOBILE_RENDERER
+#define CLUSTERED_AREA_LIGHTS
+#endif
 #include "area_lights_inc.glsl"
 
 // The clustered renderer packs three per-view bits for each shadow capability.
