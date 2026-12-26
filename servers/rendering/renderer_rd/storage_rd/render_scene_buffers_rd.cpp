@@ -396,6 +396,15 @@ RID RenderSceneBuffersRD::get_texture(const StringName &p_context, const StringN
 	return named_textures[key].texture;
 }
 
+void RenderSceneBuffersRD::swap_textures(const StringName &p_context, const StringName &p_first, const StringName &p_second) {
+	NamedTexture *first = named_textures.getptr(NTKey(p_context, p_first));
+	NamedTexture *second = named_textures.getptr(NTKey(p_context, p_second));
+	ERR_FAIL_NULL(first);
+	ERR_FAIL_NULL(second);
+	// Keep the cached layer views, dimensions and ownership with the texture.
+	SWAP(*first, *second);
+}
+
 Ref<RDTextureFormat> RenderSceneBuffersRD::_get_texture_format(const StringName &p_context, const StringName &p_texture_name) const {
 	Ref<RDTextureFormat> tf;
 	tf.instantiate();
