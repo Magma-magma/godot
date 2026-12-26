@@ -322,6 +322,15 @@ int32_t RenderingDeviceGraph::_add_to_write_list(int32_t p_command_index, Rect2i
 // Ensures all commands are 8-byte aligned.
 #define GRAPH_ALIGN(x) (((x) + 7u) & 0xFFFFFFF8u)
 
+void RenderingDeviceGraph::InstructionList::begin() {
+	data_offset = GRAPH_ALIGN(data.size());
+	data.resize(data_offset);
+	command_trackers.clear();
+	command_tracker_usages.clear();
+	stages.clear();
+	index++;
+}
+
 RenderingDeviceGraph::RecordedCommand *RenderingDeviceGraph::_allocate_command(uint32_t p_command_size, int32_t &r_command_index) {
 	uint32_t command_data_offset = command_data.size();
 	command_data_offset = GRAPH_ALIGN(command_data_offset);
@@ -1071,8 +1080,7 @@ void RenderingDeviceGraph::_run_draw_list_command(RDD::CommandBufferID p_command
 void RenderingDeviceGraph::_add_draw_list_begin(FramebufferCache *p_framebuffer_cache, RDD::RenderPassID p_render_pass, RDD::FramebufferID p_framebuffer, Rect2i p_region, VectorView<AttachmentOperation> p_attachment_operations, VectorView<RDD::RenderPassClearValue> p_attachment_clear_values, BitField<RDD::PipelineStageBits> p_stages, uint32_t p_breadcrumb, bool p_split_cmd_buffer) {
 	DEV_ASSERT(p_attachment_operations.size() == p_attachment_clear_values.size());
 
-	draw_instruction_list.clear();
-	draw_instruction_list.index++;
+	draw_instruction_list.begin();
 	draw_instruction_list.framebuffer_cache = p_framebuffer_cache;
 	draw_instruction_list.render_pass = p_render_pass;
 	draw_instruction_list.framebuffer = p_framebuffer;
@@ -1153,7 +1161,7 @@ void RenderingDeviceGraph::_run_render_commands(int32_t p_level, const RecordedC
 			} break;
 			case RecordedCommand::TYPE_RAYTRACING_LIST: {
 				const RecordedRaytracingListCommand *raytracing_list_command = reinterpret_cast<const RecordedRaytracingListCommand *>(command);
-				_run_raytracing_list_command(r_command_buffer, raytracing_list_command->instruction_data(), raytracing_list_command->instruction_data_size);
+				_run_raytracing_list_command(r_command_buffer, raytracing_list_command->instruction_data(raytracing_instruction_list), raytracing_list_command->instruction_data_size);
 			} break;
 			case RecordedCommand::TYPE_COMPUTE_LIST: {
 				if (driver_workarounds.avoid_compute_after_draw && workarounds_state.draw_list_found) {
@@ -1178,7 +1186,7 @@ void RenderingDeviceGraph::_run_render_commands(int32_t p_level, const RecordedC
 
 				const RecordedComputeListCommand *compute_list_command = reinterpret_cast<const RecordedComputeListCommand *>(command);
 				driver->command_begin_compute_pass(r_command_buffer);
-				_run_compute_list_command(r_command_buffer, compute_list_command->instruction_data(), compute_list_command->instruction_data_size);
+				_run_compute_list_command(r_command_buffer, compute_list_command->instruction_data(compute_instruction_list), compute_list_command->instruction_data_size);
 				driver->command_end_compute_pass(r_command_buffer);
 			} break;
 			case RecordedCommand::TYPE_DRAW_LIST: {
@@ -1221,7 +1229,7 @@ void RenderingDeviceGraph::_run_render_commands(int32_t p_level, const RecordedC
 
 				if (framebuffer && render_pass) {
 					driver->command_begin_render_pass(r_command_buffer, render_pass, framebuffer, draw_list_command->command_buffer_type, draw_list_command->region, clear_values);
-					_run_draw_list_command(r_command_buffer, draw_list_command->instruction_data(), draw_list_command->instruction_data_size);
+					_run_draw_list_command(r_command_buffer, draw_list_command->instruction_data(draw_instruction_list), draw_list_command->instruction_data_size);
 					driver->command_end_render_pass(r_command_buffer);
 				}
 			} break;
@@ -1880,8 +1888,9 @@ void RenderingDeviceGraph::begin(bool p_reset_secondary_command_buffers) {
 	if (p_reset_secondary_command_buffers) {
 		frames[frame].secondary_command_buffers_used = 0;
 	}
-	draw_instruction_list.index = 0;
-	compute_instruction_list.index = 0;
+	draw_instruction_list.reset();
+	compute_instruction_list.reset();
+	raytracing_instruction_list.reset();
 	tracking_frame++;
 
 #ifdef DEV_ENABLED
@@ -2049,8 +2058,7 @@ void RenderingDeviceGraph::add_driver_callback(RDD::DriverCallback p_callback, v
 }
 
 void RenderingDeviceGraph::add_raytracing_list_begin() {
-	raytracing_instruction_list.clear();
-	raytracing_instruction_list.index++;
+	raytracing_instruction_list.begin();
 }
 
 void RenderingDeviceGraph::add_raytracing_list_bind_pipeline(RDD::RaytracingPipelineID p_pipeline) {
@@ -2124,22 +2132,18 @@ void RenderingDeviceGraph::add_raytracing_list_usages(VectorView<ResourceTracker
 
 void RenderingDeviceGraph::add_raytracing_list_end() {
 	int32_t command_index;
-	uint32_t instruction_data_size = raytracing_instruction_list.data.size();
-	uint32_t command_size = sizeof(RecordedRaytracingListCommand) + instruction_data_size;
-	RecordedRaytracingListCommand *command = static_cast<RecordedRaytracingListCommand *>(_allocate_command(command_size, command_index));
+	RecordedRaytracingListCommand *command = static_cast<RecordedRaytracingListCommand *>(_allocate_command(sizeof(RecordedRaytracingListCommand), command_index));
 	command->type = RecordedCommand::TYPE_RAYTRACING_LIST;
 	command->self_stages = raytracing_instruction_list.stages;
-	command->instruction_data_size = instruction_data_size;
-	memcpy(command->instruction_data(), raytracing_instruction_list.data.ptr(), instruction_data_size);
+	command->record_instructions(raytracing_instruction_list);
 	_add_command_to_graph(raytracing_instruction_list.command_trackers.ptr(), raytracing_instruction_list.command_tracker_usages.ptr(), raytracing_instruction_list.command_trackers.size(), command_index, command);
 }
 
 void RenderingDeviceGraph::add_compute_list_begin(RDD::BreadcrumbMarker p_phase, uint32_t p_breadcrumb_data) {
-	compute_instruction_list.clear();
+	compute_instruction_list.begin();
 #if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
 	compute_instruction_list.breadcrumb = p_breadcrumb_data | (p_phase & ((1 << 16) - 1));
 #endif
-	compute_instruction_list.index++;
 }
 
 void RenderingDeviceGraph::add_compute_list_bind_pipeline(RDD::PipelineID p_pipeline) {
@@ -2231,13 +2235,10 @@ void RenderingDeviceGraph::add_compute_list_usages(VectorView<ResourceTracker *>
 
 void RenderingDeviceGraph::add_compute_list_end() {
 	int32_t command_index;
-	uint32_t instruction_data_size = compute_instruction_list.data.size();
-	uint32_t command_size = sizeof(RecordedComputeListCommand) + instruction_data_size;
-	RecordedComputeListCommand *command = static_cast<RecordedComputeListCommand *>(_allocate_command(command_size, command_index));
+	RecordedComputeListCommand *command = static_cast<RecordedComputeListCommand *>(_allocate_command(sizeof(RecordedComputeListCommand), command_index));
 	command->type = RecordedCommand::TYPE_COMPUTE_LIST;
 	command->self_stages = compute_instruction_list.stages;
-	command->instruction_data_size = instruction_data_size;
-	memcpy(command->instruction_data(), compute_instruction_list.data.ptr(), instruction_data_size);
+	command->record_instructions(compute_instruction_list);
 	_add_command_to_graph(compute_instruction_list.command_trackers.ptr(), compute_instruction_list.command_tracker_usages.ptr(), compute_instruction_list.command_trackers.size(), command_index, command);
 }
 
@@ -2447,15 +2448,14 @@ void RenderingDeviceGraph::add_draw_list_end() {
 	uint32_t clear_values_size = sizeof(RDD::RenderPassClearValue) * draw_instruction_list.attachment_clear_values.size();
 	uint32_t trackers_count = framebuffer_cache != nullptr ? framebuffer_cache->trackers.size() : 0;
 	uint32_t trackers_and_ops_size = (sizeof(ResourceTracker *) + sizeof(RDD::AttachmentLoadOp) + sizeof(RDD::AttachmentStoreOp)) * trackers_count;
-	uint32_t instruction_data_size = draw_instruction_list.data.size();
-	uint32_t command_size = sizeof(RecordedDrawListCommand) + clear_values_size + trackers_and_ops_size + instruction_data_size;
+	uint32_t command_size = sizeof(RecordedDrawListCommand) + clear_values_size + trackers_and_ops_size;
 	RecordedDrawListCommand *command = static_cast<RecordedDrawListCommand *>(_allocate_command(command_size, command_index));
 	command->type = RecordedCommand::TYPE_DRAW_LIST;
 	command->self_stages = draw_instruction_list.stages;
 	command->framebuffer_cache = framebuffer_cache;
 	command->render_pass = draw_instruction_list.render_pass;
 	command->framebuffer = draw_instruction_list.framebuffer;
-	command->instruction_data_size = instruction_data_size;
+	command->record_instructions(draw_instruction_list);
 	command->command_buffer_type = RDD::COMMAND_BUFFER_TYPE_PRIMARY;
 	command->region = draw_instruction_list.region;
 #if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
@@ -2506,7 +2506,6 @@ void RenderingDeviceGraph::add_draw_list_end() {
 		clear_values[i] = draw_instruction_list.attachment_clear_values[i];
 	}
 
-	memcpy(command->instruction_data(), draw_instruction_list.data.ptr(), instruction_data_size);
 	_add_command_to_graph(draw_instruction_list.command_trackers.ptr(), draw_instruction_list.command_tracker_usages.ptr(), draw_instruction_list.command_trackers.size(), command_index, command);
 }
 

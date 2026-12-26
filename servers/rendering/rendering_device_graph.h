@@ -274,18 +274,22 @@ public:
 
 private:
 	struct InstructionList {
+		// Each graph owns a contiguous stream per list type. Recorded commands
+		// keep byte ranges, so growth cannot invalidate earlier commands.
 		LocalVector<uint8_t> data;
+		uint32_t data_offset = 0;
 		LocalVector<ResourceTracker *> command_trackers;
 		LocalVector<ResourceUsage> command_tracker_usages;
 		BitField<RDD::PipelineStageBits> stages = {};
 		int32_t index = 0;
 
-		void clear() {
+		void reset() {
 			data.clear();
-			command_trackers.clear();
-			command_tracker_usages.clear();
-			stages.clear();
+			data_offset = 0;
+			index = 0;
 		}
+
+		void begin();
 	};
 
 	struct ComputeInstructionList : InstructionList {
@@ -397,36 +401,31 @@ private:
 		void *userdata = nullptr;
 	};
 
-	struct RecordedRaytracingListCommand : RecordedCommand {
+	struct RecordedListCommand : RecordedCommand {
+		uint32_t instruction_data_offset = 0;
 		uint32_t instruction_data_size = 0;
 
-		_FORCE_INLINE_ uint8_t *instruction_data() {
-			return reinterpret_cast<uint8_t *>(&this[1]);
+		void record_instructions(const InstructionList &p_list) {
+			instruction_data_offset = p_list.data_offset;
+			instruction_data_size = p_list.data.size() - p_list.data_offset;
 		}
 
-		_FORCE_INLINE_ const uint8_t *instruction_data() const {
-			return reinterpret_cast<const uint8_t *>(&this[1]);
+		const uint8_t *instruction_data(const InstructionList &p_list) const {
+			DEV_ASSERT(instruction_data_offset + instruction_data_size <= p_list.data.size());
+			return instruction_data_size ? p_list.data.ptr() + instruction_data_offset : nullptr;
 		}
 	};
 
-	struct RecordedComputeListCommand : RecordedCommand {
-		uint32_t instruction_data_size = 0;
+	struct RecordedRaytracingListCommand : RecordedListCommand {};
+
+	struct RecordedComputeListCommand : RecordedListCommand {
 		uint32_t breadcrumb = 0;
-
-		_FORCE_INLINE_ uint8_t *instruction_data() {
-			return reinterpret_cast<uint8_t *>(&this[1]);
-		}
-
-		_FORCE_INLINE_ const uint8_t *instruction_data() const {
-			return reinterpret_cast<const uint8_t *>(&this[1]);
-		}
 	};
 
-	struct RecordedDrawListCommand : RecordedCommand {
+	struct RecordedDrawListCommand : RecordedListCommand {
 		FramebufferCache *framebuffer_cache = nullptr;
 		RDD::FramebufferID framebuffer;
 		RDD::RenderPassID render_pass;
-		uint32_t instruction_data_size = 0;
 		RDD::CommandBufferType command_buffer_type;
 		Rect2i region;
 		uint32_t clear_values_count = 0;
@@ -467,14 +466,6 @@ private:
 
 		_FORCE_INLINE_ const RDD::AttachmentStoreOp *store_ops() const {
 			return reinterpret_cast<const RDD::AttachmentStoreOp *>(&load_ops()[trackers_count]);
-		}
-
-		_FORCE_INLINE_ uint8_t *instruction_data() {
-			return reinterpret_cast<uint8_t *>(&store_ops()[trackers_count]);
-		}
-
-		_FORCE_INLINE_ const uint8_t *instruction_data() const {
-			return reinterpret_cast<const uint8_t *>(&store_ops()[trackers_count]);
 		}
 	};
 
