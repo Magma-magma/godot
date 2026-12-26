@@ -33,6 +33,7 @@
 #include "core/object/worker_thread_pool.h"
 #include "core/os/condition_variable.h"
 #include "core/os/thread_safe.h"
+#include "core/templates/fixed_vector.h"
 #include "core/templates/local_vector.h"
 #include "core/templates/rb_map.h"
 #include "core/templates/rb_set.h"
@@ -120,8 +121,22 @@ public:
 	};
 
 private:
-	HashMap<RID, HashSet<RID>> dependency_map; // IDs to IDs that depend on it.
-	HashMap<RID, HashSet<RID>> reverse_dependency_map; // Same as above, but in reverse.
+	// An index array has one dependency. Most vertex arrays have only a few.
+	// Reserve hash table storage for resources shared by more than four peers.
+	struct DependencySet {
+		FixedVector<RID, 4> inline_ids;
+		HashSet<RID> hashed_ids;
+
+		void insert(RID p_id);
+		bool erase(RID p_id);
+		bool is_empty() const { return inline_ids.is_empty() && hashed_ids.is_empty(); }
+		HashSet<RID>::Iterator begin() const _LIFETIME_BOUND_ {
+			return inline_ids.is_empty() ? hashed_ids.begin() : HashSet<RID>::Iterator(inline_ids.ptr(), inline_ids.size(), 0);
+		}
+		HashSet<RID>::Iterator end() const { return {}; }
+	};
+	HashMap<RID, DependencySet> dependency_map; // IDs to IDs that depend on it.
+	HashMap<RID, DependencySet> reverse_dependency_map; // Same as above, but in reverse.
 
 	void _add_dependency(RID p_id, RID p_depends_on);
 	void _remove_dependency(RID p_id, RID p_depends_on);

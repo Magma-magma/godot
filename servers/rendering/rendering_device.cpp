@@ -192,26 +192,51 @@ RenderingDevice *RenderingDevice::get_singleton() {
 /**** ID INFRASTRUCTURE ****/
 /***************************/
 
+void RenderingDevice::DependencySet::insert(RID p_id) {
+	if (hashed_ids.is_empty()) {
+		for (RID entry : inline_ids) {
+			if (entry == p_id) {
+				return;
+			}
+		}
+		if (!inline_ids.is_full()) {
+			inline_ids.push_back(p_id);
+			return;
+		}
+		for (RID entry : inline_ids) {
+			hashed_ids.insert(entry);
+		}
+		inline_ids.clear();
+	}
+	hashed_ids.insert(p_id);
+}
+
+bool RenderingDevice::DependencySet::erase(RID p_id) {
+	if (inline_ids.is_empty()) {
+		return hashed_ids.erase(p_id);
+	}
+	for (RID &entry : inline_ids) {
+		if (entry == p_id) {
+			// Match HashSet's removal order for recursive free_rid() calls.
+			entry = inline_ids[inline_ids.size() - 1];
+			inline_ids.pop_back();
+			return true;
+		}
+	}
+	return false;
+}
+
 void RenderingDevice::_add_dependency(RID p_id, RID p_depends_on) {
 	_THREAD_SAFE_METHOD_
 
-	HashSet<RID> *set = dependency_map.getptr(p_depends_on);
-	if (set == nullptr) {
-		set = &dependency_map.insert(p_depends_on, HashSet<RID>())->value;
-	}
-	set->insert(p_id);
-
-	set = reverse_dependency_map.getptr(p_id);
-	if (set == nullptr) {
-		set = &reverse_dependency_map.insert(p_id, HashSet<RID>())->value;
-	}
-	set->insert(p_depends_on);
+	dependency_map[p_depends_on].insert(p_id);
+	reverse_dependency_map[p_id].insert(p_depends_on);
 }
 
 void RenderingDevice::_remove_dependency(RID p_id, RID p_depends_on) {
 	_THREAD_SAFE_METHOD_
 
-	HashSet<RID> *set = dependency_map.getptr(p_depends_on);
+	DependencySet *set = dependency_map.getptr(p_depends_on);
 	if (set != nullptr) {
 		set->erase(p_id);
 	}
@@ -227,9 +252,9 @@ void RenderingDevice::_free_dependencies(RID p_id) {
 
 	// Direct dependencies must be freed.
 
-	HashMap<RID, HashSet<RID>>::Iterator E = dependency_map.find(p_id);
+	auto E = dependency_map.find(p_id);
 	if (E) {
-		while (E->value.size()) {
+		while (!E->value.is_empty()) {
 			free_rid(*E->value.begin());
 		}
 		dependency_map.remove(E);
@@ -240,10 +265,10 @@ void RenderingDevice::_free_dependencies(RID p_id) {
 
 	if (E) {
 		for (const RID &F : E->value) {
-			HashMap<RID, HashSet<RID>>::Iterator G = dependency_map.find(F);
+			auto G = dependency_map.find(F);
 			ERR_CONTINUE(!G);
-			ERR_CONTINUE(!G->value.has(p_id));
-			G->value.erase(p_id);
+			const bool removed = G->value.erase(p_id);
+			ERR_CONTINUE(!removed);
 		}
 
 		reverse_dependency_map.remove(E);
@@ -251,23 +276,7 @@ void RenderingDevice::_free_dependencies(RID p_id) {
 }
 
 void RenderingDevice::_replace_dependency(RID p_dependent, RID p_old_dependency, RID p_new_dependency) {
-	// Remove the edge: p_old_dependency -> p_dependent.
-	{
-		HashSet<RID> *set = dependency_map.getptr(p_old_dependency);
-		if (set) {
-			set->erase(p_dependent);
-		}
-	}
-
-	// Remove the reverse edge: p_dependent -> p_old_dependency.
-	{
-		HashSet<RID> *set = reverse_dependency_map.getptr(p_dependent);
-		if (set) {
-			set->erase(p_old_dependency);
-		}
-	}
-
-	// Add the new edge: p_new_dependency -> p_dependent.
+	_remove_dependency(p_dependent, p_old_dependency);
 	_add_dependency(p_dependent, p_new_dependency);
 }
 
@@ -7468,7 +7477,7 @@ bool RenderingDevice::_dependency_make_mutable(RID p_id, RID p_resource_id, RDG:
 
 bool RenderingDevice::_dependencies_make_mutable_recursive(RID p_id, RDG::ResourceTracker *p_resource_tracker) {
 	bool made_mutable = false;
-	HashMap<RID, HashSet<RID>>::Iterator E = dependency_map.find(p_id);
+	auto E = dependency_map.find(p_id);
 	if (E) {
 		for (RID rid : E->value) {
 			made_mutable = _dependency_make_mutable(rid, p_id, p_resource_tracker) || made_mutable;
@@ -7649,7 +7658,7 @@ void RenderingDevice::texture_replace_rid(RID p_old_texture, RID p_new_texture) 
 	// We must snapshot the set because we'll be mutating the dependency map.
 	LocalVector<RID> dependent_uniform_sets;
 	{
-		HashSet<RID> *deps = dependency_map.getptr(p_old_texture);
+		DependencySet *deps = dependency_map.getptr(p_old_texture);
 		if (deps) {
 			for (const RID &dep : *deps) {
 				if (uniform_set_owner.owns(dep)) {
@@ -7735,17 +7744,17 @@ void RenderingDevice::texture_replace_rid(RID p_old_texture, RID p_new_texture) 
 		new_us->driver_id = RDD::UniformSetID();
 
 		// Remove its dependency entries and free the temporary RID.
-		HashMap<RID, HashSet<RID>>::Iterator rev_it = reverse_dependency_map.find(new_us_rid);
+		auto rev_it = reverse_dependency_map.find(new_us_rid);
 		if (rev_it) {
 			for (const RID &dep_on : rev_it->value) {
-				HashSet<RID> *fwd = dependency_map.getptr(dep_on);
+				DependencySet *fwd = dependency_map.getptr(dep_on);
 				if (fwd) {
 					fwd->erase(new_us_rid);
 				}
 			}
 			reverse_dependency_map.remove(rev_it);
 		}
-		HashMap<RID, HashSet<RID>>::Iterator fwd_it = dependency_map.find(new_us_rid);
+		auto fwd_it = dependency_map.find(new_us_rid);
 		if (fwd_it) {
 			dependency_map.remove(fwd_it);
 		}
