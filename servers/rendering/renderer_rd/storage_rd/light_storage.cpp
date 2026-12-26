@@ -215,6 +215,7 @@ void LightStorage::light_set_color(RID p_light, const Color &p_color) {
 	ERR_FAIL_NULL(light);
 
 	light->color = p_color;
+	light->linear_color = p_color.srgb_to_linear();
 }
 
 void LightStorage::light_set_param(RID p_light, RSE::LightParam p_param, float p_value) {
@@ -782,10 +783,9 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 					light_data.energy *= RSG::camera_attributes->camera_attributes_get_exposure_normalization_factor(p_render_data->camera_attributes);
 				}
 
-				Color linear_col = light->color.srgb_to_linear();
-				light_data.color[0] = linear_col.r;
-				light_data.color[1] = linear_col.g;
-				light_data.color[2] = linear_col.b;
+				light_data.color[0] = light->linear_color.r;
+				light_data.color[1] = light->linear_color.g;
+				light_data.color[2] = light->linear_color.b;
 
 				light_data.specular = light->param[RSE::LIGHT_PARAM_SPECULAR];
 				light_data.volumetric_fog_energy = light->param[RSE::LIGHT_PARAM_VOLUMETRIC_FOG_ENERGY];
@@ -1021,7 +1021,6 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 		Transform3D light_transform = light_instance->transform;
 
 		float sign = light->negative ? -1 : 1;
-		Color linear_col = light->color.srgb_to_linear();
 
 		light_data.attenuation = light->param[RSE::LIGHT_PARAM_ATTENUATION];
 
@@ -1070,9 +1069,9 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 			energy *= RSG::camera_attributes->camera_attributes_get_exposure_normalization_factor(p_render_data->camera_attributes);
 		}
 
-		light_data.color[0] = linear_col.r * energy;
-		light_data.color[1] = linear_col.g * energy;
-		light_data.color[2] = linear_col.b * energy;
+		light_data.color[0] = light->linear_color.r * energy;
+		light_data.color[1] = light->linear_color.g * energy;
+		light_data.color[2] = light->linear_color.b * energy;
 		light_data.specular_amount = light->param[RSE::LIGHT_PARAM_SPECULAR] * 2.0;
 		light_data.volumetric_fog_energy = light->param[RSE::LIGHT_PARAM_VOLUMETRIC_FOG_ENERGY];
 		light_data.bake_mode = light->bake_mode;

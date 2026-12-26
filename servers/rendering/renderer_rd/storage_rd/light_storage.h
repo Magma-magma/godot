@@ -61,7 +61,7 @@ private:
 	struct Light {
 		RSE::LightType type;
 		float param[RSE::LIGHT_PARAM_MAX];
-		Color color = Color(1, 1, 1, 1);
+		Color linear_color = Color(1, 1, 1, 1);
 		RID projector;
 		bool shadow = false;
 		bool negative = false;
@@ -83,6 +83,7 @@ private:
 		RID area_texture;
 		uint64_t version = 0;
 		bool allow_contact_shadows = true;
+		Color color = Color(1, 1, 1, 1);
 
 		Dependency dependency;
 	};
@@ -564,6 +565,13 @@ public:
 		ERR_FAIL_NULL_V(light, Color());
 
 		return light->color;
+	}
+
+	Color light_get_linear_color(RID p_light) const {
+		const Light *light = light_owner.get_or_null(p_light);
+		ERR_FAIL_NULL_V(light, Color());
+
+		return light->linear_color;
 	}
 
 	_FORCE_INLINE_ bool light_is_distance_fade_enabled(RID p_light) {
