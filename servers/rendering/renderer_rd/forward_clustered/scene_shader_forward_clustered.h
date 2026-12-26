@@ -144,13 +144,7 @@ public:
 				uint32_t skip_alpha_discard : 1;
 				uint32_t fast_depth_skip_fragment : 1;
 				uint32_t use_tiered_shadow_filter : 1;
-				uint32_t skip_local_shadows : 3;
-				uint32_t skip_local_pcss : 3;
-				uint32_t filter_faint_lights : 1;
 				uint32_t plain_area_lights : 1;
-				uint32_t rough_area_lights : 1;
-				uint32_t compact_area_lights : 1;
-				uint32_t area_quadrature : 1;
 			};
 		};
 
@@ -267,7 +261,6 @@ public:
 		bool uses_alpha_clip = false;
 		bool uses_alpha_antialiasing = false;
 		bool uses_depth_prepass_alpha = false;
-		bool uses_geometric_prepass = false;
 		bool uses_discard = false;
 		bool writes_depth = false;
 		bool uses_roughness = false;

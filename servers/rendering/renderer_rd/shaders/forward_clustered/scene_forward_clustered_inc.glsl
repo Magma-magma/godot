@@ -194,6 +194,10 @@ bool sc_use_tiered_shadow_filter() {
 	return ((sc_packed_1() >> 17) & 1U) != 0;
 }
 
+bool sc_plain_area_lights() {
+	return ((sc_packed_1() >> 18) & 1U) != 0;
+}
+
 float sc_luminance_multiplier() {
 	// Not used in clustered renderer but we share some code with the mobile renderer that requires this.
 	return 1.0;

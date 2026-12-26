@@ -319,31 +319,6 @@ void ltc_evaluate(vec3 normal, vec3 eye_vec, mat3 M_inv, vec3 points[4], vec4 te
 	L[2] = M_inv * points[2];
 	L[3] = M_inv * points[3];
 
-#ifdef CLUSTERED_AREA_LIGHTS
-	if ((sc_packed_1() & (1u << 28u)) != 0u) {
-		// Integrate the cosine in transformed light space. A small panel wholly
-		// above the horizon has a smooth integrand y / |p|^4 and constant
-		// projected area. Use two Gauss points per axis only in this case.
-		vec3 center = 0.5 * (L[0] + L[2]);
-		vec3 u = 0.5 * (L[1] - L[0]);
-		vec3 v = 0.5 * (L[3] - L[0]);
-		float height = abs(u.y) + abs(v.y);
-		if (center.y + height <= 0.0) {
-			integral = 0.0;
-			return;
-		}
-		float diagonal = dot(u, u) + dot(v, v) + 2.0 * abs(dot(u, v));
-		if (center.y > height && diagonal < 0.09 * dot(center, center)) {
-			vec3 du = (u + v) * 0.57735026919;
-			vec3 dv = (u - v) * 0.57735026919;
-			vec4 positions_y = center.y + vec4(du.y, -du.y, dv.y, -dv.y);
-			vec4 rr = vec4(dot(center + du, center + du), dot(center - du, center - du),
-					dot(center + dv, center + dv), dot(center - dv, center - dv));
-			integral = abs(dot(center, cross(u, v))) * dot(positions_y, 1.0 / (rr * rr)) / M_PI;
-			return;
-		}
-	}
-#endif
 	vec3 L_unclipped[4];
 	L_unclipped[0] = L[0];
 	L_unclipped[1] = L[1];
@@ -352,8 +327,9 @@ void ltc_evaluate(vec3 normal, vec3 eye_vec, mat3 M_inv, vec3 points[4], vec4 te
 
 	int n;
 #ifdef CLUSTERED_AREA_LIGHTS
-	if ((sc_packed_1() & (1u << 27u)) != 0u) {
+	if (sc_plain_area_lights()) {
 		clip_area_rectangle(L, n);
+		texture_rect = vec4(0.0);
 	} else {
 		clip_quad_to_horizon(L, n);
 	}
