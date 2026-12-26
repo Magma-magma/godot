@@ -30,7 +30,10 @@
 
 #include "shader_rd.h"
 
+#include "shader_cache_version.gen.h"
+
 #include "core/config/engine.h"
+#include "core/config/project_settings.h"
 #include "core/io/compression.h"
 #include "core/io/dir_access.h"
 #include "core/io/file_access.h"
@@ -597,14 +600,15 @@ const String &ShaderRD::_version_get_sha1(Version *p_version) const {
 static const char *shader_file_header = "GDSC";
 static const uint32_t cache_file_version = 4;
 
-String ShaderRD::_get_cache_file_relative_path(Version *p_version, int p_group, const String &p_api_name) {
+String ShaderRD::_get_cache_file_relative_path(Version *p_version, int p_group, const String &p_api_name, bool p_user_dir) {
 	const String &sha1 = _version_get_sha1(p_version);
-	return name.path_join(group_sha256[p_group]).path_join(sha1) + "." + p_api_name + ".cache";
+	const String &key = !p_user_dir && !baked_group_sha256.is_empty() ? baked_group_sha256[p_group] : group_sha256[p_group];
+	return name.path_join(key).path_join(sha1) + "." + p_api_name + ".cache";
 }
 
 String ShaderRD::_get_cache_file_path(Version *p_version, int p_group, const String &p_api_name, bool p_user_dir) {
 	const String &shader_cache_dir = p_user_dir ? shader_cache_user_dir : shader_cache_res_dir;
-	String relative_path = _get_cache_file_relative_path(p_version, p_group, p_api_name);
+	String relative_path = _get_cache_file_relative_path(p_version, p_group, p_api_name, p_user_dir);
 	return shader_cache_dir.path_join(relative_path);
 }
 
@@ -1038,15 +1042,35 @@ void ShaderRD::initialize(const Vector<String> &p_variant_defines, const String 
 void ShaderRD::_initialize_cache() {
 	shader_cache_user_dir_valid = !shader_cache_user_dir.is_empty();
 	shader_cache_res_dir_valid = !shader_cache_res_dir.is_empty();
-	if (!shader_cache_user_dir_valid) {
-		return;
+	String user_base;
+#ifdef VULKAN_SHADER_COMPILER_HASH
+	if (shader_cache_user_dir_valid && OS::get_singleton()->get_current_rendering_driver_name() == "vulkan" && bool(GLOBAL_GET("rendering/shader_compiler/shader_cache/reuse_across_builds"))) {
+		// The original source strings can contain built-in includes. Hash the parsed
+		// stages so an edit to an include invalidates only shaders which use it.
+		StringBuilder stages;
+		stages.append("[VulkanCompiler]");
+		stages.append(VULKAN_SHADER_COMPILER_HASH);
+		stages.append("[GodotVersionNumber]");
+		stages.append(GODOT_VERSION_NUMBER);
+		stages.append("[DebugInfo]");
+		stages.append(Engine::get_singleton()->is_generate_spirv_debug_info_enabled() ? "1" : "0");
+		for (int i = 0; i < STAGE_TYPE_MAX; i++) {
+			for (const StageTemplate::Chunk &chunk : stage_templates[i].chunks) {
+				stages.append(itos(i) + ":" + itos(chunk.type) + ":" + itos(chunk.text.length()) + ":");
+				if (chunk.type == StageTemplate::Chunk::TYPE_CODE) {
+					stages.append(String(chunk.code));
+				} else if (chunk.type == StageTemplate::Chunk::TYPE_TEXT) {
+					stages.append(chunk.text.get_data());
+				}
+			}
+		}
+		user_base = stages.as_string().sha256_text();
+		baked_group_sha256.resize(group_sha256.size());
 	}
-
+#endif
 	for (const KeyValue<int, LocalVector<int>> &E : group_to_variant_map) {
 		StringBuilder hash_build;
 
-		hash_build.append("[base_hash]");
-		hash_build.append(base_sha256);
 		hash_build.append("[general_defines]");
 		hash_build.append(general_defines.get_data());
 		hash_build.append("[group_id]");
@@ -1061,7 +1085,14 @@ void ShaderRD::_initialize_cache() {
 			hash_build.append(uitos(dyn_buffer));
 		}
 
-		group_sha256[E.key] = hash_build.as_string().sha256_text();
+		const String layout = hash_build.as_string();
+		const String original = ("[base_hash]" + base_sha256 + layout).sha256_text();
+		if (user_base.is_empty()) {
+			group_sha256[E.key] = original;
+		} else {
+			baked_group_sha256[E.key] = original;
+			group_sha256[E.key] = ("[base_hash]" + user_base + layout).sha256_text();
+		}
 
 		if (!shader_cache_user_dir.is_empty()) {
 			// Validate if it's possible to write to all the directories required by in the user directory.
@@ -1133,7 +1164,7 @@ void ShaderRD::initialize(const Vector<VariantDefine> &p_variant_defines, const 
 		}
 	}
 
-	if (!shader_cache_user_dir.is_empty()) {
+	if (!shader_cache_user_dir.is_empty() || !shader_cache_res_dir.is_empty()) {
 		group_sha256.resize(max_group_id + 1);
 		_initialize_cache();
 	}

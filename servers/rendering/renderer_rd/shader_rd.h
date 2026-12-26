@@ -151,6 +151,7 @@ private:
 
 	String base_sha256;
 	LocalVector<String> group_sha256;
+	LocalVector<String> baked_group_sha256;
 
 	static inline ShaderVersionPairSet shader_versions_embedded_set;
 	static inline Mutex shader_versions_embedded_set_mutex;
@@ -184,7 +185,7 @@ private:
 	void _add_stage(const char *p_code, StageType p_stage_type);
 
 	const String &_version_get_sha1(Version *p_version) const;
-	String _get_cache_file_relative_path(Version *p_version, int p_group, const String &p_api_name);
+	String _get_cache_file_relative_path(Version *p_version, int p_group, const String &p_api_name, bool p_user_dir = false);
 	String _get_cache_file_path(Version *p_version, int p_group, const String &p_api_name, bool p_user_dir);
 	void _load_variant_from_cache(uint32_t p_variant, CompileData p_data);
 	bool _load_from_cache(Version *p_version, int p_group);
