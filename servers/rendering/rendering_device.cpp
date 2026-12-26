@@ -496,6 +496,33 @@ RID RenderingDevice::tlas_create(uint32_t p_max_instance_count, BitField<Acceler
 	return id;
 }
 
+uint64_t RenderingDevice::blas_get_allocation_size(RID p_blas) {
+	ERR_RENDER_THREAD_GUARD_V(0);
+	_THREAD_SAFE_METHOD_
+
+	const AccelerationStructure *blas = acceleration_structure_owner.get_or_null(p_blas);
+	ERR_FAIL_NULL_V(blas, 0);
+	ERR_FAIL_COND_V(blas->type != ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL, 0);
+
+	uint64_t bytes = driver->acceleration_structure_get_allocation_size(blas->driver_id);
+	if (bytes == 0) {
+		return 0;
+	}
+	if (blas->scratch_buffer) {
+		bytes += driver->buffer_get_allocation_size(blas->scratch_buffer);
+	}
+	// Multiple geometries can reference the same input buffer. Count each allocation once.
+	const HashSet<RID> *inputs = reverse_dependency_map.getptr(p_blas);
+	if (inputs) {
+		for (RID input : *inputs) {
+			const Buffer *buffer = vertex_buffer_owner.owns(input) ? vertex_buffer_owner.get_or_null(input) : index_buffer_owner.get_or_null(input);
+			ERR_FAIL_NULL_V(buffer, 0);
+			bytes += driver->buffer_get_allocation_size(buffer->driver_id);
+		}
+	}
+	return bytes;
+}
+
 Error RenderingDevice::blas_build(RID p_blas) {
 	ERR_RENDER_THREAD_GUARD_V(ERR_UNAVAILABLE);
 
@@ -9717,9 +9744,12 @@ void RenderingDevice::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("raytracing_pipeline_is_valid", "raytracing_pipeline"), &RenderingDevice::raytracing_pipeline_is_valid);
 
 	ClassDB::bind_method(D_METHOD("blas_create", "geometries", "flags"), &RenderingDevice::_blas_create);
+	ClassDB::bind_method(D_METHOD("blas_create_triangles", "vertex_buffer", "vertex_offset", "vertex_stride", "vertex_count", "vertex_format", "geom_flags", "as_flags"), &RenderingDevice::_blas_create_triangles);
 	ClassDB::bind_method(D_METHOD("tlas_create", "max_instance_count", "flags"), &RenderingDevice::tlas_create);
 	ClassDB::bind_method(D_METHOD("blas_build", "blas"), &RenderingDevice::blas_build);
+	ClassDB::bind_method(D_METHOD("blas_get_allocation_size", "blas"), &RenderingDevice::blas_get_allocation_size);
 	ClassDB::bind_method(D_METHOD("tlas_build", "tlas", "instances"), &RenderingDevice::_tlas_build);
+	ClassDB::bind_method(D_METHOD("tlas_build_packed", "tlas", "xforms", "blases", "flags", "hit_sbt_range", "mask"), &RenderingDevice::_tlas_build_packed, DEFVAL(0xFF));
 
 	ClassDB::bind_method(D_METHOD("hit_sbt_create", "raytracing_pipeline", "initial_hit_group_capacity"), &RenderingDevice::hit_sbt_create);
 	ClassDB::bind_method(D_METHOD("hit_sbt_set_pipeline", "hit_sbt", "raytracing_pipeline"), &RenderingDevice::hit_sbt_set_pipeline);
@@ -10697,6 +10727,17 @@ RID RenderingDevice::_blas_create(const TypedArray<RDAccelerationStructureGeomet
 	return blas_create(geometries, p_flags);
 }
 
+RID RenderingDevice::_blas_create_triangles(RID p_vertex_buffer, uint32_t p_vertex_offset, uint32_t p_vertex_stride, uint32_t p_vertex_count, DataFormat p_vertex_format, BitField<AccelerationStructureGeometryFlagBits> p_geom_flags, BitField<AccelerationStructureFlagBits> p_as_flags) {
+	AccelerationStructureGeometry geom;
+	geom.flags = p_geom_flags;
+	geom.vertex_buffer = p_vertex_buffer;
+	geom.vertex_offset = p_vertex_offset;
+	geom.vertex_stride = p_vertex_stride;
+	geom.vertex_count = p_vertex_count;
+	geom.vertex_format = p_vertex_format;
+	return blas_create(Span<AccelerationStructureGeometry>(&geom, 1), p_as_flags);
+}
+
 Error RenderingDevice::_tlas_build(RID p_tlas, const TypedArray<RDAccelerationStructureInstance> &p_instances) {
 	thread_local LocalVector<AccelerationStructureInstance> instances;
 	instances.resize(p_instances.size());
@@ -10705,6 +10746,36 @@ Error RenderingDevice::_tlas_build(RID p_tlas, const TypedArray<RDAccelerationSt
 		Ref<RDAccelerationStructureInstance> instance = p_instances[i];
 		ERR_FAIL_COND_V(instance.is_null(), ERR_INVALID_PARAMETER);
 		instances[i] = instance->base;
+	}
+
+	return tlas_build(p_tlas, instances);
+}
+
+Error RenderingDevice::_tlas_build_packed(RID p_tlas, const Vector<float> &p_xforms, const Vector<int64_t> &p_blases, const Vector<int32_t> &p_flags, HitShaderBindingTableRange p_hit_sbt_range, uint32_t p_mask) {
+	const int64_t count = p_blases.size();
+	ERR_FAIL_COND_V(count <= 0, ERR_INVALID_PARAMETER);
+	ERR_FAIL_COND_V(p_xforms.size() != count * 12 || p_flags.size() != count, ERR_INVALID_PARAMETER);
+
+	thread_local LocalVector<AccelerationStructureInstance> instances;
+	instances.resize(uint32_t(count));
+
+	const float *xf = p_xforms.ptr();
+	const int64_t *bl = p_blases.ptr();
+	const int32_t *fl = p_flags.ptr();
+	const uint8_t mask = uint8_t(p_mask & 0xFFu);
+
+	for (int64_t i = 0; i < count; i++) {
+		AccelerationStructureInstance &dst = instances[uint32_t(i)];
+		const float *m = xf + i * 12;
+		dst.transform.basis.rows[0] = Vector3(m[0], m[1], m[2]);
+		dst.transform.basis.rows[1] = Vector3(m[4], m[5], m[6]);
+		dst.transform.basis.rows[2] = Vector3(m[8], m[9], m[10]);
+		dst.transform.origin = Vector3(m[3], m[7], m[11]);
+		dst.id = uint32_t(i);
+		dst.mask = mask;
+		dst.hit_sbt_range = p_hit_sbt_range;
+		dst.flags = BitField<AccelerationStructureInstanceFlagBits>(uint32_t(fl[i]));
+		dst.blas = RID::from_uint64(uint64_t(bl[i]));
 	}
 
 	return tlas_build(p_tlas, instances);

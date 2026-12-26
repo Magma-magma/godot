@@ -802,6 +802,8 @@ public:
 
 	virtual void acceleration_structure_free(AccelerationStructureID p_acceleration_structure) = 0;
 	virtual uint32_t acceleration_structure_get_scratch_size_bytes(AccelerationStructureID p_acceleration_structure) = 0;
+	// Return zero if this backend cannot report the structure's storage allocation.
+	virtual uint64_t acceleration_structure_get_allocation_size(AccelerationStructureID p_acceleration_structure) { return 0; }
 
 	// ----- PIPELINE -----
 

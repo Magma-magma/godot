@@ -38,6 +38,13 @@
 				Once finished with your RID, you will want to free the RID using the RenderingDevice's [method free_rid] method.
 			</description>
 		</method>
+		<method name="blas_get_allocation_size" experimental="">
+			<return type="int" />
+			<param index="0" name="blas" type="RID" />
+			<description>
+				Returns the bytes allocated for [param blas], its current scratch buffer and its distinct vertex and index buffers. A buffer shared between multiple BLASes counts in each query. Call after [method blas_build] to include the build scratch allocation. Returns [code]0[/code] when the driver cannot report the allocation.
+			</description>
+		</method>
 		<method name="buffer_clear">
 			<return type="int" enum="Error" />
 			<param index="0" name="buffer" type="RID" />
