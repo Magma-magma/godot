@@ -36,13 +36,14 @@ layout(set = 0, binding = 3, std430) writeonly restrict buffer Commands {
 layout(push_constant, std430) uniform Params {
 	vec4 planes[6];
 	vec4 eye_focal;
+	uvec4 range;
 } params;
 
 shared uint counts[5];
 
 void main() {
 	uint lane = gl_LocalInvocationIndex;
-	Job job = jobs.data[gl_WorkGroupID.x];
+	Job job = jobs.data[params.range.x + gl_WorkGroupID.x];
 	if (lane < job.draws.z) {
 		counts[lane] = 0u;
 	}
