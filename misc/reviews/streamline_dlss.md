@@ -8,6 +8,9 @@ Code review of the two latest commits on `world-infra-4.8-stable`, 2026-12-26:
 This document records findings and changes no code. The review was done by reading the code. The engine was not built
 or run, so the failures below are derived from the source and not reproduced. Vendored files were not reviewed.
 
+Findings 11 to 14, and the corrected fix for finding 5, come from the owner's review of this document. Each was checked
+against the source before it was added.
+
 ## 1. The DLSS output is declared to the render graph as read-only
 
 `servers/rendering/renderer_rd/effects/dlss.cpp:295`
@@ -32,7 +35,9 @@ it to choose a dedicated internal-size texture. While it is false, the copy goes
 during the DLSS warmup, or while the DLSS mode is off, the image fills only a corner of the copy and the material samples
 the wrong area.
 
-**Fix:** keep the plain existence check for the copy decision, and test readiness separately in post-processing.
+**Fix:** keep the plain existence check for the copy decision, and test readiness separately in post-processing. Make the
+same split in the two SMAA readers (`smaa.cpp:150` and `172`). They have no effect today, because post-processing turns
+SMAA off for temporal upscalers.
 
 ## 3. DLSS auto exposure is disabled with no exposure supplied
 
@@ -68,7 +73,13 @@ searches. That file is loaded and runs with the user's rights.
 **How it fails:** `slEvaluateFeature` returns an error. The output is never written but is still shown, so the screen has a
 stale or unfilled image.
 
-**Fix:** record the failure in the context and make `is_ready()` return false, so that the internal image is used.
+A missing frame token has a similar result: `upscale()` returns before it adds the callback, but readiness is already
+set.
+
+**Fix:** a failure flag read by `is_ready()` is not enough. `render_forward_clustered.cpp:2952` chooses readiness before
+the deferred callback runs, so the flag would only protect the next frame. Mark the output ready only when the callback
+was added. If evaluation then fails, fill the output from the current internal image inside the callback, and reset the
+DLSS history on the next attempt.
 
 ## 6. Unsupported DLSS leaves a jittering image
 
@@ -130,3 +141,56 @@ later, so both use the last view's textures.
 written although it is shown.
 
 **Fix:** keep one context, with its own Streamline viewport, per view.
+
+## 11. F13 loses its logical key state
+
+`core/input/input.cpp:898`
+
+The Streamline latency ping takes over the F13 branch, so press and release never reach `keys_pressed`. The branch is not
+limited to builds or systems with Streamline. Physical key and key label states still change.
+
+**How it fails:** hold F13 and call `Input.is_key_pressed(KEY_F13)`. It returns false, while the physical key query
+returns true.
+
+**Fix:** restore the normal key path for F13 and handle the latency ping in the driver, for example through the PCL window
+message in `sl_pcl.h`. Check all three queries on press and release without the Streamline DLL.
+
+## 12. A second DLSS viewport can turn off Reflex for the first
+
+`servers/rendering/renderer_rd/effects/dlss.cpp:500`
+
+Every DLSS viewport writes the same process-wide Reflex requirement, whether or not it owns frame generation.
+
+**How it fails:** viewport A uses frame generation and viewport B uses only super resolution. B sets the requirement to
+false, and the ownership check below it leaves A generating frames. Unless the application requested Reflex itself, it is
+switched off when B is processed last.
+
+**Fix:** let only the viewport that owns frame generation change the requirement, including on teardown and failed
+activation.
+
+## 13. The motion decode shader does not check image bounds
+
+`servers/rendering/renderer_rd/shaders/effects/motion_vector_decode.glsl:24`
+
+The dispatch rounds up to 8x8 groups, and the shader reads and writes without comparing the position to the image size.
+
+**How it fails:** at a size such as 1287x724, the last groups access texels outside the velocity and depth images. No
+visible effect has been established.
+
+**Fix:** return before the first image access when either coordinate is outside `params.resolution`, as
+`taa_resolve.glsl` does.
+
+## 14. Lossy renderer optimizations are on by default
+
+`servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp:58` and
+`servers/rendering/renderer_rd/renderer_scene_render_rd.cpp:1182`
+
+Both helpers return true when their environment variables are missing, so every project gets the lossy depth prepass, shadow and
+filter shortcuts. This code predates the two reviewed commits. Separately, `dlss.cpp:400` selects preset K for the
+Ultra Quality mode when the preset is automatic, while the other modes use the SDK default.
+
+**How it fails:** a project runs on this engine without setting the variables. It gets reduced material and shadow quality
+that it never asked for.
+
+**Fix:** make the lossy options opt-in and let each project choose its policy. Use the SDK default for every automatic
+preset.
