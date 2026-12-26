@@ -419,10 +419,8 @@ Vector<String> ShaderRD::version_build_variant_stage_sources(RID p_version, int 
 	Version *version = version_owner.get_or_null(p_version);
 	ERR_FAIL_NULL_V(version, Vector<String>());
 
-	if (version->dirty) {
-		_initialize_version(version);
-	}
-
+	// Baking reads source only. Leave the runtime variants dirty until first use.
+	MutexLock lock(version->mutex);
 	CompileData compile_data;
 	compile_data.version = version;
 	compile_data.group = variant_to_group[p_variant];
@@ -547,10 +545,15 @@ String ShaderRD::version_get_cache_file_relative_path(RID p_version, int p_group
 	Version *version = version_owner.get_or_null(p_version);
 	ERR_FAIL_NULL_V(version, String());
 
+	MutexLock lock(version->mutex);
 	return _get_cache_file_relative_path(version, p_group, p_api_name);
 }
 
-String ShaderRD::_version_get_sha1(Version *p_version) const {
+const String &ShaderRD::_version_get_sha1(Version *p_version) const {
+	// All groups and target APIs share the source part of the cache path.
+	if (!p_version->cache_sha1.is_empty()) {
+		return p_version->cache_sha1;
+	}
 	StringBuilder hash_build;
 
 	hash_build.append("[uniforms]");
@@ -587,14 +590,15 @@ String ShaderRD::_version_get_sha1(Version *p_version) const {
 		hash_build.append(p_version->custom_defines[i].get_data());
 	}
 
-	return hash_build.as_string().sha1_text();
+	p_version->cache_sha1 = hash_build.as_string().sha1_text();
+	return p_version->cache_sha1;
 }
 
 static const char *shader_file_header = "GDSC";
 static const uint32_t cache_file_version = 4;
 
 String ShaderRD::_get_cache_file_relative_path(Version *p_version, int p_group, const String &p_api_name) {
-	String sha1 = _version_get_sha1(p_version);
+	const String &sha1 = _version_get_sha1(p_version);
 	return name.path_join(group_sha256[p_group]).path_join(sha1) + "." + p_api_name + ".cache";
 }
 
@@ -614,7 +618,8 @@ void ShaderRD::_load_variant_from_cache(uint32_t p_variant, CompileData p_data) 
 	RID shader = RD::get_singleton()->shader_create_from_bytecode_with_samplers(p_data.version->variant_data[variant], p_data.version->variants[variant], immutable_samplers);
 
 	if (shader.is_null()) {
-		p_data.version->group_loaded_from_cache.write[p_data.group] = false;
+		// Multiple variants from this group can fail on different workers.
+		p_data.version->group_loaded_from_cache[p_data.group].clear();
 		_compile_variant(p_variant, p_data);
 	} else {
 		p_data.version->variants.write[variant] = shader;
@@ -678,7 +683,7 @@ bool ShaderRD::_load_from_cache(Version *p_version, int p_group) {
 	compile_data.group = p_group;
 
 	// Set before spawning the group task. If a cached shader fails to load, this will be set to `false`, allowing the recompiled shader to be resaved to the cache.
-	p_version->group_loaded_from_cache.write[p_group] = true;
+	p_version->group_loaded_from_cache[p_group].set();
 
 	WorkerThreadPool::GroupID group_task = WorkerThreadPool::get_singleton()->add_template_group_task(this, &ShaderRD::_load_variant_from_cache, compile_data, variant_count, -1, true, "LoadVariantFromCache");
 	p_version->group_compilation_tasks.write[p_group] = group_task;
@@ -739,7 +744,7 @@ void ShaderRD::_compile_version_start(Version *p_version, int p_group) {
 
 	WorkerThreadPool::GroupID group_task = WorkerThreadPool::get_singleton()->add_template_group_task(this, &ShaderRD::_compile_variant, compile_data, group_to_variant_map[p_group].size(), -1, true, SNAME("ShaderCompilation"));
 	p_version->group_compilation_tasks.write[p_group] = group_task;
-	p_version->group_loaded_from_cache.write[p_group] = false;
+	p_version->group_loaded_from_cache[p_group].clear();
 }
 
 void ShaderRD::_compile_version_end(Version *p_version, int p_group) {
@@ -776,7 +781,7 @@ void ShaderRD::_compile_version_end(Version *p_version, int p_group) {
 		return;
 	}
 #if ENABLE_SHADER_CACHE
-	if (shader_cache_user_dir_valid && !p_version->group_loaded_from_cache[p_group]) {
+	if (shader_cache_user_dir_valid && !p_version->group_loaded_from_cache[p_group].is_set()) {
 		_save_to_cache(p_version, p_group);
 	}
 #endif
@@ -796,6 +801,7 @@ void ShaderRD::_compile_ensure_finished(Version *p_version) {
 }
 
 void ShaderRD::_version_set(Version *p_version, const HashMap<String, String> &p_code, const Vector<String> &p_custom_defines) {
+	p_version->cache_sha1 = String();
 	p_version->code_sections.clear();
 	for (const KeyValue<String, String> &E : p_code) {
 		p_version->code_sections[StringName(E.key.to_upper())] = E.value.utf8();
@@ -853,6 +859,7 @@ void ShaderRD::version_set_raytracing_code(RID p_version, const HashMap<String, 
 	ERR_FAIL_NULL(version);
 
 	MutexLock lock(version->mutex);
+	_compile_ensure_finished(version);
 	version->raygen_globals = p_raygen_globals.utf8();
 	version->any_hit_globals = p_any_hit_globals.utf8();
 	version->closest_hit_globals = p_closest_hit_globals.utf8();

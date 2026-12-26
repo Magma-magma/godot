@@ -34,6 +34,7 @@
 #include "core/templates/hash_map.h"
 #include "core/templates/local_vector.h"
 #include "core/templates/rid_owner.h"
+#include "core/templates/safe_refcount.h"
 #include "servers/rendering/rendering_device.h"
 #include "servers/rendering/rendering_server_types.h"
 
@@ -87,8 +88,9 @@ private:
 		CharString intersection_globals;
 		HashMap<StringName, CharString> code_sections;
 		Vector<CharString> custom_defines;
+		String cache_sha1;
 		Vector<WorkerThreadPool::GroupID> group_compilation_tasks;
-		Vector<bool> group_loaded_from_cache;
+		LocalVector<SafeFlag> group_loaded_from_cache;
 
 		Vector<Vector<uint8_t>> variant_data;
 		Vector<RID> variants;
@@ -181,7 +183,7 @@ private:
 
 	void _add_stage(const char *p_code, StageType p_stage_type);
 
-	String _version_get_sha1(Version *p_version) const;
+	const String &_version_get_sha1(Version *p_version) const;
 	String _get_cache_file_relative_path(Version *p_version, int p_group, const String &p_api_name);
 	String _get_cache_file_path(Version *p_version, int p_group, const String &p_api_name, bool p_user_dir);
 	void _load_variant_from_cache(uint32_t p_variant, CompileData p_data);
