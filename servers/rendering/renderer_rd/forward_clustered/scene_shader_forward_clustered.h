@@ -45,9 +45,14 @@ private:
 public:
 	enum ShaderGroup {
 		SHADER_GROUP_BASE, // Always compiled at the beginning.
-		SHADER_GROUP_ADVANCED,
+		SHADER_GROUP_MOTION,
 		SHADER_GROUP_MULTIVIEW,
 		SHADER_GROUP_ADVANCED_MULTIVIEW,
+		SHADER_GROUP_SPECULAR,
+		SHADER_GROUP_LIGHTMAP,
+		SHADER_GROUP_VOXEL_GI,
+		SHADER_GROUP_MATERIAL,
+		SHADER_GROUP_SDF,
 	};
 
 	// Not an enum because these values are constants that are processed as numbers
@@ -420,9 +425,7 @@ public:
 	void init(const String p_defines);
 	void set_default_specialization(const ShaderSpecialization &p_specialization);
 	void enable_multiview_shader_group();
-	void enable_advanced_shader_group(bool p_needs_multiview = false);
 	bool is_multiview_shader_group_enabled() const;
-	bool is_advanced_shader_group_enabled(bool p_multiview) const;
 	uint32_t get_pipeline_compilations(RSE::PipelineSource p_source);
 	RID get_default_shader_rd(bool p_is_multiview = false);
 };

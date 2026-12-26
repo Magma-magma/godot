@@ -2361,7 +2361,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		screen_size = rb->get_internal_size();
 
 		if (p_render_data->scene_data->calculate_motion_vectors) {
-			scene_shader.enable_advanced_shader_group(p_render_data->scene_data->view_count > 1);
+			scene_shader.shader.enable_group(SceneShaderForwardClustered::SHADER_GROUP_MOTION);
 
 			// Indicate pipelines for motion vectors are required.
 			global_pipeline_data_required.use_motion_vectors = true;
@@ -2495,25 +2495,28 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		rb_data->ensure_normal_roughness_texture();
 	}
 
-	if (using_sss || using_separate_specular || scene_state.used_lightmap || scene_state.lightmaps_used > 0 || using_voxelgi || global_surface_data.sss_used) {
-		scene_shader.enable_advanced_shader_group(p_render_data->scene_data->view_count > 1);
-	}
-
 	// Update the global pipeline requirements with all the features found to be in use in this scene.
 	if (depth_pass_mode == PASS_MODE_DEPTH_NORMAL_ROUGHNESS || global_surface_data.normal_texture_used) {
 		global_pipeline_data_required.use_normal_and_roughness = true;
 	}
 
 	if (scene_state.used_lightmap || scene_state.lightmaps_used > 0) {
+		scene_shader.shader.enable_group(SceneShaderForwardClustered::SHADER_GROUP_LIGHTMAP);
 		global_pipeline_data_required.use_lightmaps = true;
 	}
 
 	if (using_voxelgi) {
+		scene_shader.shader.enable_group(SceneShaderForwardClustered::SHADER_GROUP_VOXEL_GI);
 		global_pipeline_data_required.use_voxelgi = true;
 	}
 
 	if (using_separate_specular || global_surface_data.sss_used) {
+		scene_shader.shader.enable_group(SceneShaderForwardClustered::SHADER_GROUP_SPECULAR);
 		global_pipeline_data_required.use_separate_specular = true;
+	}
+
+	if (global_pipeline_data_required.use_multiview && (global_pipeline_data_required.use_motion_vectors || global_pipeline_data_required.use_lightmaps || global_pipeline_data_required.use_voxelgi || global_pipeline_data_required.use_separate_specular)) {
+		scene_shader.shader.enable_group(SceneShaderForwardClustered::SHADER_GROUP_ADVANCED_MULTIVIEW);
 	}
 
 	// Update the compiled pipelines if any of the requirements have changed.
@@ -3993,7 +3996,7 @@ void RenderForwardClustered::_render_material(const Transform3D &p_cam_transform
 	render_data.cluster_max_elements = 32;
 	render_data.instances = &p_instances;
 
-	scene_shader.enable_advanced_shader_group();
+	scene_shader.shader.enable_group(SceneShaderForwardClustered::SHADER_GROUP_MATERIAL);
 
 	_update_render_base_uniform_set();
 
@@ -4049,7 +4052,7 @@ void RenderForwardClustered::_render_uv2(const PagedArray<RenderGeometryInstance
 	render_data.cluster_max_elements = 32;
 	render_data.instances = &p_instances;
 
-	scene_shader.enable_advanced_shader_group();
+	scene_shader.shader.enable_group(SceneShaderForwardClustered::SHADER_GROUP_MATERIAL);
 
 	_update_render_base_uniform_set();
 
@@ -5022,7 +5025,7 @@ RID RenderForwardClustered::_setup_sdfgi_render_pass_uniform_set(RID p_albedo_te
 	if (scene_shader.default_shader_sdfgi_rd.is_null()) {
 		// The variant for SDF from the default material should only be retrieved when SDFGI is required.
 		ERR_FAIL_NULL_V(scene_shader.default_material_shader_ptr, RID());
-		scene_shader.enable_advanced_shader_group();
+		scene_shader.shader.enable_group(SceneShaderForwardClustered::SHADER_GROUP_SDF);
 		scene_shader.default_shader_sdfgi_rd = scene_shader.default_material_shader_ptr->get_shader_variant(SceneShaderForwardClustered::PIPELINE_VERSION_DEPTH_PASS_WITH_SDF, 0, true);
 		ERR_FAIL_COND_V(scene_shader.default_shader_sdfgi_rd.is_null(), RID());
 	}
@@ -5097,9 +5100,7 @@ void RenderForwardClustered::sdfgi_update(const Ref<RenderSceneBuffers> &p_rende
 		}
 	}
 
-	// Ensure advanced shaders are available if SDFGI is used.
-	// Call here as this is the first entry point for SDFGI.
-	scene_shader.enable_advanced_shader_group();
+	scene_shader.shader.enable_group(SceneShaderForwardClustered::SHADER_GROUP_SDF);
 
 	static const uint32_t history_frames_to_converge[RSE::ENV_SDFGI_CONVERGE_MAX] = { 5, 10, 15, 20, 25, 30 };
 	uint32_t requested_history_size = history_frames_to_converge[gi.sdfgi_frames_to_converge];
@@ -6130,7 +6131,16 @@ void RenderForwardClustered::enable_features(BitField<FeatureBits> p_feature_bit
 	}
 
 	if (p_feature_bits.has_flag(FEATURE_ADVANCED_BIT)) {
-		scene_shader.enable_advanced_shader_group(p_feature_bits.has_flag(FEATURE_MULTIVIEW_BIT));
+		// The export baker needs every group for the requested view configuration.
+		scene_shader.shader.enable_group(SceneShaderForwardClustered::SHADER_GROUP_MOTION);
+		scene_shader.shader.enable_group(SceneShaderForwardClustered::SHADER_GROUP_SPECULAR);
+		scene_shader.shader.enable_group(SceneShaderForwardClustered::SHADER_GROUP_LIGHTMAP);
+		scene_shader.shader.enable_group(SceneShaderForwardClustered::SHADER_GROUP_VOXEL_GI);
+		scene_shader.shader.enable_group(SceneShaderForwardClustered::SHADER_GROUP_MATERIAL);
+		scene_shader.shader.enable_group(SceneShaderForwardClustered::SHADER_GROUP_SDF);
+		if (scene_shader.is_multiview_shader_group_enabled()) {
+			scene_shader.shader.enable_group(SceneShaderForwardClustered::SHADER_GROUP_ADVANCED_MULTIVIEW);
+		}
 	}
 
 	if (p_feature_bits.has_flag(FEATURE_VRS_BIT)) {

@@ -41,6 +41,11 @@ class StringBuilder;
 
 class ShaderRD {
 public:
+	enum class InactiveGroupMode {
+		PLACEHOLDERS,
+		COMPILE_ON_DEMAND,
+	};
+
 	struct VariantDefine {
 		int group = 0;
 		CharString text;
@@ -64,6 +69,7 @@ private:
 	Vector<uint32_t> variant_to_group;
 	HashMap<int, LocalVector<int>> group_to_variant_map;
 	Vector<bool> group_enabled;
+	InactiveGroupMode inactive_group_mode = InactiveGroupMode::PLACEHOLDERS;
 
 	Vector<RD::PipelineImmutableSampler> immutable_samplers;
 	Vector<uint64_t> dynamic_buffers;
@@ -102,6 +108,7 @@ private:
 	void _compile_variant(uint32_t p_variant, CompileData p_data);
 
 	void _initialize_version(Version *p_version);
+	void _compile_enabled_groups(Version *p_version);
 	void _free_version_variants(Version *p_version);
 	void _compile_version_start(Version *p_version, int p_group);
 	void _compile_version_end(Version *p_version, int p_group);
@@ -207,18 +214,16 @@ public:
 		MutexLock lock(version->mutex);
 
 		if (version->dirty) {
-			_initialize_version(version);
-			for (int i = 0; i < group_enabled.size(); i++) {
-				if (!group_enabled[i]) {
-					_allocate_placeholders(version, i);
-					continue;
-				}
-				_compile_version_start(version, i);
-			}
+			_compile_enabled_groups(version);
 		}
 
 		uint32_t group = variant_to_group[p_variant];
 		if (version->group_compilation_tasks[group] != 0) {
+			_compile_version_end(version, group);
+		} else if (inactive_group_mode == InactiveGroupMode::COMPILE_ON_DEMAND && !version->variants.is_empty() && version->variants[p_variant].is_null()) {
+			// A pipeline worker can request a variant before scene prewarming.
+			// Compile only this version under its mutex. Global groups belong to the renderer.
+			_compile_version_start(version, group);
 			_compile_version_end(version, group);
 		}
 
@@ -280,7 +285,7 @@ public:
 	// is created slightly differently and they're bound differently.
 	// On D3D12 the Root Layout is also different.
 	void initialize(const Vector<String> &p_variant_defines, const String &p_general_defines = "", const Vector<RD::PipelineImmutableSampler> &p_immutable_samplers = Vector<RD::PipelineImmutableSampler>(), const Vector<uint64_t> &p_dynamic_buffers = Vector<uint64_t>());
-	void initialize(const Vector<VariantDefine> &p_variant_defines, const String &p_general_defines = "", const Vector<RD::PipelineImmutableSampler> &p_immutable_samplers = Vector<RD::PipelineImmutableSampler>(), const Vector<uint64_t> &p_dynamic_buffers = Vector<uint64_t>());
+	void initialize(const Vector<VariantDefine> &p_variant_defines, const String &p_general_defines = "", const Vector<RD::PipelineImmutableSampler> &p_immutable_samplers = Vector<RD::PipelineImmutableSampler>(), const Vector<uint64_t> &p_dynamic_buffers = Vector<uint64_t>(), InactiveGroupMode p_inactive_group_mode = InactiveGroupMode::PLACEHOLDERS);
 
 	virtual ~ShaderRD();
 };

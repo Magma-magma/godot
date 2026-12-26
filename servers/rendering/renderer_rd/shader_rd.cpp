@@ -711,11 +711,18 @@ void ShaderRD::_allocate_placeholders(Version *p_version, int p_group) {
 
 // Try to compile all variants for a given group.
 // Will skip variants that are disabled.
-void ShaderRD::_compile_version_start(Version *p_version, int p_group) {
-	if (!group_enabled[p_group]) {
-		return;
+void ShaderRD::_compile_enabled_groups(Version *p_version) {
+	_initialize_version(p_version);
+	for (int i = 0; i < group_enabled.size(); i++) {
+		if (group_enabled[i]) {
+			_compile_version_start(p_version, i);
+		} else if (inactive_group_mode == InactiveGroupMode::PLACEHOLDERS) {
+			_allocate_placeholders(p_version, i);
+		}
 	}
+}
 
+void ShaderRD::_compile_version_start(Version *p_version, int p_group) {
 	p_version->dirty = false;
 
 #if ENABLE_SHADER_CACHE
@@ -801,14 +808,7 @@ void ShaderRD::_version_set(Version *p_version, const HashMap<String, String> &p
 
 	p_version->dirty = true;
 	if (p_version->initialize_needed) {
-		_initialize_version(p_version);
-		for (int i = 0; i < group_enabled.size(); i++) {
-			if (!group_enabled[i]) {
-				_allocate_placeholders(p_version, i);
-				continue;
-			}
-			_compile_version_start(p_version, i);
-		}
+		_compile_enabled_groups(p_version);
 		p_version->initialize_needed = false;
 	}
 }
@@ -870,14 +870,7 @@ bool ShaderRD::version_is_valid(RID p_version) {
 	MutexLock lock(version->mutex);
 
 	if (version->dirty) {
-		_initialize_version(version);
-		for (int i = 0; i < group_enabled.size(); i++) {
-			if (!group_enabled[i]) {
-				_allocate_placeholders(version, i);
-				continue;
-			}
-			_compile_version_start(version, i);
-		}
+		_compile_enabled_groups(version);
 	}
 
 	_compile_ensure_finished(version);
@@ -935,14 +928,27 @@ void ShaderRD::enable_group(int p_group) {
 
 	group_enabled.write[p_group] = true;
 
-	// Compile all versions again to include the new group.
+	// Versions compiled on demand already have real RIDs for this group.
+	int first_variant = -1;
+	if (inactive_group_mode == InactiveGroupMode::COMPILE_ON_DEMAND) {
+		for (int variant : group_to_variant_map[p_group]) {
+			if (variants_enabled[variant]) {
+				first_variant = variant;
+				break;
+			}
+		}
+	}
 	for (const RID &version_rid : version_owner.get_owned_list()) {
 		Version *version = version_owner.get_or_null(version_rid);
 		MutexLock lock(version->mutex);
 		// New or dirty versions start all enabled groups together on first use.
-		if (!version->dirty && !version->variants.is_empty()) {
-			_compile_version_start(version, p_group);
+		if (version->dirty || version->variants.is_empty() || version->group_compilation_tasks[p_group] != 0) {
+			continue;
 		}
+		if (first_variant >= 0 && version->variants[first_variant].is_valid()) {
+			continue;
+		}
+		_compile_version_start(version, p_group);
 	}
 }
 
@@ -1069,10 +1075,11 @@ void ShaderRD::_initialize_cache() {
 }
 
 // Same as above, but allows specifying shader compilation groups.
-void ShaderRD::initialize(const Vector<VariantDefine> &p_variant_defines, const String &p_general_defines, const Vector<RD::PipelineImmutableSampler> &p_immutable_samplers, const Vector<uint64_t> &p_dynamic_buffers) {
+void ShaderRD::initialize(const Vector<VariantDefine> &p_variant_defines, const String &p_general_defines, const Vector<RD::PipelineImmutableSampler> &p_immutable_samplers, const Vector<uint64_t> &p_dynamic_buffers, InactiveGroupMode p_inactive_group_mode) {
 	ERR_FAIL_COND(variant_defines.size());
 	ERR_FAIL_COND(p_variant_defines.is_empty());
 
+	inactive_group_mode = p_inactive_group_mode;
 	general_defines = p_general_defines.utf8();
 	immutable_samplers = p_immutable_samplers;
 	dynamic_buffers = p_dynamic_buffers;
