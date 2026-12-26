@@ -8466,11 +8466,8 @@ void RenderingDevice::execute_chained_cmds(bool p_present_swap_chain, RenderingD
 	const uint32_t command_buffer_count = 1 + pool_extra;
 	f.command_buffer_pool_submitted = buffer_pool.buffers_used;
 
-	thread_local LocalVector<RDD::SwapChainID> swap_chains;
-	swap_chains.clear();
-	if (p_present_swap_chain) {
-		swap_chains = f.swap_chains_to_present;
-	}
+	const VectorView<RDD::SwapChainID> swap_chains = p_present_swap_chain ? VectorView<RDD::SwapChainID>(f.swap_chains_to_present) : VectorView<RDD::SwapChainID>();
+	const VectorView<RDD::SemaphoreID> signal = p_dst_draw_semaphore_to_signal ? VectorView<RDD::SemaphoreID>(p_dst_draw_semaphore_to_signal) : VectorView<RDD::SemaphoreID>();
 
 	while (f.semaphores_to_wait_stages.size() < f.semaphores_to_wait_on.size()) {
 		f.semaphores_to_wait_stages.push_back(RDD::PIPELINE_STAGE_ALL_COMMANDS_BIT);
@@ -8478,53 +8475,30 @@ void RenderingDevice::execute_chained_cmds(bool p_present_swap_chain, RenderingD
 
 	// Fast path when no custom wait stages exist and only a single command buffer is submitted.
 	if (f.semaphores_to_wait_stages.is_empty() && command_buffer_count == 1) {
-		driver->command_queue_execute_and_present(main_queue, f.semaphores_to_wait_on, f.active_command_buffer,
-				p_dst_draw_semaphore_to_signal ? p_dst_draw_semaphore_to_signal : VectorView<RDD::SemaphoreID>(),
-				p_draw_fence, swap_chains);
+		driver->command_queue_execute_and_present(main_queue, f.semaphores_to_wait_on, f.active_command_buffer, signal, p_draw_fence, swap_chains);
 		f.semaphores_to_wait_on.clear();
 		return;
 	}
 
-	// Build batched submission with explicit wait stage masks across all command buffers in this segment.
-	struct GfxSubmitStorage {
-		LocalVector<RDD::CommandBufferID> cmd_buffers;
-		LocalVector<RDD::SemaphoreID> wait_semaphores;
-		LocalVector<BitField<RDD::PipelineStageBits>> wait_stages;
-		LocalVector<RDD::SemaphoreID> signal_semaphores;
-	};
-	LocalVector<GfxSubmitStorage> current_segs;
-	current_segs.resize(command_buffer_count);
-	for (uint32_t i = 0; i < command_buffer_count; i++) {
-		GfxSubmitStorage &seg = current_segs[i];
-		seg.cmd_buffers.push_back(i == 0 ? f.active_command_buffer : buffer_pool.buffers[pool_start + i - 1]);
-		if (i == 0) {
-			seg.wait_semaphores = f.semaphores_to_wait_on;
-			seg.wait_stages = f.semaphores_to_wait_stages;
-		} else {
-			seg.wait_semaphores.push_back(buffer_pool.semaphores[pool_start + i - 1]);
-			seg.wait_stages.push_back(RDD::PIPELINE_STAGE_ALL_COMMANDS_BIT);
-		}
-		if (i + 1 == command_buffer_count) {
-			if (p_dst_draw_semaphore_to_signal) {
-				seg.signal_semaphores.push_back(p_dst_draw_semaphore_to_signal);
-			}
-		} else {
-			seg.signal_semaphores.push_back(buffer_pool.semaphores[pool_start + i]);
-		}
-	}
-
-	LocalVector<RDD::CommandQueueSubmit> submits;
+	// The frame and pool own the arrays for the duration of the driver call.
+	// Each intermediate semaphore connects exactly two neighboring submissions.
+	const BitField<RDD::PipelineStageBits> wait_all = RDD::PIPELINE_STAGE_ALL_COMMANDS_BIT;
+	thread_local LocalVector<RDD::CommandQueueSubmit> submits;
 	submits.resize(command_buffer_count);
-	for (uint32_t i = 0; i < command_buffer_count; i++) {
-		const GfxSubmitStorage &seg = current_segs[i];
-		RDD::CommandQueueSubmit &dst = submits[i];
-		dst.wait_semaphores = seg.wait_semaphores;
-		dst.wait_stages = seg.wait_stages;
-		dst.cmd_buffers = seg.cmd_buffers;
-		dst.signal_semaphores = seg.signal_semaphores;
+	submits[0].cmd_buffers = f.active_command_buffer;
+	submits[0].wait_semaphores = f.semaphores_to_wait_on;
+	submits[0].wait_stages = f.semaphores_to_wait_stages;
+	for (uint32_t i = 0; i < pool_extra; i++) {
+		const uint32_t index = pool_start + i;
+		submits[i].signal_semaphores = buffer_pool.semaphores[index];
+		submits[i + 1].cmd_buffers = buffer_pool.buffers[index];
+		submits[i + 1].wait_semaphores = buffer_pool.semaphores[index];
+		submits[i + 1].wait_stages = wait_all;
 	}
+	submits[pool_extra].signal_semaphores = signal;
 
 	driver->command_queue_execute_batched(main_queue, submits, p_draw_fence, swap_chains);
+	submits.clear();
 
 	f.semaphores_to_wait_on.clear();
 	f.semaphores_to_wait_stages.clear();
