@@ -496,6 +496,33 @@ RID RenderingDevice::tlas_create(uint32_t p_max_instance_count, BitField<Acceler
 	return id;
 }
 
+uint64_t RenderingDevice::blas_get_allocation_size(RID p_blas) {
+	ERR_RENDER_THREAD_GUARD_V(0);
+	_THREAD_SAFE_METHOD_
+
+	const AccelerationStructure *blas = acceleration_structure_owner.get_or_null(p_blas);
+	ERR_FAIL_NULL_V(blas, 0);
+	ERR_FAIL_COND_V(blas->type != ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL, 0);
+
+	uint64_t bytes = driver->acceleration_structure_get_allocation_size(blas->driver_id);
+	if (bytes == 0) {
+		return 0;
+	}
+	if (blas->scratch_buffer) {
+		bytes += driver->buffer_get_allocation_size(blas->scratch_buffer);
+	}
+	// Multiple geometries can reference the same input buffer. Count each allocation once.
+	const HashSet<RID> *inputs = reverse_dependency_map.getptr(p_blas);
+	if (inputs) {
+		for (RID input : *inputs) {
+			const Buffer *buffer = vertex_buffer_owner.owns(input) ? vertex_buffer_owner.get_or_null(input) : index_buffer_owner.get_or_null(input);
+			ERR_FAIL_NULL_V(buffer, 0);
+			bytes += driver->buffer_get_allocation_size(buffer->driver_id);
+		}
+	}
+	return bytes;
+}
+
 Error RenderingDevice::blas_build(RID p_blas) {
 	ERR_RENDER_THREAD_GUARD_V(ERR_UNAVAILABLE);
 
@@ -9720,6 +9747,7 @@ void RenderingDevice::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("blas_create_triangles", "vertex_buffer", "vertex_offset", "vertex_stride", "vertex_count", "vertex_format", "geom_flags", "as_flags"), &RenderingDevice::_blas_create_triangles);
 	ClassDB::bind_method(D_METHOD("tlas_create", "max_instance_count", "flags"), &RenderingDevice::tlas_create);
 	ClassDB::bind_method(D_METHOD("blas_build", "blas"), &RenderingDevice::blas_build);
+	ClassDB::bind_method(D_METHOD("blas_get_allocation_size", "blas"), &RenderingDevice::blas_get_allocation_size);
 	ClassDB::bind_method(D_METHOD("tlas_build", "tlas", "instances"), &RenderingDevice::_tlas_build);
 	ClassDB::bind_method(D_METHOD("tlas_build_packed", "tlas", "xforms", "blases", "flags", "hit_sbt_range", "mask"), &RenderingDevice::_tlas_build_packed, DEFVAL(0xFF));
 

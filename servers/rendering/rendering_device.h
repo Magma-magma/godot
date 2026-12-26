@@ -1398,6 +1398,7 @@ public:
 	};
 
 	Error blas_build(RID p_blas);
+	uint64_t blas_get_allocation_size(RID p_blas);
 	Error tlas_build(RID p_tlas, Span<AccelerationStructureInstance> p_instances);
 
 private:
