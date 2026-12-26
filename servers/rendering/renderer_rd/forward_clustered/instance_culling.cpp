@@ -32,6 +32,7 @@
 
 #include "core/object/callable_mp.h"
 #include "core/profiling/profiling.h"
+#include "servers/rendering/renderer_compositor.h"
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/mesh_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/render_data_rd.h"
@@ -83,10 +84,17 @@ void RenderForwardClustered::_queue_instance_culling(const RenderDataRD *p_rende
 	RendererRD::MeshStorage *meshes = RendererRD::MeshStorage::get_singleton();
 	constexpr uint32_t max_vectors = (64 * 1024 * 1024) / 16;
 	auto &pool = instance_cull.sources;
-	if (c.jobs.is_empty() && pool.used > pool.MAX_BYTES * 3 / 4) {
-		// Reclaim slots left by streamed-out pages before assigning any jobs in this batch.
-		pool.used = 0;
-		pool.generation = 0;
+	const uint32_t frame = RSG::rasterizer->get_frame_number();
+	if (pool.frame != frame) {
+		// Count each source once across all cameras and cascades. Repacking a full
+		// pool saves nothing if every slot was still referenced last frame.
+		if ((pool.overflow || pool.used > pool.MAX_BYTES * 3 / 4) && pool.referenced < pool.used) {
+			pool.used = 0;
+			pool.generation = 0;
+		}
+		pool.frame = frame;
+		pool.referenced = 0;
+		pool.overflow = false;
 	}
 	InstanceCullView params = {};
 	params.first_job = c.jobs.size();
@@ -231,7 +239,8 @@ void RenderForwardClustered::_dispatch_instance_culling(InstanceCullBatch &c, bo
 	rd->compute_list_end();
 	rd->draw_command_end_label();
 	if (instance_cull.trace && (++c.frames % 120) == 0) {
-		print_line(vformat("INSTANCE_SOURCES used=%d capacity=%d", instance_cull.sources.used, instance_cull.sources.capacity));
+		const auto &pool = instance_cull.sources;
+		print_line(vformat("INSTANCE_SOURCES used=%d capacity=%d generation=%d", pool.used, pool.capacity, pool.generation));
 		int64_t indices = 0;
 		int64_t instances = 0;
 		for (const InstanceCullJob &job : c.jobs) {

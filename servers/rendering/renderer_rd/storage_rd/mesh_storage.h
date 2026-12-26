@@ -232,9 +232,11 @@ private:
 		float cull_margin = 0.0f;
 		uint64_t cull_generation = 0;
 		uint32_t cull_offset = 0;
+		bool cull_source_dirty = false;
 		bool motion_vectors_enabled = false;
 		uint32_t motion_vectors_current_offset = 0;
 		uint32_t motion_vectors_previous_offset = 0;
+		uint32_t cull_frame = 0;
 		uint64_t motion_vectors_last_change = -1;
 		uint32_t stride_cache = 0;
 		uint32_t color_offset_cache = 0;
@@ -683,6 +685,9 @@ public:
 		uint32_t capacity = 0;
 		uint32_t used = 0;
 		uint64_t generation = 0;
+		uint32_t frame = 0;
+		uint32_t referenced = 0;
+		bool overflow = false;
 	};
 	struct InstanceCullSource {
 		uint32_t offset;

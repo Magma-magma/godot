@@ -2019,7 +2019,7 @@ bool MeshStorage::_multimesh_uses_motion_vectors(MultiMesh *multimesh) {
 }
 
 void MeshStorage::_multimesh_mark_dirty(MultiMesh *multimesh, int p_index, bool p_aabb) {
-	multimesh->cull_generation = 0;
+	multimesh->cull_source_dirty = true;
 	uint32_t region_index = p_index / MULTIMESH_DIRTY_REGION_SIZE;
 #ifdef DEBUG_ENABLED
 	uint32_t data_cache_dirty_region_count = Math::division_round_up(multimesh->instances, MULTIMESH_DIRTY_REGION_SIZE);
@@ -2363,7 +2363,7 @@ void MeshStorage::_multimesh_set_buffer(RID p_multimesh, const Vector<float> &p_
 	ERR_FAIL_NULL(multimesh);
 	ERR_FAIL_COND(p_buffer.size() != (multimesh->instances * (int)multimesh->stride_cache));
 
-	multimesh->cull_generation = 0;
+	multimesh->cull_source_dirty = true;
 	bool used_motion_vectors = multimesh->motion_vectors_enabled;
 	bool uses_motion_vectors = (RSG::viewport->get_num_viewports_with_motion_vectors() > 0) || (RendererCompositorStorage::get_singleton()->get_num_compositor_effects_with_motion_vectors() > 0);
 	if (uses_motion_vectors) {
@@ -2464,18 +2464,23 @@ bool MeshStorage::multimesh_prepare_cull_source(RID p_multimesh, InstanceCullPoo
 	if (!mm->cull_instances || !mm->buffer_set || _multimesh_uses_motion_vectors(mm)) {
 		return false;
 	}
-	// Pack each static source once. Transform writes invalidate its copy, while
-	// mesh changes (e.g. a new season) keep the same transforms.
+	// A layout change or re-enrollment clears cull_generation. Ordinary writes
+	// only update the contents of the existing slot, even after motion stops.
 	if (r_pool.generation == 0) {
 		r_pool.generation = ++last_cull_generation;
 	}
-	if (mm->cull_generation != r_pool.generation) {
-		const uint64_t bytes = uint64_t(mm->instances) * mm->stride_cache * sizeof(float);
-		if (bytes > InstanceCullPool::MAX_BYTES - r_pool.used) {
+	const bool allocate = mm->cull_generation != r_pool.generation;
+	const uint64_t bytes = uint64_t(mm->instances) * mm->stride_cache * sizeof(float);
+	if (allocate || mm->cull_source_dirty) {
+		const uint32_t offset = allocate ? r_pool.used : mm->cull_offset;
+		if (bytes > InstanceCullPool::MAX_BYTES - offset) {
+			if (bytes <= InstanceCullPool::MAX_BYTES) {
+				r_pool.overflow = true;
+			}
 			return false;
 		}
 		RD *rd = RD::get_singleton();
-		const uint32_t required = r_pool.used + uint32_t(bytes);
+		const uint32_t required = offset + uint32_t(bytes);
 		if (required > r_pool.capacity) {
 			// Queued camera and shadow jobs already reference byte offsets in this pool.
 			// Preserve the prefix and its generation when growing the backing buffer.
@@ -2493,12 +2498,17 @@ bool MeshStorage::multimesh_prepare_cull_source(RID p_multimesh, InstanceCullPoo
 			r_pool.capacity = capacity;
 		}
 		const uint32_t first = mm->motion_vectors_current_offset * mm->stride_cache * sizeof(float);
-		if (rd->buffer_copy(mm->buffer, r_pool.buffer, first, r_pool.used, bytes) != OK) {
+		if (rd->buffer_copy(mm->buffer, r_pool.buffer, first, offset, bytes) != OK) {
 			return false;
 		}
 		mm->cull_generation = r_pool.generation;
-		mm->cull_offset = r_pool.used;
-		r_pool.used = required;
+		mm->cull_offset = offset;
+		mm->cull_source_dirty = false;
+		r_pool.used = MAX(r_pool.used, required);
+	}
+	if (allocate || mm->cull_frame != r_pool.frame) {
+		mm->cull_frame = r_pool.frame;
+		r_pool.referenced += uint32_t(bytes);
 	}
 	r_source.offset = mm->cull_offset / 16;
 	r_source.stride = mm->stride_cache / 4;
