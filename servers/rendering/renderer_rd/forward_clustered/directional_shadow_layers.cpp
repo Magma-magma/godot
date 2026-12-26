@@ -74,6 +74,16 @@ bool RenderForwardClustered::_render_shadow_layer(const SceneState::ShadowPass &
 	shadow_static_draws.clear();
 	shadow_dynamic_draws.clear();
 
+	// Consecutive projection changes cannot reuse any depth. Stop collecting
+	// casters until the view settles, then require two matching caster sets.
+	if (!layer.same_view && !layer.valid) {
+		layer.casters.clear();
+		if (trace_shadow_layers) {
+			layer.frames++;
+		}
+		return false;
+	}
+
 	// Keep an entire instanced draw together. Its push constant indexes the original instance buffer.
 	const uint64_t frame = RSG::rasterizer->get_frame_number();
 	for (int first = 0; first < p_params.element_count;) {
@@ -92,8 +102,10 @@ bool RenderForwardClustered::_render_shadow_layer(const SceneState::ShadowPass &
 			}
 			StaticShadowCaster caster;
 			caster.surface = reinterpret_cast<uintptr_t>(surface);
-			caster.transform = owner->transform;
-			caster.vertices = meshes->mesh_surface_get_vertex_revision(far ? surface->surface_shadow_far : surface->surface_shadow, caster.vertex_revision);
+			// set_transform() updates this stamp on the first write in every
+			// frame. The eight-frame delay above excludes all current writers.
+			caster.transform_frame = owner->prev_transform_change_frame;
+			caster.vertices = meshes->mesh_surface_get_geometry_revision(far ? surface->surface_shadow_far : surface->surface_shadow, caster.geometry_revision);
 			caster.lod_cull = p_params.element_info[i].lod_index | (uint32_t(owner->mirror) << 8) |
 					(uint32_t(bool(surface->flags & GeometryInstanceSurfaceDataCache::FLAG_USES_DOUBLE_SIDED_SHADOWS)) << 9);
 			shadow_casters.push_back(caster);

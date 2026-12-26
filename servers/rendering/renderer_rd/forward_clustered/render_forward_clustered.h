@@ -651,7 +651,7 @@ private:
 	void _render_list_with_draw_list(RenderListParameters *p_params, RID p_framebuffer, BitField<RD::DrawFlags> p_draw_flags = RD::DRAW_DEFAULT_ALL, const Vector<Color> &p_clear_color_values = Vector<Color>(), float p_clear_depth_value = 0.0, uint32_t p_clear_stencil_value = 0, const Rect2 &p_region = Rect2());
 
 	void _fill_instance_data(RenderListType p_render_list, int *p_render_info = nullptr, uint32_t p_offset = 0, int32_t p_max_elements = -1, bool p_update_buffer = true);
-	void _fill_render_list(RenderListType p_render_list, const RenderDataRD *p_render_data, PassMode p_pass_mode, bool p_using_sdfgi = false, bool p_using_opaque_gi = false, bool p_using_motion_pass = false, bool p_append = false, bool p_fill_motion_list = false, float p_shadow_texel_size = 0.0f);
+	void _fill_render_list(RenderListType p_render_list, const RenderDataRD *p_render_data, PassMode p_pass_mode, bool p_using_sdfgi = false, bool p_using_opaque_gi = false, bool p_using_motion_pass = false, bool p_append = false, bool p_fill_motion_list = false);
 
 	HashMap<Size2i, RID> sdfgi_framebuffer_size_cache;
 
@@ -950,15 +950,15 @@ private:
 
 	struct StaticShadowCaster {
 		uintptr_t surface = 0;
-		Transform3D transform;
+		uint64_t transform_frame = 0;
 		RID vertices;
-		uint32_t vertex_revision = 0;
+		uint32_t geometry_revision = 0;
 		uint32_t lod_cull = 0;
 
 		bool operator<(const StaticShadowCaster &p_other) const { return surface < p_other.surface; }
 		bool operator==(const StaticShadowCaster &p_other) const {
-			return surface == p_other.surface && vertices == p_other.vertices && vertex_revision == p_other.vertex_revision &&
-					lod_cull == p_other.lod_cull && transform == p_other.transform;
+			return surface == p_other.surface && vertices == p_other.vertices && geometry_revision == p_other.geometry_revision &&
+					lod_cull == p_other.lod_cull && transform_frame == p_other.transform_frame;
 		}
 	};
 

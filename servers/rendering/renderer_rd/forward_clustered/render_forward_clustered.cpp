@@ -1109,7 +1109,7 @@ _FORCE_INLINE_ static uint32_t _indices_to_primitives(RSE::PrimitiveType p_primi
 	static const uint32_t subtractor[RSE::PRIMITIVE_MAX] = { 0, 0, 1, 0, 2 };
 	return (p_indices - subtractor[p_primitive]) / divisor[p_primitive];
 }
-void RenderForwardClustered::_fill_render_list(RenderListType p_render_list, const RenderDataRD *p_render_data, PassMode p_pass_mode, bool p_using_sdfgi, bool p_using_opaque_gi, bool p_using_motion_pass, bool p_append, bool p_fill_motion_list, float p_shadow_texel_size) {
+void RenderForwardClustered::_fill_render_list(RenderListType p_render_list, const RenderDataRD *p_render_data, PassMode p_pass_mode, bool p_using_sdfgi, bool p_using_opaque_gi, bool p_using_motion_pass, bool p_append, bool p_fill_motion_list) {
 	RendererRD::MeshStorage *mesh_storage = RendererRD::MeshStorage::get_singleton();
 	uint64_t frame = RSG::rasterizer->get_frame_number();
 
@@ -1311,15 +1311,10 @@ void RenderForwardClustered::_fill_render_list(RenderListType p_render_list, con
 					}
 				}
 			} else {
-				uint32_t simplified = 0;
-				if (p_shadow_texel_size > 0.0f && (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_USES_SHARED_SHADOW_MATERIAL) &&
-						surf->surface_shadow != surf->surface && inst->data->base_type == RSE::INSTANCE_MESH && inst->mesh_instance.is_null()) {
-					simplified = mesh_storage->mesh_surface_simplified_shadow_count(surf->surface_shadow, inst->lod_model_scale, p_shadow_texel_size);
-				}
-				surf->sort.lod_index = simplified ? 1 : 0;
+				surf->sort.lod_index = 0;
 				if (p_render_data->render_info) {
 					// This does not include primitives rendered via indirect draw calls.
-					uint32_t to_draw = simplified ? simplified : mesh_storage->mesh_surface_get_vertices_drawn_count(surf->surface);
+					uint32_t to_draw = mesh_storage->mesh_surface_get_vertices_drawn_count(surf->surface);
 					to_draw = _indices_to_primitives(surf->primitive, to_draw);
 					to_draw *= inst->instance_count;
 					if (p_render_list == RENDER_LIST_OPAQUE) { //opaque
@@ -3880,11 +3875,7 @@ void RenderForwardClustered::_render_shadow_append(RID p_framebuffer, const Page
 	PassMode pass_mode = p_use_dp ? PASS_MODE_SHADOW_DP : PASS_MODE_SHADOW;
 
 	uint32_t render_list_from = render_list[RENDER_LIST_SECONDARY].elements.size();
-	float shadow_texel_size = 0.0f;
-	if (!p_use_dp && p_projection.is_orthogonal() && scene_data.screen_mesh_lod_threshold > 0.0f && viewport_size.width > 0 && viewport_size.height > 0) {
-		shadow_texel_size = 2.0f / MAX(Math::abs(p_projection.columns[0][0]) * viewport_size.width, Math::abs(p_projection.columns[1][1]) * viewport_size.height);
-	}
-	_fill_render_list(RENDER_LIST_SECONDARY, &render_data, pass_mode, false, false, false, true, false, shadow_texel_size);
+	_fill_render_list(RENDER_LIST_SECONDARY, &render_data, pass_mode, false, false, false, true);
 	uint32_t render_list_size = render_list[RENDER_LIST_SECONDARY].elements.size() - render_list_from;
 	render_list[RENDER_LIST_SECONDARY].sort_by_key_range(render_list_from, render_list_size);
 	_fill_instance_data(RENDER_LIST_SECONDARY, p_render_info ? p_render_info->info[RSE::VIEWPORT_RENDER_INFO_TYPE_SHADOW] : (int *)nullptr, render_list_from, render_list_size, false);
@@ -6242,8 +6233,8 @@ RenderForwardClustered::RenderForwardClustered() {
 	instance_cull.use_lod = _is_p3b_opt_enabled("HAKUREI_RENDER_OPT_INSTANCE_LOD", false);
 	instance_cull.trace = _is_p3b_opt_enabled("HAKUREI_RENDER_TRACE_INSTANCE_CULL", false);
 	opt_static_csm_cache = _is_p3b_opt_enabled("HAKUREI_RENDER_OPT_STATIC_CSM", true);
-	opt_shadow_layers = _is_p3b_opt_enabled("HAKUREI_RENDER_OPT_SHADOW_LAYERS", false);
-	opt_shadow_hold = _is_p3b_opt_enabled("HAKUREI_RENDER_OPT_SHADOW_HOLD", false);
+	opt_shadow_layers = _is_p3b_opt_enabled("HAKUREI_RENDER_OPT_SHADOW_LAYERS", true);
+	opt_shadow_hold = _is_p3b_opt_enabled("HAKUREI_RENDER_OPT_SHADOW_HOLD", true);
 	trace_shadow_layers = _is_p3b_opt_enabled("HAKUREI_RENDER_TRACE_SHADOW_LAYERS", false);
 
 	gpu_hardware_tier = RD::get_singleton() ? RD::get_singleton()->get_gpu_hardware_tier() : int(RD::GPU_TIER_HIGH);

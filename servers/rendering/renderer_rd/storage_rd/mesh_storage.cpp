@@ -723,37 +723,6 @@ void MeshStorage::_mesh_try_add_auto_shadow_surface(Mesh *p_mesh, const Renderin
 	shadow_sd.vertex_data = out_vdata;
 	shadow_sd.index_data = pack_indices(lod0_idx);
 
-	// Only add a shadow-only index level to large rigid meshes without authored LODs.
-	// Keep borders fixed so neighboring terrain patches cannot open gaps in the shadow.
-	static const bool simplify = OS::get_singleton()->get_environment("HAKUREI_RENDER_OPT_SHADOW_SIMPLIFY") == "1";
-	if (simplify && p_surface.lods.is_empty() && idx_count >= 6144 && !(p_surface.format & RSE::ARRAY_FLAG_USE_DYNAMIC_UPDATE)) {
-		LocalVector<float> decoded;
-		const float *positions = reinterpret_cast<const float *>(out_vdata.ptr());
-		if (compressed) {
-			decoded.resize(unique_verts * 3);
-			const uint8_t *packed = out_vdata.ptr();
-			for (uint32_t i = 0; i < unique_verts; i++) {
-				uint16_t xyz[3];
-				memcpy(xyz, packed + i * 8, sizeof(xyz));
-				for (int axis = 0; axis < 3; axis++) {
-					decoded[3 * i + axis] = float(xyz[axis]) * float(p_surface.aabb.size[axis]) / 65535.0f;
-				}
-			}
-			positions = decoded.ptr();
-		}
-		LocalVector<uint32_t> simplified;
-		simplified.resize(idx_count);
-		float error = 0.0f;
-		const size_t count = meshopt_simplify(simplified.ptr(), lod0_idx.ptr(), idx_count, positions, unique_verts, 3 * sizeof(float),
-				(idx_count / 9) * 3, 0.01f, meshopt_SimplifyLockBorder | meshopt_SimplifyErrorAbsolute, &error);
-		if (count >= 3 && count <= idx_count * 3ULL / 4) {
-			simplified.resize(count);
-			shadow_sd.lods.resize(1);
-			shadow_sd.lods.write[0].edge_length = MAX(error, 0.000001f);
-			shadow_sd.lods.write[0].index_data = pack_indices(simplified);
-		}
-	}
-
 	if (!p_surface.lods.is_empty()) {
 		shadow_sd.lods.resize(p_surface.lods.size());
 		LocalVector<uint32_t> lod_idx;
@@ -781,11 +750,6 @@ void MeshStorage::_mesh_try_add_auto_shadow_surface(Mesh *p_mesh, const Renderin
 		sm->is_auto_shadow_mesh = true;
 	}
 	mesh_add_surface(p_mesh->auto_shadow_mesh, shadow_sd);
-	if (p_surface.lods.is_empty() && !shadow_sd.lods.is_empty()) {
-		Mesh *sm = mesh_owner.get_or_null(p_mesh->auto_shadow_mesh);
-		ERR_FAIL_COND(!sm || sm->surface_count != p_mesh->surface_count);
-		sm->surfaces[sm->surface_count - 1]->auto_shadow_lod = true;
-	}
 #endif
 }
 
@@ -820,7 +784,7 @@ void MeshStorage::mesh_surface_update_vertex_region(RID p_mesh, int p_surface, i
 	const uint8_t *r = p_data.ptr();
 
 	RD::get_singleton()->buffer_update(mesh->surfaces[p_surface]->vertex_buffer, p_offset, data_size, r);
-	mesh->surfaces[p_surface]->vertex_revision++;
+	mesh->surfaces[p_surface]->geometry_revision++;
 	if (mesh->auto_shadow_mesh.is_valid()) {
 		_mesh_free_auto_shadow_mesh(mesh);
 		mesh->auto_shadow_disabled = true;
@@ -865,6 +829,7 @@ void RendererRD::MeshStorage::mesh_surface_update_index_region(RID p_mesh, int p
 	const uint8_t *r = p_data.ptr();
 
 	RD::get_singleton()->buffer_update(mesh->surfaces[p_surface]->index_buffer, p_offset, data_size, r);
+	mesh->surfaces[p_surface]->geometry_revision++;
 	if (mesh->auto_shadow_mesh.is_valid()) {
 		_mesh_free_auto_shadow_mesh(mesh);
 		mesh->auto_shadow_disabled = true;
