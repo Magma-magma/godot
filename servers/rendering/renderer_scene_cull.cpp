@@ -2409,18 +2409,13 @@ void RendererSceneCull::_light_instance_setup_directional_shadow(int p_shadow_in
 
 		//now that we know all ranges, we can proceed to make the light frustum planes, for culling octree
 
-		Vector<Plane> light_frustum_planes;
-		light_frustum_planes.resize(6);
-
-		//right/left
-		light_frustum_planes.write[0] = Plane(x_vec, x_max);
-		light_frustum_planes.write[1] = Plane(-x_vec, -x_min);
-		//top/bottom
-		light_frustum_planes.write[2] = Plane(y_vec, y_max);
-		light_frustum_planes.write[3] = Plane(-y_vec, -y_min);
-		//near/far
-		light_frustum_planes.write[4] = Plane(z_vec, z_max + 1e6);
-		light_frustum_planes.write[5] = Plane(-z_vec, -z_min); // z_min is ok, since casters further than far-light plane are not needed
+		Frustum &light_frustum = cull.shadows[p_shadow_index].cascades[i].frustum;
+		light_frustum.set_plane(0, Plane(x_vec, x_max));
+		light_frustum.set_plane(1, Plane(-x_vec, -x_min));
+		light_frustum.set_plane(2, Plane(y_vec, y_max));
+		light_frustum.set_plane(3, Plane(-y_vec, -y_min));
+		light_frustum.set_plane(4, Plane(z_vec, z_max + 1e6));
+		light_frustum.set_plane(5, Plane(-z_vec, -z_min)); // Casters beyond the far plane are not needed.
 
 		// a pre pass will need to be needed to determine the actual z-near to be used
 
@@ -2439,7 +2434,6 @@ void RendererSceneCull::_light_instance_setup_directional_shadow(int p_shadow_in
 			ortho_transform.basis = transform.basis;
 			ortho_transform.origin = x_vec * (x_min_cam + half_x) + y_vec * (y_min_cam + half_y) + z_vec * z_max;
 
-			cull.shadows[p_shadow_index].cascades[i].frustum = Frustum(light_frustum_planes);
 			cull.shadows[p_shadow_index].cascades[i].projection = ortho_camera;
 			cull.shadows[p_shadow_index].cascades[i].transform = ortho_transform;
 			cull.shadows[p_shadow_index].cascades[i].zfar = z_max - z_min_cam;
@@ -3440,8 +3434,11 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 
 	/* STEP 2 - CULL */
 
-	Vector<Plane> planes = p_camera_data->main_projection.get_projection_planes(p_camera_data->main_transform);
-	cull.frustum = Frustum(planes);
+	const Vector<Plane> planes = p_camera_data->main_projection.get_projection_planes(p_camera_data->main_transform);
+	DEV_ASSERT(planes.size() == Frustum::PLANE_COUNT);
+	for (int i = 0; i < Frustum::PLANE_COUNT; i++) {
+		cull.frustum.set_plane(i, planes[i]);
+	}
 
 	Vector<RID> directional_lights;
 	// directional lights
@@ -3529,16 +3526,17 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 #endif
 
 		if (cull_to > thread_cull_threshold) {
-			//multiple threads
-			for (InstanceCullResult &thread : scene_cull_result_threads) {
-				thread.clear();
+			{
+				GodotProfileZone("Schedule and join scene culling");
+				WorkerThreadPool::GroupID group_task = WorkerThreadPool::get_singleton()->add_template_group_task(this, &RendererSceneCull::_scene_cull_threaded, &cull_data, scene_cull_result_threads.size(), -1, true, SNAME("RenderCullInstances"));
+				WorkerThreadPool::get_singleton()->wait_for_group_task_completion(group_task);
 			}
 
-			WorkerThreadPool::GroupID group_task = WorkerThreadPool::get_singleton()->add_template_group_task(this, &RendererSceneCull::_scene_cull_threaded, &cull_data, scene_cull_result_threads.size(), -1, true, SNAME("RenderCullInstances"));
-			WorkerThreadPool::get_singleton()->wait_for_group_task_completion(group_task);
-
+			// merge_unordered consumes each populated worker array. The other
+			// directional lights and SDFGI regions received no entries this pass.
+			GodotProfileZone("Merge scene culling");
 			for (InstanceCullResult &thread : scene_cull_result_threads) {
-				scene_cull_result.append_from(thread);
+				scene_cull_result.append_from(thread, cull.shadow_count, cull.sdfgi.region_count);
 			}
 
 		} else {
