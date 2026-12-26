@@ -4495,6 +4495,7 @@ RID RenderingDevice::uniform_set_create(const VectorView<RD::Uniform> &p_uniform
 
 	LocalVector<RDD::BoundUniform> driver_uniforms;
 	driver_uniforms.resize(set_uniform_count);
+	uint32_t dynamic_buffer_count = 0;
 
 	// Used for verification to make sure a uniform set does not use a framebuffer bound texture.
 	LocalVector<UniformSet::AttachableTexture> attachable_textures;
@@ -4778,6 +4779,7 @@ RID RenderingDevice::uniform_set_create(const VectorView<RD::Uniform> &p_uniform
 			} break;
 			case UNIFORM_TYPE_UNIFORM_BUFFER:
 			case UNIFORM_TYPE_UNIFORM_BUFFER_DYNAMIC: {
+				dynamic_buffer_count += uniform.uniform_type == UNIFORM_TYPE_UNIFORM_BUFFER_DYNAMIC;
 				ERR_FAIL_COND_V_MSG(uniform.get_id_count() != 1, RID(),
 						"Uniform buffer supplied (binding: " + itos(uniform.binding) + ") must provide one ID (" + itos(uniform.get_id_count()) + " provided).");
 
@@ -4800,6 +4802,7 @@ RID RenderingDevice::uniform_set_create(const VectorView<RD::Uniform> &p_uniform
 			} break;
 			case UNIFORM_TYPE_STORAGE_BUFFER:
 			case UNIFORM_TYPE_STORAGE_BUFFER_DYNAMIC: {
+				dynamic_buffer_count += uniform.uniform_type == UNIFORM_TYPE_STORAGE_BUFFER_DYNAMIC;
 				ERR_FAIL_COND_V_MSG(uniform.get_id_count() != 1, RID(),
 						"Storage buffer supplied (binding: " + itos(uniform.binding) + ") must provide one ID (" + itos(uniform.get_id_count()) + " provided).");
 
@@ -4897,6 +4900,7 @@ RID RenderingDevice::uniform_set_create(const VectorView<RD::Uniform> &p_uniform
 
 	UniformSet uniform_set;
 	uniform_set.driver_id = driver_uniform_set;
+	uniform_set.dynamic_buffer_count = dynamic_buffer_count;
 	uniform_set.format = shader->set_formats[p_shader_set];
 	uniform_set.attachable_textures = attachable_textures;
 	uniform_set.draw_trackers = draw_trackers;
@@ -5820,6 +5824,51 @@ void RenderingDevice::draw_list_set_blend_constants(DrawListID p_list, const Col
 	draw_graph.add_draw_list_set_blend_constants(p_color);
 }
 
+template <typename Pipeline>
+void RenderingDevice::_update_list_bindings(ListBindings &r_state, const Pipeline &p_pipeline) {
+	const uint32_t count = p_pipeline.set_formats.size();
+	const uint32_t *formats = p_pipeline.set_formats.ptr();
+	uint32_t compatible = count;
+	if (p_pipeline.push_constant_size != r_state.pipeline_push_constant_size) {
+		compatible = 0;
+	} else {
+		switch (driver->api_trait_get(RDD::API_TRAIT_SHADER_CHANGE_INVALIDATION)) {
+			case RDD::SHADER_CHANGE_INVALIDATION_ALL_BOUND_UNIFORM_SETS: {
+				compatible = 0;
+			} break;
+			case RDD::SHADER_CHANGE_INVALIDATION_INCOMPATIBLE_SETS_PLUS_CASCADE: {
+				for (uint32_t i = 0; i < count; i++) {
+					if (r_state.sets[i].pipeline_expected_format != formats[i]) {
+						compatible = i;
+						break;
+					}
+				}
+			} break;
+			case RDD::SHADER_CHANGE_INVALIDATION_ALL_OR_NONE_ACCORDING_TO_LAYOUT_HASH: {
+				if (r_state.pipeline_shader_layout_hash != p_pipeline.shader_layout_hash) {
+					compatible = 0;
+				}
+			} break;
+		}
+	}
+
+	uint32_t required = 0;
+	for (uint32_t i = 0; i < count; i++) {
+		if (formats[i] != 0) {
+			required |= 1u << i;
+		}
+		r_state.sets[i].pipeline_expected_format = formats[i];
+	}
+	// Keep only the compatible prefix required by the next pipeline.
+	r_state.bound_sets &= required & ((1u << compatible) - 1u);
+	r_state.required_sets = required;
+	r_state.set_count = count;
+	r_state.pipeline_shader = p_pipeline.shader;
+	r_state.pipeline_shader_driver_id = p_pipeline.shader_driver_id;
+	r_state.pipeline_shader_layout_hash = p_pipeline.shader_layout_hash;
+	r_state.pipeline_push_constant_size = p_pipeline.push_constant_size;
+}
+
 void RenderingDevice::draw_list_bind_render_pipeline(DrawListID p_list, RID p_render_pipeline) {
 	ERR_RENDER_THREAD_GUARD();
 
@@ -5841,59 +5890,12 @@ void RenderingDevice::draw_list_bind_render_pipeline(DrawListID p_list, RID p_re
 	draw_graph.add_draw_list_bind_pipeline(pipeline->driver_id, pipeline->stage_bits);
 
 	if (draw_list.state.pipeline_shader != pipeline->shader) {
-		// Shader changed, so descriptor sets may become incompatible.
-
-		uint32_t pcount = pipeline->set_formats.size(); // Formats count in this pipeline.
-		const uint32_t *pformats = pipeline->set_formats.ptr(); // Pipeline set formats.
-
-		uint32_t first_invalid_set = UINT32_MAX; // All valid by default.
-		if (pipeline->push_constant_size != draw_list.state.pipeline_push_constant_size) {
-			// All sets must be invalidated as the pipeline layout is not compatible if the push constant range is different.
-			draw_list.state.pipeline_push_constant_size = pipeline->push_constant_size;
-			first_invalid_set = 0;
-		} else {
-			switch (driver->api_trait_get(RDD::API_TRAIT_SHADER_CHANGE_INVALIDATION)) {
-				case RDD::SHADER_CHANGE_INVALIDATION_ALL_BOUND_UNIFORM_SETS: {
-					first_invalid_set = 0;
-				} break;
-				case RDD::SHADER_CHANGE_INVALIDATION_INCOMPATIBLE_SETS_PLUS_CASCADE: {
-					for (uint32_t i = 0; i < pcount; i++) {
-						if (draw_list.state.sets[i].pipeline_expected_format != pformats[i]) {
-							first_invalid_set = i;
-							break;
-						}
-					}
-				} break;
-				case RDD::SHADER_CHANGE_INVALIDATION_ALL_OR_NONE_ACCORDING_TO_LAYOUT_HASH: {
-					if (draw_list.state.pipeline_shader_layout_hash != pipeline->shader_layout_hash) {
-						first_invalid_set = 0;
-					}
-				} break;
-			}
-		}
-
-		if (pipeline->push_constant_size) {
+		_update_list_bindings(draw_list.state, *pipeline);
 #ifdef DEBUG_ENABLED
+		if (pipeline->push_constant_size) {
 			draw_list.validation.pipeline_push_constant_supplied = false;
+		}
 #endif
-		}
-
-		uint32_t required_sets = 0;
-		for (uint32_t i = 0; i < pcount; i++) {
-			if (pformats[i] != 0) {
-				required_sets |= 1u << i;
-			}
-			draw_list.state.sets[i].pipeline_expected_format = pformats[i];
-		}
-
-		// Retain only the compatible prefix required by this pipeline.
-		draw_list.state.bound_sets &= required_sets & ((1u << MIN(pcount, first_invalid_set)) - 1u);
-		draw_list.state.required_sets = required_sets;
-		draw_list.state.set_count = pcount; // Update set count.
-
-		draw_list.state.pipeline_shader = pipeline->shader;
-		draw_list.state.pipeline_shader_driver_id = pipeline->shader_driver_id;
-		draw_list.state.pipeline_shader_layout_hash = pipeline->shader_layout_hash;
 	}
 
 #ifdef DEBUG_ENABLED
@@ -6125,26 +6127,33 @@ void RenderingDevice::draw_list_set_push_constant(DrawListID p_list, const void 
 #endif
 }
 
-bool RenderingDevice::_draw_list_bind_uniform_sets() {
-	DrawList::State &state = draw_list.state;
+template <bool p_compute>
+bool RenderingDevice::_bind_uniform_sets(ListBindings &state) {
+	if (!state.required_sets) {
+		return true;
+	}
 	const uint32_t pending = state.required_sets & ~state.bound_sets;
 #ifdef DEBUG_ENABLED
 	for (uint32_t i = 0; i < state.set_count; i++) {
-		const DrawList::SetState &set = state.sets[i];
+		const ListBindings::SetState &set = state.sets[i];
 		if (set.pipeline_expected_format == 0 || set.pipeline_expected_format == set.uniform_set_format) {
 			continue;
 		}
-		ERR_FAIL_COND_V_MSG(set.uniform_set_format == 0, false, vformat("Uniforms were never supplied for set (%d) at the time of drawing, which are required by the pipeline.", i));
+		ERR_FAIL_COND_V_MSG(set.uniform_set_format == 0, false, vformat("The pipeline requires uniforms for set (%d), but none were supplied.", i));
 		UniformSet *us = uniform_set_owner.get_or_null(set.uniform_set);
 		const String us_info = us ? vformat("(%d):\n%s\n", i, _shader_uniform_debug(us->shader_id, us->shader_set)) : vformat("(%d, which was just freed) ", i);
 		ERR_FAIL_V_MSG(false, vformat("Uniforms supplied for set %sare not the same format as required by the pipeline shader. Pipeline shader requires the following bindings:\n%s", us_info, _shader_uniform_debug(state.pipeline_shader)));
 	}
 #endif
-	// APIs without pipeline barriers need this before every draw, even for retained bindings.
+	// APIs without pipeline barriers need preparation even for retained bindings.
 	if (!driver->api_trait_get(RDD::API_TRAIT_HONORS_PIPELINE_BARRIERS)) {
 		for (uint32_t i = 0; i < state.set_count; i++) {
 			if (state.required_sets & (1u << i)) {
-				draw_graph.add_draw_list_uniform_set_prepare_for_use(state.pipeline_shader_driver_id, state.sets[i].uniform_set_driver_id, i);
+				if constexpr (p_compute) {
+					draw_graph.add_compute_list_uniform_set_prepare_for_use(state.pipeline_shader_driver_id, state.sets[i].uniform_set_driver_id, i);
+				} else {
+					draw_graph.add_draw_list_uniform_set_prepare_for_use(state.pipeline_shader_driver_id, state.sets[i].uniform_set_driver_id, i);
+				}
 			}
 		}
 	}
@@ -6159,18 +6168,34 @@ bool RenderingDevice::_draw_list_bind_uniform_sets() {
 			continue;
 		}
 		const uint32_t first = i;
+		uint32_t dynamic_buffers = 0;
 		do {
-			const DrawList::SetState &set = state.sets[i];
+			const ListBindings::SetState &set = state.sets[i];
 			UniformSet *uniform_set = uniform_set_owner.get_or_null(set.uniform_set);
 			ERR_FAIL_NULL_V(uniform_set, false);
+			// Each graph instruction packs eight four-bit frame indices. End the
+			// batch before the next set would exceed that capacity.
+			constexpr uint32_t offsets_per_bind = 32 / 4;
+			dynamic_buffers += uniform_set->dynamic_buffer_count;
+			if (dynamic_buffers > offsets_per_bind && i != first) {
+				break;
+			}
 			_uniform_set_update_shared(uniform_set);
 			_uniform_set_update_clears(uniform_set);
-			draw_graph.add_draw_list_usages(uniform_set->draw_trackers, uniform_set->draw_trackers_usage);
+			if constexpr (p_compute) {
+				draw_graph.add_compute_list_usages(uniform_set->draw_trackers, uniform_set->draw_trackers_usage);
+			} else {
+				draw_graph.add_draw_list_usages(uniform_set->draw_trackers, uniform_set->draw_trackers_usage);
+			}
 			ids[i - first] = set.uniform_set_driver_id;
 			i++;
 		} while (descriptor_set_batching && (pending & (1u << i)));
 
-		draw_graph.add_draw_list_bind_uniform_sets(state.pipeline_shader_driver_id, VectorView(ids, i - first), first, i - first);
+		if constexpr (p_compute) {
+			draw_graph.add_compute_list_bind_uniform_sets(state.pipeline_shader_driver_id, VectorView(ids, i - first), first, i - first);
+		} else {
+			draw_graph.add_draw_list_bind_uniform_sets(state.pipeline_shader_driver_id, VectorView(ids, i - first), first, i - first);
+		}
 	}
 	state.bound_sets = state.required_sets;
 	return true;
@@ -6204,7 +6229,7 @@ void RenderingDevice::draw_list_draw(DrawListID p_list, bool p_use_indices, uint
 
 #endif
 
-	if (!_draw_list_bind_uniform_sets()) {
+	if (!_bind_uniform_sets<false>(draw_list.state)) {
 		return;
 	}
 
@@ -6286,7 +6311,7 @@ void RenderingDevice::draw_list_draw_indirect(DrawListID p_list, bool p_use_indi
 	}
 #endif
 
-	if (!_draw_list_bind_uniform_sets()) {
+	if (!_bind_uniform_sets<false>(draw_list.state)) {
 		return;
 	}
 
@@ -6729,65 +6754,21 @@ void RenderingDevice::compute_list_bind_compute_pipeline(ComputeListID p_list, R
 		return; // Redundant state, return.
 	}
 
+	ERR_FAIL_COND(pipeline->set_formats.size() > MAX_UNIFORM_SETS);
 	compute_list.state.pipeline = p_compute_pipeline;
 
 	draw_graph.add_compute_list_bind_pipeline(pipeline->driver_id);
 
 	if (compute_list.state.pipeline_shader != pipeline->shader) {
-		// Shader changed, so descriptor sets may become incompatible.
-
-		uint32_t pcount = pipeline->set_formats.size(); // Formats count in this pipeline.
-		compute_list.state.set_count = MAX(compute_list.state.set_count, pcount);
-		const uint32_t *pformats = pipeline->set_formats.ptr(); // Pipeline set formats.
-
-		uint32_t first_invalid_set = UINT32_MAX; // All valid by default.
 		if (pipeline->push_constant_size != compute_list.state.pipeline_push_constant_size) {
-			// All sets must be invalidated as the pipeline layout is not compatible if the push constant range is different.
-			compute_list.state.pipeline_push_constant_size = pipeline->push_constant_size;
 			compute_list.state.push_constant_size = 0;
-			first_invalid_set = 0;
-		} else {
-			switch (driver->api_trait_get(RDD::API_TRAIT_SHADER_CHANGE_INVALIDATION)) {
-				case RDD::SHADER_CHANGE_INVALIDATION_ALL_BOUND_UNIFORM_SETS: {
-					first_invalid_set = 0;
-				} break;
-				case RDD::SHADER_CHANGE_INVALIDATION_INCOMPATIBLE_SETS_PLUS_CASCADE: {
-					for (uint32_t i = 0; i < pcount; i++) {
-						if (compute_list.state.sets[i].pipeline_expected_format != pformats[i]) {
-							first_invalid_set = i;
-							break;
-						}
-					}
-				} break;
-				case RDD::SHADER_CHANGE_INVALIDATION_ALL_OR_NONE_ACCORDING_TO_LAYOUT_HASH: {
-					if (compute_list.state.pipeline_shader_layout_hash != pipeline->shader_layout_hash) {
-						first_invalid_set = 0;
-					}
-				} break;
-			}
 		}
-
-		for (uint32_t i = 0; i < pcount; i++) {
-			compute_list.state.sets[i].bound = compute_list.state.sets[i].bound && i < first_invalid_set;
-			compute_list.state.sets[i].pipeline_expected_format = pformats[i];
-		}
-
-		for (uint32_t i = pcount; i < compute_list.state.set_count; i++) {
-			// Unbind the ones above (not used) if exist.
-			compute_list.state.sets[i].bound = false;
-		}
-
-		compute_list.state.set_count = pcount; // Update set count.
-
-		if (pipeline->push_constant_size) {
+		_update_list_bindings(compute_list.state, *pipeline);
 #ifdef DEBUG_ENABLED
+		if (pipeline->push_constant_size) {
 			compute_list.validation.pipeline_push_constant_supplied = false;
-#endif
 		}
-
-		compute_list.state.pipeline_shader = pipeline->shader;
-		compute_list.state.pipeline_shader_driver_id = pipeline->shader_driver_id;
-		compute_list.state.pipeline_shader_layout_hash = pipeline->shader_layout_hash;
+#endif
 		compute_list.state.local_group_size[0] = pipeline->local_group_size[0];
 		compute_list.state.local_group_size[1] = pipeline->local_group_size[1];
 		compute_list.state.local_group_size[2] = pipeline->local_group_size[2];
@@ -6806,20 +6787,17 @@ void RenderingDevice::compute_list_bind_uniform_set(ComputeListID p_list, RID p_
 	ERR_FAIL_COND(p_list != ID_TYPE_COMPUTE_LIST);
 	ERR_FAIL_COND(!compute_list.active);
 
+	ERR_FAIL_INDEX(p_index, MAX_UNIFORM_SETS);
 #ifdef DEBUG_ENABLED
-	ERR_FAIL_COND_MSG(p_index >= driver->limit_get(LIMIT_MAX_BOUND_UNIFORM_SETS) || p_index >= MAX_UNIFORM_SETS,
+	ERR_FAIL_COND_MSG(p_index >= driver->limit_get(LIMIT_MAX_BOUND_UNIFORM_SETS),
 			"Attempting to bind a descriptor set (" + itos(p_index) + ") greater than what the hardware supports (" + itos(driver->limit_get(LIMIT_MAX_BOUND_UNIFORM_SETS)) + ").");
 #endif
 
 	UniformSet *uniform_set = uniform_set_owner.get_or_null(p_uniform_set);
 	ERR_FAIL_NULL(uniform_set);
 
-	if (p_index > compute_list.state.set_count) {
-		compute_list.state.set_count = p_index;
-	}
-
 	compute_list.state.sets[p_index].uniform_set_driver_id = uniform_set->driver_id; // Update set pointer.
-	compute_list.state.sets[p_index].bound = false; // Needs rebind.
+	compute_list.state.bound_sets &= ~(1u << p_index);
 	compute_list.state.sets[p_index].uniform_set_format = uniform_set->format;
 	compute_list.state.sets[p_index].uniform_set = p_uniform_set;
 
@@ -6892,89 +6870,8 @@ void RenderingDevice::compute_list_dispatch(ComputeListID p_list, uint32_t p_x_g
 
 #endif
 
-#ifdef DEBUG_ENABLED
-	for (uint32_t i = 0; i < compute_list.state.set_count; i++) {
-		if (compute_list.state.sets[i].pipeline_expected_format == 0) {
-			// Nothing expected by this pipeline.
-			continue;
-		}
-
-		if (compute_list.state.sets[i].pipeline_expected_format != compute_list.state.sets[i].uniform_set_format) {
-			if (compute_list.state.sets[i].uniform_set_format == 0) {
-				ERR_FAIL_MSG("Uniforms were never supplied for set (" + itos(i) + ") at the time of drawing, which are required by the pipeline.");
-			} else if (uniform_set_owner.owns(compute_list.state.sets[i].uniform_set)) {
-				UniformSet *us = uniform_set_owner.get_or_null(compute_list.state.sets[i].uniform_set);
-				ERR_FAIL_MSG("Uniforms supplied for set (" + itos(i) + "):\n" + _shader_uniform_debug(us->shader_id, us->shader_set) + "\nare not the same format as required by the pipeline shader. Pipeline shader requires the following bindings:\n" + _shader_uniform_debug(compute_list.state.pipeline_shader));
-			} else {
-				ERR_FAIL_MSG("Uniforms supplied for set (" + itos(i) + ", which was just freed) are not the same format as required by the pipeline shader. Pipeline shader requires the following bindings:\n" + _shader_uniform_debug(compute_list.state.pipeline_shader));
-			}
-		}
-	}
-#endif
-	thread_local LocalVector<RDD::UniformSetID> valid_descriptor_ids;
-	valid_descriptor_ids.clear();
-	valid_descriptor_ids.resize(compute_list.state.set_count);
-
-	uint32_t valid_set_count = 0;
-	uint32_t first_set_index = 0;
-	uint32_t last_set_index = 0;
-	bool found_first_set = false;
-
-	for (uint32_t i = 0; i < compute_list.state.set_count; i++) {
-		if (compute_list.state.sets[i].pipeline_expected_format == 0) {
-			// Nothing expected by this pipeline.
-			continue;
-		}
-
-		if (!compute_list.state.sets[i].bound && !found_first_set) {
-			first_set_index = i;
-			found_first_set = true;
-		}
-		// Prepare descriptor sets if the API doesn't use pipeline barriers.
-		if (!driver->api_trait_get(RDD::API_TRAIT_HONORS_PIPELINE_BARRIERS)) {
-			draw_graph.add_compute_list_uniform_set_prepare_for_use(compute_list.state.pipeline_shader_driver_id, compute_list.state.sets[i].uniform_set_driver_id, i);
-		}
-	}
-
-	// Bind descriptor sets.
-	for (uint32_t i = first_set_index; i < compute_list.state.set_count; i++) {
-		if (compute_list.state.sets[i].pipeline_expected_format == 0) {
-			continue; // Nothing expected by this pipeline.
-		}
-
-		if (!compute_list.state.sets[i].bound) {
-			// Descriptor set batching
-			if (descriptor_set_batching) {
-				// All good, see if this requires re-binding.
-				if (i - last_set_index > 1) {
-					// If the descriptor sets are not contiguous, bind the previous ones and start a new batch.
-					draw_graph.add_compute_list_bind_uniform_sets(compute_list.state.pipeline_shader_driver_id, valid_descriptor_ids, first_set_index, valid_set_count);
-
-					first_set_index = i;
-					valid_set_count = 1;
-					valid_descriptor_ids[0] = compute_list.state.sets[i].uniform_set_driver_id;
-				} else {
-					// Otherwise, keep storing in the current batch.
-					valid_descriptor_ids[valid_set_count] = compute_list.state.sets[i].uniform_set_driver_id;
-					valid_set_count++;
-				}
-
-				last_set_index = i;
-			} else {
-				draw_graph.add_compute_list_bind_uniform_set(compute_list.state.pipeline_shader_driver_id, compute_list.state.sets[i].uniform_set_driver_id, i);
-			}
-			UniformSet *uniform_set = uniform_set_owner.get_or_null(compute_list.state.sets[i].uniform_set);
-			_uniform_set_update_shared(uniform_set);
-			_uniform_set_update_clears(uniform_set);
-
-			draw_graph.add_compute_list_usages(uniform_set->draw_trackers, uniform_set->draw_trackers_usage);
-			compute_list.state.sets[i].bound = true;
-		}
-	}
-
-	// Bind the remaining batch.
-	if (valid_set_count > 0) {
-		draw_graph.add_compute_list_bind_uniform_sets(compute_list.state.pipeline_shader_driver_id, valid_descriptor_ids, first_set_index, valid_set_count);
+	if (!_bind_uniform_sets<true>(compute_list.state)) {
+		return;
 	}
 	draw_graph.add_compute_list_dispatch(p_x_groups, p_y_groups, p_z_groups);
 	compute_list.state.dispatch_count++;
@@ -7032,86 +6929,8 @@ void RenderingDevice::compute_list_dispatch_indirect(ComputeListID p_list, RID p
 
 #endif
 
-#ifdef DEBUG_ENABLED
-	for (uint32_t i = 0; i < compute_list.state.set_count; i++) {
-		if (compute_list.state.sets[i].pipeline_expected_format == 0) {
-			// Nothing expected by this pipeline.
-			continue;
-		}
-
-		if (compute_list.state.sets[i].pipeline_expected_format != compute_list.state.sets[i].uniform_set_format) {
-			if (compute_list.state.sets[i].uniform_set_format == 0) {
-				ERR_FAIL_MSG("Uniforms were never supplied for set (" + itos(i) + ") at the time of drawing, which are required by the pipeline.");
-			} else if (uniform_set_owner.owns(compute_list.state.sets[i].uniform_set)) {
-				UniformSet *us = uniform_set_owner.get_or_null(compute_list.state.sets[i].uniform_set);
-				ERR_FAIL_MSG("Uniforms supplied for set (" + itos(i) + "):\n" + _shader_uniform_debug(us->shader_id, us->shader_set) + "\nare not the same format as required by the pipeline shader. Pipeline shader requires the following bindings:\n" + _shader_uniform_debug(compute_list.state.pipeline_shader));
-			} else {
-				ERR_FAIL_MSG("Uniforms supplied for set (" + itos(i) + ", which was just freed) are not the same format as required by the pipeline shader. Pipeline shader requires the following bindings:\n" + _shader_uniform_debug(compute_list.state.pipeline_shader));
-			}
-		}
-	}
-#endif
-	thread_local LocalVector<RDD::UniformSetID> valid_descriptor_ids;
-	valid_descriptor_ids.clear();
-	valid_descriptor_ids.resize(compute_list.state.set_count);
-
-	uint32_t valid_set_count = 0;
-	uint32_t first_set_index = 0;
-	uint32_t last_set_index = 0;
-	bool found_first_set = false;
-
-	for (uint32_t i = 0; i < compute_list.state.set_count; i++) {
-		if (compute_list.state.sets[i].pipeline_expected_format == 0) {
-			// Nothing expected by this pipeline.
-			continue;
-		}
-
-		if (!compute_list.state.sets[i].bound && !found_first_set) {
-			first_set_index = i;
-			found_first_set = true;
-		}
-
-		// Prepare descriptor sets if the API doesn't use pipeline barriers.
-		if (!driver->api_trait_get(RDD::API_TRAIT_HONORS_PIPELINE_BARRIERS)) {
-			draw_graph.add_compute_list_uniform_set_prepare_for_use(compute_list.state.pipeline_shader_driver_id, compute_list.state.sets[i].uniform_set_driver_id, i);
-		}
-	}
-
-	// Bind descriptor sets.
-	for (uint32_t i = first_set_index; i < compute_list.state.set_count; i++) {
-		if (compute_list.state.sets[i].pipeline_expected_format == 0) {
-			continue; // Nothing expected by this pipeline.
-		}
-
-		if (!compute_list.state.sets[i].bound) {
-			// All good, see if this requires re-binding.
-			if (i - last_set_index > 1) {
-				// If the descriptor sets are not contiguous, bind the previous ones and start a new batch.
-				draw_graph.add_compute_list_bind_uniform_sets(compute_list.state.pipeline_shader_driver_id, valid_descriptor_ids, first_set_index, valid_set_count);
-
-				first_set_index = i;
-				valid_set_count = 1;
-				valid_descriptor_ids[0] = compute_list.state.sets[i].uniform_set_driver_id;
-			} else {
-				// Otherwise, keep storing in the current batch.
-				valid_descriptor_ids[valid_set_count] = compute_list.state.sets[i].uniform_set_driver_id;
-				valid_set_count++;
-			}
-
-			last_set_index = i;
-
-			UniformSet *uniform_set = uniform_set_owner.get_or_null(compute_list.state.sets[i].uniform_set);
-			_uniform_set_update_shared(uniform_set);
-			_uniform_set_update_clears(uniform_set);
-
-			draw_graph.add_compute_list_usages(uniform_set->draw_trackers, uniform_set->draw_trackers_usage);
-			compute_list.state.sets[i].bound = true;
-		}
-	}
-
-	// Bind the remaining batch.
-	if (valid_set_count > 0) {
-		draw_graph.add_compute_list_bind_uniform_sets(compute_list.state.pipeline_shader_driver_id, valid_descriptor_ids, first_set_index, valid_set_count);
+	if (!_bind_uniform_sets<true>(compute_list.state)) {
+		return;
 	}
 
 	draw_graph.add_compute_list_dispatch_indirect(buffer->driver_id, p_offset);

@@ -1140,7 +1140,6 @@ public:
 	RID shader_create_from_bytecode_with_samplers(const Vector<uint8_t> &p_shader_binary, RID p_placeholder = RID(), const Vector<PipelineImmutableSampler> &p_immutable_samplers = Vector<PipelineImmutableSampler>());
 
 private:
-	static const uint32_t MAX_UNIFORM_SETS = 16;
 	static const uint32_t MAX_PUSH_CONSTANT_SIZE = 128;
 
 	// This structure contains the descriptor set. They _need_ to be allocated
@@ -1153,6 +1152,7 @@ private:
 
 	struct UniformSet {
 		uint32_t format = 0;
+		uint32_t dynamic_buffer_count = 0;
 		RID shader_id;
 		uint32_t shader_set = 0;
 		RDD::UniformSetID driver_id;
@@ -1443,16 +1443,7 @@ public:
 	/*************************/
 
 private:
-	// Draw list contains both the command buffer
-	// used for drawing as well as a LOT of
-	// information used for validation. This
-	// validation is cheap so most of it can
-	// also run in release builds.
-
-	struct DrawList {
-		Rect2i viewport;
-		bool active = false;
-
+	struct ListBindings {
 		struct SetState {
 			uint32_t pipeline_expected_format = 0;
 			uint32_t uniform_set_format = 0;
@@ -1460,17 +1451,28 @@ private:
 			RID uniform_set;
 		};
 
-		struct State {
-			SetState sets[MAX_UNIFORM_SETS];
-			uint32_t set_count = 0;
-			static_assert(MAX_UNIFORM_SETS < 32);
-			uint32_t required_sets = 0;
-			uint32_t bound_sets = 0;
-			RID pipeline;
-			RID pipeline_shader;
-			RDD::ShaderID pipeline_shader_driver_id;
-			uint32_t pipeline_shader_layout_hash = 0;
-			uint32_t pipeline_push_constant_size = 0;
+		static_assert(MAX_UNIFORM_SETS < 32);
+		SetState sets[MAX_UNIFORM_SETS];
+		uint32_t set_count = 0;
+		uint32_t required_sets = 0;
+		uint32_t bound_sets = 0;
+		RID pipeline;
+		RID pipeline_shader;
+		RDD::ShaderID pipeline_shader_driver_id;
+		uint32_t pipeline_shader_layout_hash = 0;
+		uint32_t pipeline_push_constant_size = 0;
+	};
+
+	template <typename Pipeline>
+	void _update_list_bindings(ListBindings &r_state, const Pipeline &p_pipeline);
+	template <bool p_compute>
+	bool _bind_uniform_sets(ListBindings &r_state);
+
+	struct DrawList {
+		Rect2i viewport;
+		bool active = false;
+
+		struct State : public ListBindings {
 			RID vertex_array;
 			RID index_array;
 			uint32_t draw_count = 0;
@@ -1518,7 +1520,6 @@ private:
 	LocalVector<RID> draw_list_bound_textures;
 
 	void _draw_list_start(const Rect2i &p_viewport);
-	bool _draw_list_bind_uniform_sets();
 	void _draw_list_end(Rect2i *r_last_viewport = nullptr);
 
 public:
@@ -1648,22 +1649,8 @@ private:
 
 	struct ComputeList {
 		bool active = false;
-		struct SetState {
-			uint32_t pipeline_expected_format = 0;
-			uint32_t uniform_set_format = 0;
-			RDD::UniformSetID uniform_set_driver_id;
-			RID uniform_set;
-			bool bound = false;
-		};
 
-		struct State {
-			SetState sets[MAX_UNIFORM_SETS];
-			uint32_t set_count = 0;
-			RID pipeline;
-			RID pipeline_shader;
-			RDD::ShaderID pipeline_shader_driver_id;
-			uint32_t pipeline_shader_layout_hash = 0;
-			uint32_t pipeline_push_constant_size = 0;
+		struct State : public ListBindings {
 			uint32_t local_group_size[3] = { 0, 0, 0 };
 			uint8_t push_constant_data[MAX_PUSH_CONSTANT_SIZE] = {};
 			uint32_t push_constant_size = 0;
