@@ -7690,7 +7690,7 @@ Error DisplayServerWindows::_create_rendering_context_window(DisplayServerEnums:
 #ifdef VULKAN_ENABLED
 	if (p_rendering_driver == "vulkan") {
 		wpd.vulkan.window = wd.hWnd;
-		wpd.vulkan.instance = hInstance;
+		wpd.vulkan.instance = hInstance ? hInstance : GetModuleHandle(nullptr);
 	}
 #endif
 #ifdef D3D12_ENABLED
