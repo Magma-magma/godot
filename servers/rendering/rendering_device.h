@@ -189,15 +189,17 @@ private:
 		uint32_t block_size = 0;
 		uint64_t max_size = 0;
 		BitField<RDD::BufferUsageBits> usage_bits = {};
-		bool used = false;
+		uint32_t blocks_used = 0;
 	};
 
 	Error _staging_buffer_allocate(StagingBuffers &p_staging_buffers, uint32_t p_amount, uint32_t p_required_align, uint32_t &r_alloc_offset, uint32_t &r_alloc_size, StagingRequiredAction &r_required_action, bool p_can_segment = true);
 	void _staging_buffer_execute_required_action(StagingBuffers &p_staging_buffers, StagingRequiredAction p_required_action);
 	Error _insert_staging_block(StagingBuffers &p_staging_buffers);
+	void _trim_upload_staging_blocks();
 
 	StagingBuffers upload_staging_buffers;
 	StagingBuffers download_staging_buffers;
+	uint32_t upload_peak_blocks = 0;
 
 	struct Buffer {
 		RDD::BufferID driver_id;

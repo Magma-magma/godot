@@ -1066,9 +1066,44 @@ Error RenderingDevice::_staging_buffer_allocate(StagingBuffers &p_staging_buffer
 		break;
 	}
 
-	p_staging_buffers.used = true;
+	if (r_alloc_offset == 0) {
+		p_staging_buffers.blocks_used++;
+	}
 
 	return OK;
+}
+
+void RenderingDevice::_trim_upload_staging_blocks() {
+	// Keep a peak frame per in-flight frame plus one more for a new burst.
+	// Async downloads retain block indices until readback and cannot be compacted.
+	const int target = MAX(8u, MAX(1u, upload_peak_blocks) * (frames.size() + 1));
+	upload_peak_blocks = 0;
+	StagingBuffers &uploads = upload_staging_buffers;
+	const int count = uploads.blocks.size();
+	if (count <= target + target / 2) {
+		return;
+	}
+
+	// Limit frees per frame and keep the ring order, including the next write slot.
+	int remaining = MIN(16, count - target);
+	const int current = uploads.current;
+	StagingBufferBlock *blocks = uploads.blocks.ptrw();
+	int kept = 0;
+	for (int i = 0; i < count; i++) {
+		if (i == current) {
+			uploads.current = kept;
+		} else if (remaining > 0 && frames_drawn - blocks[i].frame_used >= frames.size()) {
+			driver->buffer_unmap(blocks[i].driver_id);
+			driver->buffer_free(blocks[i].driver_id);
+			remaining--;
+			continue;
+		}
+		if (i != kept) {
+			blocks[kept] = blocks[i];
+		}
+		kept++;
+	}
+	uploads.blocks.resize(kept);
 }
 
 void RenderingDevice::_staging_buffer_execute_required_action(StagingBuffers &p_staging_buffers, StagingRequiredAction p_required_action) {
@@ -8156,14 +8191,19 @@ void RenderingDevice::_begin_frame(bool p_presented) {
 	_free_pending_resources(frame);
 
 	// Advance staging buffers if used.
-	if (upload_staging_buffers.used) {
+	if (upload_staging_buffers.blocks_used) {
 		upload_staging_buffers.current = (upload_staging_buffers.current + 1) % upload_staging_buffers.blocks.size();
-		upload_staging_buffers.used = false;
+		upload_peak_blocks = MAX(upload_peak_blocks, upload_staging_buffers.blocks_used);
+		upload_staging_buffers.blocks_used = 0;
 	}
 
-	if (download_staging_buffers.used) {
+	if (download_staging_buffers.blocks_used) {
 		download_staging_buffers.current = (download_staging_buffers.current + 1) % download_staging_buffers.blocks.size();
-		download_staging_buffers.used = false;
+		download_staging_buffers.blocks_used = 0;
+	}
+
+	if ((frames_drawn % 128) == 0) {
+		_trim_upload_staging_blocks();
 	}
 
 	if (frames[frame].timestamp_count) {
@@ -8886,11 +8926,12 @@ Error RenderingDevice::initialize(RenderingContextDriver *p_context, DisplayServ
 
 	// Ensure current staging block is valid and at least one per frame exists.
 	upload_staging_buffers.current = 0;
-	upload_staging_buffers.used = false;
+	upload_staging_buffers.blocks_used = 0;
+	upload_peak_blocks = 0;
 	upload_staging_buffers.usage_bits = RDD::BUFFER_USAGE_TRANSFER_FROM_BIT;
 
 	download_staging_buffers.current = 0;
-	download_staging_buffers.used = false;
+	download_staging_buffers.blocks_used = 0;
 	download_staging_buffers.usage_bits = RDD::BUFFER_USAGE_TRANSFER_TO_BIT;
 
 	for (uint32_t i = 0; i < frames.size(); i++) {
