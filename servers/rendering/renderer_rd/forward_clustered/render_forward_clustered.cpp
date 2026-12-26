@@ -428,8 +428,11 @@ void RenderForwardClustered::_render_list_template(RenderingDevice::DrawListID p
 	SceneShaderForwardClustered::ShaderData *shader = nullptr;
 	SceneShaderForwardClustered::ShaderData *prev_shader = nullptr;
 	SceneShaderForwardClustered::ShaderData::PipelineKey pipeline_key;
-	uint32_t pipeline_hash = 0;
-	uint32_t prev_pipeline_hash = 0;
+	pipeline_key.framebuffer_format_id = framebuffer_format;
+	pipeline_key.wireframe = p_params->force_wireframe;
+	SceneShaderForwardClustered::ShaderData::PipelineKey prev_pipeline_key = {};
+	uint64_t prev_input_mask = 0;
+	const void *prev_static_surface = nullptr;
 
 	bool shadow_pass = (p_pass_mode == PASS_MODE_SHADOW) || (p_pass_mode == PASS_MODE_SHADOW_DP);
 
@@ -641,11 +644,13 @@ void RenderForwardClustered::_render_list_template(RenderingDevice::DrawListID p
 			} break;
 		}
 
-		pipeline_key.framebuffer_format_id = framebuffer_format;
-		pipeline_key.wireframe = p_params->force_wireframe;
 		pipeline_key.ubershader = 0;
 
-		bool emulate_point_size = shader->uses_point_size && scene_shader.emulate_point_size;
+		const bool emulate_point_size = shader->uses_point_size && scene_shader.emulate_point_size;
+		const bool pipeline_motion_vectors = (pipeline_key.color_pass_flags & SceneShaderForwardClustered::PIPELINE_COLOR_PASS_FLAG_MOTION_VECTORS) ||
+				pipeline_key.version == SceneShaderForwardClustered::PIPELINE_VERSION_DEPTH_PASS_WITH_MOTION_VECTORS ||
+				pipeline_key.version == SceneShaderForwardClustered::PIPELINE_VERSION_DEPTH_PASS_WITH_MOTION_VECTORS_MULTIVIEW;
+		const RID mesh_instance = surf->owner->mesh_instance;
 
 		const RD::PolygonCullMode cull_mode = shader->get_cull_mode_from_cull_variant(cull_variant);
 		RID vertex_array_rd;
@@ -654,19 +659,19 @@ void RenderForwardClustered::_render_list_template(RenderingDevice::DrawListID p
 		const uint32_t ubershader_iterations = 2;
 		bool pipeline_valid = false;
 		while (pipeline_key.ubershader < ubershader_iterations) {
-			// Skeleton and blend shape.
-			RD::VertexFormatID vertex_format = -1;
-			bool pipeline_motion_vectors = (pipeline_key.color_pass_flags & SceneShaderForwardClustered::PIPELINE_COLOR_PASS_FLAG_MOTION_VECTORS) ||
-					pipeline_key.version == SceneShaderForwardClustered::PIPELINE_VERSION_DEPTH_PASS_WITH_MOTION_VECTORS ||
-					pipeline_key.version == SceneShaderForwardClustered::PIPELINE_VERSION_DEPTH_PASS_WITH_MOTION_VECTORS_MULTIVIEW;
-			uint64_t input_mask = shader->get_vertex_input_mask(pipeline_key.version, pipeline_key.color_pass_flags, pipeline_key.ubershader);
-			if (surf->owner->mesh_instance.is_valid()) {
-				mesh_storage->mesh_instance_surface_get_vertex_arrays_and_format(surf->owner->mesh_instance, surf->surface_index, input_mask, pipeline_motion_vectors, emulate_point_size, vertex_array_rd, vertex_format);
+			const bool same_variant = shader == prev_shader && pipeline_key.version == prev_pipeline_key.version &&
+					pipeline_key.color_pass_flags == prev_pipeline_key.color_pass_flags && pipeline_key.ubershader == prev_pipeline_key.ubershader;
+			const uint64_t input_mask = same_variant ? prev_input_mask : shader->get_vertex_input_mask(pipeline_key.version, pipeline_key.color_pass_flags, pipeline_key.ubershader);
+			pipeline_key.vertex_format_id = -1;
+			if (mesh_instance.is_valid()) {
+				mesh_storage->mesh_instance_surface_get_vertex_arrays_and_format(mesh_instance, surf->surface_index, input_mask, pipeline_motion_vectors, emulate_point_size, vertex_array_rd, pipeline_key.vertex_format_id);
+			} else if (same_variant && mesh_surface == prev_static_surface) {
+				// The shader variant fixes the input mask, motion vectors and point-size emulation.
+				vertex_array_rd = prev_vertex_array_rd;
+				pipeline_key.vertex_format_id = prev_pipeline_key.vertex_format_id;
 			} else {
-				mesh_storage->mesh_surface_get_vertex_arrays_and_format(mesh_surface, input_mask, pipeline_motion_vectors, emulate_point_size, vertex_array_rd, vertex_format);
+				mesh_storage->mesh_surface_get_vertex_arrays_and_format(mesh_surface, input_mask, pipeline_motion_vectors, emulate_point_size, vertex_array_rd, pipeline_key.vertex_format_id);
 			}
-
-			pipeline_key.vertex_format_id = vertex_format;
 
 			if (pipeline_key.ubershader) {
 				pipeline_key.shader_specialization = {};
@@ -676,16 +681,15 @@ void RenderForwardClustered::_render_list_template(RenderingDevice::DrawListID p
 				pipeline_key.cull_mode = cull_mode;
 			}
 
-			pipeline_hash = pipeline_key.hash();
-
-			if (shader != prev_shader || pipeline_hash != prev_pipeline_hash) {
+			if (!same_variant || !(pipeline_key == prev_pipeline_key)) {
 				RSE::PipelineSource pipeline_source = pipeline_key.ubershader ? RSE::PIPELINE_SOURCE_DRAW : RSE::PIPELINE_SOURCE_SPECIALIZATION;
-				pipeline_rd = shader->pipeline_hash_map.get_pipeline(pipeline_key, pipeline_hash, pipeline_key.ubershader, pipeline_source);
+				pipeline_rd = shader->pipeline_hash_map.get_pipeline(pipeline_key, pipeline_key.hash(), pipeline_key.ubershader, pipeline_source);
 
 				if (pipeline_rd.is_valid()) {
 					pipeline_valid = true;
 					prev_shader = shader;
-					prev_pipeline_hash = pipeline_hash;
+					prev_pipeline_key = pipeline_key;
+					prev_input_mask = input_mask;
 					break;
 				} else {
 					pipeline_key.ubershader++;
@@ -698,6 +702,7 @@ void RenderForwardClustered::_render_list_template(RenderingDevice::DrawListID p
 		}
 
 		if (pipeline_valid) {
+			prev_static_surface = mesh_instance.is_valid() ? nullptr : mesh_surface;
 			if (!emulate_point_size) {
 				index_array_rd = mesh_storage->mesh_surface_get_index_array(mesh_surface, element_info.lod_index);
 			} else {
@@ -1823,9 +1828,8 @@ void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, boo
 			}
 		}
 
-		bool skip_dir_cascade[4] = { false, false, false, false };
-		bool any_dir_cascade_cached = false;
-		bool use_dir_cache = false;
+		uint32_t cached_cascades = 0;
+		bool skip_dir_cascade[RendererSceneRender::MAX_DIRECTIONAL_LIGHT_CASCADES] = {};
 
 		if (p_render_data->directional_shadows.size()) {
 			// Open the pass for directional shadows.
@@ -1842,7 +1846,6 @@ void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, boo
 					same_light = p_render_data->render_shadows[p_render_data->directional_shadows[k]].light == dir_light;
 				}
 				if (same_light) {
-					use_dir_cache = true;
 					RID atlas_fb = light_storage->direction_shadow_get_fb();
 					int atlas_size = light_storage->directional_shadow_get_size();
 					uint64_t dir_light_version = light_storage->light_get_version(dir_base);
@@ -1899,8 +1902,8 @@ void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, boo
 								Math::abs(cur_cam.columns[0][0] - c.camera.columns[0][0]) < 0.002f &&
 								Math::abs(cur_cam.columns[1][1] - c.camera.columns[1][1]) < 0.002f;
 						if (!refresh_due && cache_matches) {
-							skip_dir_cascade[pass] = true;
-							any_dir_cascade_cached = true;
+							skip_dir_cascade[k] = true;
+							cached_cascades++;
 							const Vector3 cached_z = c.transform.basis.get_column(2).normalized();
 							const float cur_range_begin = opt_static_csm_cache ? cached_z.dot(c.transform.origin - p_render_data->scene_data->cam_transform.origin) : c.range_begin;
 							light_storage->light_instance_set_shadow_transform(dir_light, c.camera, c.transform, c.farplane, c.split, pass, c.shadow_texel_size, c.bias_scale, cur_range_begin, c.uv_scale);
@@ -1933,7 +1936,7 @@ void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, boo
 				_invalidate_directional_shadow_cache();
 			}
 
-			if (!any_dir_cascade_cached) {
+			if (!cached_cascades) {
 				RD::get_singleton()->draw_list_begin(light_storage->direction_shadow_get_fb(), RD::DRAW_CLEAR_DEPTH, Vector<Color>(), 0.0f);
 				RD::get_singleton()->draw_list_end();
 			}
@@ -1962,58 +1965,37 @@ void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, boo
 			// cascades overlap heavy compute first and the densest foliage cascade runs last.
 			const uint32_t dir_count = p_render_data->directional_shadows.size();
 			const bool sort_dir_cascades = dir_count > 1 && RD::get_singleton()->async_compute_has_pending_work();
-			uint32_t dir_total_to_emit = 0;
-			for (uint32_t k = 0; k < dir_count; k++) {
-				int pass = p_render_data->render_shadows[p_render_data->directional_shadows[k]].pass;
-				if (!(use_dir_cache && pass >= 0 && pass < 4 && skip_dir_cascade[pass])) {
-					dir_total_to_emit++;
-				}
-			}
-			uint32_t dir_emitted = 0;
-			uint32_t group_start = 0;
-			while (group_start < dir_count) {
-				RID group_light = p_render_data->render_shadows[p_render_data->directional_shadows[group_start]].light;
-				uint32_t group_end = group_start + 1;
-				while (group_end < dir_count && p_render_data->render_shadows[p_render_data->directional_shadows[group_end]].light == group_light) {
-					group_end++;
-				}
-				const uint32_t group_len = group_end - group_start;
-				LocalVector<uint32_t> order;
-				order.resize(group_len);
-				for (uint32_t k = 0; k < group_len; k++) {
-					order[k] = group_start + k;
-				}
-				if (sort_dir_cascades && group_len > 1) {
-					// Insertion sort (<= 4 splits) by ascending culled shadow instance count (stable tie-break: far-to-near).
-					for (uint32_t a = 1; a < group_len; a++) {
-						uint32_t key = order[a];
-						uint32_t key_inst = p_render_data->render_shadows[p_render_data->directional_shadows[key]].instances.size();
-						int key_pass = p_render_data->render_shadows[p_render_data->directional_shadows[key]].pass;
-						uint32_t b = a;
-						while (b > 0) {
-							uint32_t prev = order[b - 1];
-							uint32_t prev_inst = p_render_data->render_shadows[p_render_data->directional_shadows[prev]].instances.size();
-							int prev_pass = p_render_data->render_shadows[p_render_data->directional_shadows[prev]].pass;
-							if (prev_inst > key_inst || (prev_inst == key_inst && prev_pass < key_pass)) {
-								order[b] = prev;
-								b--;
-							} else {
-								break;
-							}
-						}
-						order[b] = key;
+			uint32_t remaining = dir_count - cached_cascades;
+			for (uint32_t next = 0; next < dir_count;) {
+				const RendererSceneRender::RenderShadowData *order[RendererSceneRender::MAX_DIRECTIONAL_LIGHT_CASCADES];
+				const RID light = p_render_data->render_shadows[p_render_data->directional_shadows[next]].light;
+				uint32_t count = 0;
+				while (next < dir_count && count < RendererSceneRender::MAX_DIRECTIONAL_LIGHT_CASCADES) {
+					const auto &split = p_render_data->render_shadows[p_render_data->directional_shadows[next]];
+					if (split.light != light) {
+						break;
 					}
-				}
-				for (uint32_t k = 0; k < group_len; k++) {
-					const uint32_t idx = order[k];
-					const int pass = p_render_data->render_shadows[p_render_data->directional_shadows[idx]].pass;
-					if (use_dir_cache && pass >= 0 && pass < 4 && skip_dir_cascade[pass]) {
+					const uint32_t index = next++;
+					// Cache reuse is restricted to a single four-split light.
+					if (cached_cascades && skip_dir_cascade[index]) {
 						continue;
 					}
-					const bool is_last = (++dir_emitted == dir_total_to_emit);
-					_render_shadow_pass(p_render_data->render_shadows[p_render_data->directional_shadows[idx]].light, p_render_data->shadow_atlas, pass, p_render_data->render_shadows[p_render_data->directional_shadows[idx]].instances, lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, false, is_last, any_dir_cascade_cached, p_render_data->render_info, viewport_size, p_render_data->scene_data->cam_transform);
+					uint32_t pos = count++;
+					while (sort_dir_cascades && pos > 0) {
+						const auto *prev = order[pos - 1];
+						if (prev->instances.size() < split.instances.size() || (prev->instances.size() == split.instances.size() && prev->pass >= split.pass)) {
+							break;
+						}
+						order[pos] = prev;
+						pos--;
+					}
+					order[pos] = &split;
 				}
-				group_start = group_end;
+				for (uint32_t k = 0; k < count; k++) {
+					const auto &split = *order[k];
+					remaining--;
+					_render_shadow_pass(light, p_render_data->shadow_atlas, split.pass, split.instances, lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, false, remaining == 0, cached_cascades != 0, p_render_data->render_info, viewport_size, p_render_data->scene_data->cam_transform);
+				}
 			}
 			//render positional shadows
 			for (uint32_t i = 0; i < p_render_data->shadows.size(); i++) {
@@ -2435,9 +2417,12 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	_update_render_base_uniform_set();
 
 	_fill_render_list(RENDER_LIST_OPAQUE, p_render_data, PASS_MODE_COLOR, using_sdfgi, using_sdfgi || using_voxelgi || using_external_gi, using_motion_pass, false, using_pre_opaque_motion);
-	render_list[RENDER_LIST_OPAQUE].sort_by_key();
-	render_list[RENDER_LIST_MOTION].sort_by_key();
-	render_list[RENDER_LIST_ALPHA].sort_by_reverse_depth_and_priority();
+	{
+		GodotProfileZone("Forward+ sort lists");
+		render_list[RENDER_LIST_OPAQUE].sort_by_key();
+		render_list[RENDER_LIST_MOTION].sort_by_key();
+		render_list[RENDER_LIST_ALPHA].sort_by_reverse_depth_and_priority();
+	}
 
 	int *render_info = p_render_data->render_info ? p_render_data->render_info->info[RSE::VIEWPORT_RENDER_INFO_TYPE_VISIBLE] : (int *)nullptr;
 	_fill_instance_data(RENDER_LIST_OPAQUE, render_info);
@@ -2680,6 +2665,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		const uint32_t *depth_order_ptr = nullptr;
 		int depth_element_count = render_list[RENDER_LIST_OPAQUE].elements.size();
 		if (opt_depth_prepass_sort && depth_element_count > 1) {
+			GodotProfileZone("Forward+ sort depth");
 			struct DepthSortRun {
 				uint32_t index;
 				uint64_t key;
@@ -2693,26 +2679,14 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 			const RenderElementInfo *infos = render_list[RENDER_LIST_OPAQUE].element_info.ptr();
 			for (uint32_t i = 0; i < (uint32_t)depth_element_count;) {
 				const GeometryInstanceSurfaceDataCache *surf = elems[i];
-				const uint64_t is_masked = (surf->shader->uses_discard || surf->shader->uses_alpha_clip || surf->shader->uses_depth_prepass_alpha) ? 1ULL : 0ULL;
-				const float half_span = surf->owner->transformed_aabb.size.length() * 0.5f;
-				const float near_d = MAX(0.0f, surf->owner->depth - half_span);
+				const uint64_t is_masked = (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_MASKED_DEPTH) != 0;
+				const float near_d = surf->owner->depth - surf->owner->depth_half_span;
 				uint64_t depth_bucket = 0;
 				if (near_d >= 4.0f) {
-					if (near_d < 8.0f) {
-						depth_bucket = 1;
-					} else if (near_d < 16.0f) {
-						depth_bucket = 2;
-					} else if (near_d < 32.0f) {
-						depth_bucket = 3;
-					} else if (near_d < 64.0f) {
-						depth_bucket = 4;
-					} else if (near_d < 128.0f) {
-						depth_bucket = 5;
-					} else if (near_d < 256.0f) {
-						depth_bucket = 6;
-					} else {
-						depth_bucket = 7;
-					}
+					// Positive float exponents 129..135 give the 4, 8, ..., 256 m bucket boundaries.
+					uint32_t bits;
+					memcpy(&bits, &near_d, sizeof(bits));
+					depth_bucket = MIN((bits >> 23) - 128u, 7u);
 				}
 				const uint64_t key = (is_masked << 63) | (depth_bucket << 60) | (uint64_t(surf->sort.shader_id) << 28) | (uint64_t(surf->sort.geometry_id) & 0x0FFFFFFFULL);
 				depth_runs.push_back({ i, key });
@@ -5230,6 +5204,10 @@ void RenderForwardClustered::_geometry_instance_add_surface_with_material(Geomet
 	RendererRD::MeshStorage *mesh_storage = RendererRD::MeshStorage::get_singleton();
 	uint32_t flags = 0;
 
+	if (p_material->shader_data->uses_discard || p_material->shader_data->uses_alpha_clip || p_material->shader_data->uses_depth_prepass_alpha) {
+		flags |= GeometryInstanceSurfaceDataCache::FLAG_MASKED_DEPTH;
+	}
+
 	if (p_material->shader_data->uses_sss) {
 		flags |= GeometryInstanceSurfaceDataCache::FLAG_USES_SUBSURFACE_SCATTERING;
 		global_surface_data.sss_used = true;
@@ -6030,6 +6008,7 @@ void RenderForwardClustered::GeometryInstanceForwardClustered::set_transform(con
 	}
 
 	RenderGeometryInstanceBase::set_transform(p_transform, p_aabb, p_transformed_aabb);
+	depth_half_span = p_transformed_aabb.size.length() * 0.5f;
 }
 
 void RenderForwardClustered::GeometryInstanceForwardClustered::reset_motion_vectors() {

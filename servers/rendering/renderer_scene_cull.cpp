@@ -3319,20 +3319,27 @@ void RendererSceneCull::_scene_cull(CullData &cull_data, InstanceCullResult &cul
 				}
 			}
 
-			for (uint32_t j = 0; j < cull_data.cull->shadow_count; j++) {
-				for (uint32_t k = 0; k < cull_data.cull->shadows[j].cascade_count; k++) {
-					if (!light_culler->cull_directional_light(cull_data.scenario->instance_aabbs[i], j, k)) { // pass the cascade index
+			const uint32_t base_type = idata.flags & InstanceData::FLAG_BASE_TYPE_MASK;
+			const bool casts = (idata.flags & InstanceData::FLAG_CAST_SHADOWS) && ((1u << base_type) & RSE::INSTANCE_GEOMETRY_MASK);
+			const uint32_t caster_layers = casts ? LAYER_CHECK : 0;
+			for (uint32_t j = 0; j < cull_data.cull->shadow_count && visibility_check != 0; j++) {
+				const auto &shadow = cull_data.cull->shadows[j];
+				const bool casts_for_light = caster_layers & shadow.caster_mask;
+				// A range check also updates the viewport hysteresis for off-camera
+				// instances. Keep the first intersecting cascade for that update.
+				if (!casts_for_light && (visibility_check >= 0 || visibility_flags != InstanceData::FLAG_VISIBILITY_DEPENDENCY_NEEDS_CHECK || idata.visibility_index == -1)) {
+					continue;
+				}
+				const InstanceBounds &bounds = cull_data.scenario->instance_aabbs[i];
+				for (uint32_t k = 0; k < shadow.cascade_count; k++) {
+					if (!bounds.in_frustum(shadow.cascades[k].frustum) || !light_culler->cull_directional_light(bounds, j, k)) {
 						continue;
 					}
-					if (IN_FRUSTUM(cull_data.cull->shadows[j].cascades[k].frustum) && VIS_CHECK) {
-						uint32_t base_type = idata.flags & InstanceData::FLAG_BASE_TYPE_MASK;
-
-						const bool is_inactive_particle = (base_type == RSE::INSTANCE_PARTICLES) && RSG::particles_storage->particles_is_inactive(idata.base_rid);
-						if (((1 << base_type) & RSE::INSTANCE_GEOMETRY_MASK) && idata.flags & InstanceData::FLAG_CAST_SHADOWS && (LAYER_CHECK & cull_data.cull->shadows[j].caster_mask) && !is_inactive_particle) {
-							cull_result.directional_shadows[j].cascade_geometry_instances[k].push_back(idata.instance_geometry);
-							mesh_visible = true;
-						}
+					if (!VIS_CHECK || !casts_for_light || (base_type == RSE::INSTANCE_PARTICLES && RSG::particles_storage->particles_is_inactive(idata.base_rid))) {
+						break;
 					}
+					cull_result.directional_shadows[j].cascade_geometry_instances[k].push_back(idata.instance_geometry);
+					mesh_visible = true;
 				}
 			}
 		}
@@ -3515,7 +3522,8 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 		cull_data.render_reflection_probe = render_reflection_probe;
 		cull_data.occlusion_buffer = RendererSceneOcclusionCull::get_singleton()->buffer_get_ptr(p_viewport);
 		cull_data.camera_matrix = &p_camera_data->main_projection;
-		cull_data.visibility_viewport_mask = scenario->viewport_visibility_masks.has(p_viewport) ? scenario->viewport_visibility_masks[p_viewport] : 0;
+		const uint64_t *viewport_mask = scenario->viewport_visibility_masks.getptr(p_viewport);
+		cull_data.visibility_viewport_mask = viewport_mask ? *viewport_mask : 0;
 #ifdef DEBUG_CULL_TIME
 		uint64_t time_from = OS::get_singleton()->get_ticks_usec();
 #endif

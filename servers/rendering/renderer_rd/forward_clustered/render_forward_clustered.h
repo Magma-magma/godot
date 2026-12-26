@@ -680,6 +680,7 @@ private:
 			FLAG_USES_STENCIL = 262144,
 			FLAG_USES_SCREEN_TEXTURE_MIPMAPS = 524288,
 			FLAG_USES_SHARED_SHADOW_MATERIAL_FAR = 1048576,
+			FLAG_MASKED_DEPTH = 1 << 21,
 		};
 
 		union {
@@ -762,6 +763,7 @@ private:
 			MOVED,
 			TELEPORTED,
 		} transform_status = TransformStatus::MOVED;
+		float depth_half_span = 0.0f;
 		Transform3D prev_transform;
 		RID voxel_gi_instances[MAX_VOXEL_GI_INSTANCESS_PER_INSTANCE];
 		GeometryInstanceSurfaceDataCache *surface_caches = nullptr;

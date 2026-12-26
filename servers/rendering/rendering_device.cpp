@@ -8517,7 +8517,9 @@ void RenderingDevice::_submit_current_graphics_segment(RDD::SemaphoreID p_signal
 	constexpr bool full_barriers = (RENDER_GRAPH_FULL_BARRIERS == 1);
 #endif
 
+	GodotProfileZoneGroupedFirst(_profile_zone, "Record split graphics graph");
 	draw_graph.end(reorder_commands, full_barriers, command_buffer, f.command_buffer_pool, false);
+	GodotProfileZoneGrouped(_profile_zone, "Submit split graphics graph");
 	driver->command_buffer_end(command_buffer);
 	execute_chained_cmds(false, RDD::FenceID(), p_signal_semaphore);
 }
@@ -8548,8 +8550,10 @@ bool RenderingDevice::async_compute_begin(const TypedArray<RID> &p_read_textures
 	}
 
 	// Transition shared input/output textures on the main graphics queue before handing off to compute-only queue.
-	LocalVector<RDG::ResourceTracker *> trackers;
-	LocalVector<RDG::ResourceUsage> usages;
+	thread_local LocalVector<RDG::ResourceTracker *> trackers;
+	thread_local LocalVector<RDG::ResourceUsage> usages;
+	trackers.clear();
+	usages.clear();
 	bool added_sync = false;
 
 	auto add_tex_usage = [&](RID p_rid, RDG::ResourceUsage p_usage, bool p_require_mutable) {
@@ -8654,7 +8658,10 @@ void RenderingDevice::async_compute_end() {
 	constexpr bool full_barriers = (RENDER_GRAPH_FULL_BARRIERS == 1);
 #endif
 
-	draw_graph.end(reorder_commands, full_barriers, async_cb, f.async_command_buffer_pool, false);
+	{
+		GodotProfileZone("Record async compute graph");
+		draw_graph.end(reorder_commands, full_barriers, async_cb, f.async_command_buffer_pool, false);
+	}
 	driver->command_buffer_end(async_cb);
 
 	// Submit compute workload immediately to the hardware async compute queue, waiting specifically at COMPUTE_SHADER_BIT.
