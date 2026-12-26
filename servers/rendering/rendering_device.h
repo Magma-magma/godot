@@ -1458,12 +1458,14 @@ private:
 			uint32_t uniform_set_format = 0;
 			RDD::UniformSetID uniform_set_driver_id;
 			RID uniform_set;
-			bool bound = false;
 		};
 
 		struct State {
 			SetState sets[MAX_UNIFORM_SETS];
 			uint32_t set_count = 0;
+			static_assert(MAX_UNIFORM_SETS < 32);
+			uint32_t required_sets = 0;
+			uint32_t bound_sets = 0;
 			RID pipeline;
 			RID pipeline_shader;
 			RDD::ShaderID pipeline_shader_driver_id;
@@ -1516,6 +1518,7 @@ private:
 	LocalVector<RID> draw_list_bound_textures;
 
 	void _draw_list_start(const Rect2i &p_viewport);
+	bool _draw_list_bind_uniform_sets();
 	void _draw_list_end(Rect2i *r_last_viewport = nullptr);
 
 public:
