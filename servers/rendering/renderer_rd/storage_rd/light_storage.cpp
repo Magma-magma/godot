@@ -740,6 +740,7 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 	area_light_count = 0;
 	local_shadow_types = 0;
 	local_pcss_types = 0;
+	area_uses_projector = false;
 	uint32_t directional_contact_shadows_count = 0;
 
 	r_directional_light_soft_shadows = false;
@@ -1269,12 +1270,20 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 		light_instance->cull_mask = light->cull_mask;
 
 		// hook for subclass to do further processing.
+		if (type == RSE::LIGHT_AREA && (light_data.projector_rect[0] != 0.0f || light_data.projector_rect[1] != 0.0f ||
+				light_data.projector_rect[2] != 0.0f || light_data.projector_rect[3] != 0.0f)) {
+			area_uses_projector = true;
+		}
 		RendererSceneRenderRD::get_singleton()->setup_added_light(type, light_transform, radius, spot_angle, area_size);
 
 		r_positional_light_count++;
 	}
 
 	//update without barriers
+	static const bool trace_lights = OS::get_singleton()->get_environment("HAKUREI_RENDER_TRACE_LOCAL_LIGHTS") == "1";
+	if (trace_lights && (RSG::rasterizer->get_frame_number() % 120) == 0) {
+		print_line(vformat("LOCAL_LIGHTS omni=%d spot=%d area=%d shadow_mask=%d pcss_mask=%d area_texture=%d", omni_light_count, spot_light_count, area_light_count, local_shadow_types, local_pcss_types, int(area_uses_projector)));
+	}
 	if (omni_light_count) {
 		RD::get_singleton()->buffer_update(omni_light_buffer, 0, sizeof(LightData) * omni_light_count, omni_lights);
 	}

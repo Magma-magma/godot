@@ -147,6 +147,8 @@ public:
 				uint32_t skip_local_shadows : 3;
 				uint32_t skip_local_pcss : 3;
 				uint32_t filter_faint_lights : 1;
+				uint32_t plain_area_lights : 1;
+				uint32_t rough_area_lights : 1;
 			};
 		};
 

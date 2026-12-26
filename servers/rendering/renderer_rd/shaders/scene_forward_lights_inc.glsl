@@ -1283,10 +1283,28 @@ void light_process_area(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 	vec3 ltc_specular_tex_color = vec3(1.0);
 	vec2 ltc_fresnel = vec2(0.0);
 	hvec3 fresnel_color = hvec3(0.0);
-	ltc_evaluate(vec3(normal), vec3(eye_vec), mat3(1), points, area_lights.data[idx].projector_rect, max_mipmap, area_light_atlas, SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP, ltc_diffuse, ltc_diffuse_tex_color);
+	vec4 area_rect = area_lights.data[idx].projector_rect;
+#ifndef USING_MOBILE_RENDERER
+	if ((sc_packed_1() & (1u << 25u)) != 0u) {
+		area_rect = vec4(0.0);
+	}
+#endif
+	ltc_evaluate(vec3(normal), vec3(eye_vec), mat3(1), points, area_rect, max_mipmap, area_light_atlas, SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP, ltc_diffuse, ltc_diffuse_tex_color);
 
 #if !defined(SPECULAR_DISABLED) || (defined(LIGHT_CODE_USED) && defined(AREA_LIGHT_CODE_USED))
-	ltc_evaluate_specular(vec3(normal), vec3(eye_vec), roughness, points, area_lights.data[idx].projector_rect, max_mipmap, area_light_atlas, SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP, SAMPLER_LINEAR_CLAMP, ltc_lut1, ltc_lut2, ltc_specular, ltc_fresnel, ltc_specular_tex_color);
+#if !defined(USING_MOBILE_RENDERER) && !defined(LIGHT_CLEARCOAT_USED) && !defined(LIGHT_ANISOTROPY_USED) && !defined(LIGHT_BACKLIGHT_USED)
+	// Optional approximation for broad dielectric highlights. Retain the LTC
+	// Fresnel terms and reuse the diffuse integral of an untextured panel.
+	if ((sc_packed_1() & (1u << 26u)) != 0u && roughness >= half(0.8) && metallic < half(0.05) && area_rect == vec4(0.0)) {
+		float theta = acos_approx(dot(vec3(normal), vec3(eye_vec)));
+		vec2 uv = (vec2(float(roughness), theta / (0.5 * M_PI)) * 63.0 + 0.5) / 64.0;
+		ltc_fresnel = textureLod(sampler2D(ltc_lut2, SAMPLER_LINEAR_CLAMP), uv, 0.0).yz;
+		ltc_specular = ltc_diffuse;
+	} else
+#endif
+	{
+		ltc_evaluate_specular(vec3(normal), vec3(eye_vec), roughness, points, area_rect, max_mipmap, area_light_atlas, SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP, SAMPLER_LINEAR_CLAMP, ltc_lut1, ltc_lut2, ltc_specular, ltc_fresnel, ltc_specular_tex_color);
+	}
 	half f90 = clamp(dot(f0, hvec3(50.0 * 0.33)), metallic, half(1.0));
 	fresnel_color = f0 * max(half(ltc_fresnel.x), half(0.0)) + (f90 - f0) * max(half(ltc_fresnel.y), half(0.0));
 #endif
