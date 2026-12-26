@@ -611,7 +611,10 @@ void RenderingDeviceGraph::_add_command_to_graph(ResourceTracker **p_resource_tr
 		bool resource_has_parent = resource_tracker->parent != nullptr;
 		ResourceTracker *search_tracker = resource_has_parent ? resource_tracker->parent : resource_tracker;
 		bool different_usage = resource_tracker->usage != new_resource_usage;
-		bool write_usage_after_write = (write_usage && search_tracker->write_command_or_list_index >= 0);
+		// A graph split resets the writer index, but the preceding submission can
+		// still be writing this buffer with exactly the same usage.
+		const bool write_usage_after_write = write_usage && (search_tracker->write_command_or_list_index >= 0 ||
+				(resource_tracker->buffer_driver_id && !search_tracker->previous_frame_stages.is_empty()));
 		if (different_usage || write_usage_after_write) {
 			// A barrier must be pushed if the usage is different of it's a write usage and there was already a command that wrote to this resource previously.
 			if (resource_tracker->texture_driver_id.id != 0) {
@@ -623,11 +626,17 @@ void RenderingDeviceGraph::_add_command_to_graph(ResourceTracker **p_resource_tr
 
 				_add_texture_barrier_to_command(resource_tracker->texture_driver_id, resource_tracker->usage_access, new_usage_access, resource_tracker->usage, new_resource_usage, resource_tracker->texture_subresources, command_transition_barriers, r_command->transition_barrier_index, r_command->transition_barrier_count);
 			} else if (resource_tracker->buffer_driver_id.id != 0) {
+				BitField<RDD::BarrierAccessBits> src_access = resource_tracker->usage_access;
+				if (!driver_buffers_require_transitions && !write_usage && resource_tracker->usage != RESOURCE_USAGE_NONE && !_is_write_usage(resource_tracker->usage)) {
+					// Independent readers both depend on the writer. The previous reader
+					// may run at a different stage, or even be sorted after this command.
+					src_access = RDD::BARRIER_ACCESS_MEMORY_WRITE_BIT;
+				}
 #if USE_BUFFER_BARRIERS
-				_add_buffer_barrier_to_command(resource_tracker->buffer_driver_id, resource_tracker->usage_access, new_usage_access, r_command->buffer_barrier_index, r_command->buffer_barrier_count);
+				_add_buffer_barrier_to_command(resource_tracker->buffer_driver_id, src_access, new_usage_access, r_command->buffer_barrier_index, r_command->buffer_barrier_count);
 #endif
 				// Memory barriers are pushed regardless of buffer barriers being used or not.
-				r_command->memory_barrier.src_access = r_command->memory_barrier.src_access | resource_tracker->usage_access;
+				r_command->memory_barrier.src_access = r_command->memory_barrier.src_access | src_access;
 				r_command->memory_barrier.dst_access = r_command->memory_barrier.dst_access | new_usage_access;
 			} else if (resource_tracker->acceleration_structure_driver_id.id != 0) {
 				// Make sure the acceleration structure has been built before accessing it from raytracing shaders.
@@ -1490,6 +1499,7 @@ void RenderingDeviceGraph::_group_barriers_for_render_commands(RDD::CommandBuffe
 				RDD::PIPELINE_STAGE_TOP_OF_PIPE_BIT |
 				RDD::PIPELINE_STAGE_DRAW_INDIRECT_BIT |
 				RDD::PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+				RDD::PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT |
 				RDD::PIPELINE_STAGE_COPY_BIT |
 				RDD::PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT |
 				RDD::PIPELINE_STAGE_ALL_COMMANDS_BIT |
@@ -1512,7 +1522,11 @@ void RenderingDeviceGraph::_group_barriers_for_render_commands(RDD::CommandBuffe
 			int64_t mask = 0;
 			const bool all_cmds = (p_stages & RDD::PIPELINE_STAGE_ALL_COMMANDS_BIT) != 0;
 			if (all_cmds || (p_stages & RDD::PIPELINE_STAGE_COMPUTE_SHADER_BIT)) {
-				mask |= RDD::BARRIER_ACCESS_UNIFORM_READ_BIT | RDD::BARRIER_ACCESS_SHADER_READ_BIT | RDD::BARRIER_ACCESS_SHADER_WRITE_BIT | RDD::BARRIER_ACCESS_MEMORY_READ_BIT | RDD::BARRIER_ACCESS_MEMORY_WRITE_BIT;
+				mask |= RDD::BARRIER_ACCESS_UNIFORM_READ_BIT | RDD::BARRIER_ACCESS_SHADER_READ_BIT | RDD::BARRIER_ACCESS_SHADER_WRITE_BIT | RDD::BARRIER_ACCESS_MEMORY_READ_BIT | RDD::BARRIER_ACCESS_MEMORY_WRITE_BIT | RDD::BARRIER_ACCESS_ACCELERATION_STRUCTURE_READ_BIT;
+			}
+			if (all_cmds || (p_stages & RDD::PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT)) {
+				mask |= RDD::BARRIER_ACCESS_ACCELERATION_STRUCTURE_READ_BIT | RDD::BARRIER_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT |
+						RDD::BARRIER_ACCESS_SHADER_READ_BIT | RDD::BARRIER_ACCESS_MEMORY_READ_BIT | RDD::BARRIER_ACCESS_MEMORY_WRITE_BIT;
 			}
 			if (all_cmds || (p_stages & RDD::PIPELINE_STAGE_DRAW_INDIRECT_BIT)) {
 				mask |= RDD::BARRIER_ACCESS_INDIRECT_COMMAND_READ_BIT | RDD::BARRIER_ACCESS_MEMORY_READ_BIT;
@@ -1531,6 +1545,9 @@ void RenderingDeviceGraph::_group_barriers_for_render_commands(RDD::CommandBuffe
 		sanitize_access(barrier_group.memory_barrier.src_access, barrier_group.memory_barrier.dst_access);
 		for (uint32_t j = 0; j < barrier_group.buffer_barriers.size(); j++) {
 			sanitize_access(barrier_group.buffer_barriers[j].src_access, barrier_group.buffer_barriers[j].dst_access);
+		}
+		for (RDD::AccelerationStructureBarrier &barrier : barrier_group.acceleration_structure_barriers) {
+			sanitize_access(barrier.src_access, barrier.dst_access);
 		}
 		for (uint32_t j = 0; j < barrier_group.normalization_barriers.size(); j++) {
 			sanitize_access(barrier_group.normalization_barriers[j].src_access, barrier_group.normalization_barriers[j].dst_access);
