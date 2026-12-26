@@ -440,6 +440,7 @@ public:
 
 	struct CommandQueueSubmit {
 		VectorView<SemaphoreID> wait_semaphores;
+		// Missing stage masks default to ALL_COMMANDS.
 		VectorView<BitField<PipelineStageBits>> wait_stages;
 		VectorView<CommandBufferID> cmd_buffers;
 		VectorView<SemaphoreID> signal_semaphores;

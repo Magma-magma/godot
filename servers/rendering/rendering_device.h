@@ -1729,7 +1729,7 @@ private:
 	TransferWorker *_acquire_transfer_worker(uint32_t p_transfer_size, uint32_t p_required_align, uint32_t &r_staging_offset);
 	void _release_transfer_worker(TransferWorker *p_transfer_worker);
 	void _end_transfer_worker(TransferWorker *p_transfer_worker);
-	void _submit_transfer_worker(TransferWorker *p_transfer_worker, VectorView<RDD::SemaphoreID> p_signal_semaphores = VectorView<RDD::SemaphoreID>());
+	void _submit_transfer_worker(TransferWorker *p_transfer_worker, bool p_signal_graphics = false);
 	void _wait_for_transfer_worker(TransferWorker *p_transfer_worker);
 	void _flush_barriers_for_transfer_worker(TransferWorker *p_transfer_worker);
 	void _check_transfer_worker_operation(uint32_t p_transfer_worker_index, uint64_t p_transfer_worker_operation);
@@ -1842,8 +1842,8 @@ private:
 		LocalVector<RDD::CommandBufferID> gfx_split_buffers;
 		uint32_t gfx_split_used = 0;
 
-		// Optional per-semaphore pipeline wait stage masks paired with semaphores_to_wait_on.
-		LocalVector<BitField<RDD::PipelineStageBits>> semaphores_to_wait_stages;
+		// Only the first semaphore of the opaque segment can have a narrower wait.
+		BitField<RDD::PipelineStageBits> first_wait_stages;
 
 		// Dedicated async compute pool, command buffers, and cross-queue semaphores (optional, Vulkan/D3D12).
 		RDD::CommandPoolID async_command_pool;
@@ -1871,9 +1871,9 @@ private:
 		// Swap chains prepared for drawing during the frame that must be presented.
 		LocalVector<RDD::SwapChainID> swap_chains_to_present;
 
-		// Semaphores the transfer workers can use to wait before rendering the frame.
-		// This must have the same size of the transfer worker pool.
-		TightLocalVector<RDD::SemaphoreID> transfer_worker_semaphores;
+		// A worker can submit more than once before graphics has consumed its first signal.
+		LocalVector<RDD::SemaphoreID> transfer_semaphores;
+		uint32_t transfer_semaphores_used = 0;
 
 		// Extra command buffer pool used for driver workarounds or to reduce GPU bubbles by
 		// splitting the final render pass to the swapchain into its own cmd buffer.

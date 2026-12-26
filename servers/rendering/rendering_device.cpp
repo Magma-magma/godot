@@ -7161,19 +7161,33 @@ void RenderingDevice::_end_transfer_worker(TransferWorker *p_transfer_worker) {
 	p_transfer_worker->recording = false;
 }
 
-void RenderingDevice::_submit_transfer_worker(TransferWorker *p_transfer_worker, VectorView<RDD::SemaphoreID> p_signal_semaphores) {
-	driver->command_queue_execute_and_present(transfer_queue, {}, p_transfer_worker->command_buffer, p_signal_semaphores, p_transfer_worker->command_fence, {});
-
-	for (uint32_t i = 0; i < p_signal_semaphores.size(); i++) {
-		// Indicate the frame should wait on these semaphores before executing the main command buffer.
-		frames[frame].semaphores_to_wait_on.push_back(p_signal_semaphores[i]);
+void RenderingDevice::_submit_transfer_worker(TransferWorker *p_transfer_worker, bool p_signal_graphics) {
+	VectorView<RDD::SemaphoreID> signal;
+	if (p_signal_graphics) {
+		Frame &f = frames[frame];
+		if (f.transfer_semaphores_used == f.transfer_semaphores.size()) {
+			const RDD::SemaphoreID semaphore = driver->semaphore_create();
+			if (semaphore) {
+				f.transfer_semaphores.push_back(semaphore);
+			}
+		}
+		if (f.transfer_semaphores_used < f.transfer_semaphores.size()) {
+			const RDD::SemaphoreID &semaphore = f.transfer_semaphores[f.transfer_semaphores_used++];
+			f.semaphores_to_wait_on.push_back(semaphore);
+			signal = semaphore;
+		}
 	}
 
+	driver->command_queue_execute_and_present(transfer_queue, {}, p_transfer_worker->command_buffer, signal, p_transfer_worker->command_fence, {});
 	p_transfer_worker->submitted = true;
 
 	{
 		MutexLock lock(p_transfer_worker->operations_mutex);
 		p_transfer_worker->operations_submitted = p_transfer_worker->operations_counter;
+	}
+	if (p_signal_graphics && signal.size() == 0) {
+		// Semaphore allocation failed. Finish the transfer before graphics can use its data.
+		_wait_for_transfer_worker(p_transfer_worker);
 	}
 }
 
@@ -7262,9 +7276,8 @@ void RenderingDevice::_submit_transfer_workers(RDD::CommandBufferID p_draw_comma
 		{
 			MutexLock lock(worker->thread_mutex);
 			if (worker->recording) {
-				VectorView<RDD::SemaphoreID> semaphores = p_draw_command_buffer ? frames[frame].transfer_worker_semaphores[i] : VectorView<RDD::SemaphoreID>();
 				_end_transfer_worker(worker);
-				_submit_transfer_worker(worker, semaphores);
+				_submit_transfer_worker(worker, bool(p_draw_command_buffer));
 			}
 
 			if (p_draw_command_buffer) {
@@ -8114,7 +8127,8 @@ void RenderingDevice::_begin_frame(bool p_presented) {
 
 	frames[frame].active_command_buffer = frames[frame].command_buffer;
 	frames[frame].gfx_split_used = 0;
-	frames[frame].semaphores_to_wait_stages.clear();
+	frames[frame].transfer_semaphores_used = 0;
+	frames[frame].first_wait_stages = {};
 	frames[frame].command_buffer_pool.buffers_used = 0;
 	frames[frame].command_buffer_pool_submitted = 0;
 	frames[frame].async_slots_used = 0;
@@ -8171,11 +8185,7 @@ void RenderingDevice::_end_frame() {
 	}
 
 	if (frames[frame].async_pending_wait_semaphore) {
-		while (frames[frame].semaphores_to_wait_stages.size() < frames[frame].semaphores_to_wait_on.size()) {
-			frames[frame].semaphores_to_wait_stages.push_back(RDD::PIPELINE_STAGE_ALL_COMMANDS_BIT);
-		}
 		frames[frame].semaphores_to_wait_on.push_back(frames[frame].async_pending_wait_semaphore);
-		frames[frame].semaphores_to_wait_stages.push_back(RDD::PIPELINE_STAGE_FRAGMENT_SHADER_BIT | RDD::PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 		frames[frame].async_pending_wait_semaphore = RDD::SemaphoreID();
 	}
 
@@ -8338,11 +8348,7 @@ bool RenderingDevice::async_compute_begin(const TypedArray<RID> &p_read_textures
 	const Frame::AsyncSlot &slot = f.async_slots[f.async_slots_used++];
 
 	if (f.async_pending_wait_semaphore) {
-		while (f.semaphores_to_wait_stages.size() < f.semaphores_to_wait_on.size()) {
-			f.semaphores_to_wait_stages.push_back(RDD::PIPELINE_STAGE_ALL_COMMANDS_BIT);
-		}
 		f.semaphores_to_wait_on.push_back(f.async_pending_wait_semaphore);
-		f.semaphores_to_wait_stages.push_back(RDD::PIPELINE_STAGE_ALL_COMMANDS_BIT);
 		f.async_pending_wait_semaphore = RDD::SemaphoreID();
 	}
 
@@ -8395,22 +8401,12 @@ void RenderingDevice::async_compute_end() {
 		driver->command_buffer_end(uploads);
 		f.semaphores_to_wait_on.push_back(inputs_ready);
 		inputs_ready = slot.after_upload;
-		RDD::CommandQueueSubmit upload_submit;
-		upload_submit.wait_semaphores = f.semaphores_to_wait_on;
-		upload_submit.cmd_buffers = uploads;
-		upload_submit.signal_semaphores = inputs_ready;
-		driver->command_queue_execute_batched(main_queue, upload_submit, RDD::FenceID(), {});
+		driver->command_queue_execute_and_present(main_queue, f.semaphores_to_wait_on, uploads, inputs_ready, RDD::FenceID(), {});
 		f.semaphores_to_wait_on.clear();
 	}
 
-	// Submit compute workload immediately to the hardware async compute queue, waiting specifically at COMPUTE_SHADER_BIT.
-	const BitField<RDD::PipelineStageBits> compute_wait_stage = RDD::PIPELINE_STAGE_COMPUTE_SHADER_BIT;
-	RDD::CommandQueueSubmit async_submit;
-	async_submit.wait_semaphores = inputs_ready;
-	async_submit.wait_stages = compute_wait_stage;
-	async_submit.cmd_buffers = async_cb;
-	async_submit.signal_semaphores = slot.to_graphics;
-	driver->command_queue_execute_batched(async_compute_queue, async_submit, RDD::FenceID(), VectorView<RDD::SwapChainID>());
+	// The default all-commands wait covers indirect argument fetches and transfers before the first dispatch.
+	driver->command_queue_execute_and_present(async_compute_queue, inputs_ready, async_cb, slot.to_graphics, RDD::FenceID(), {});
 
 	f.async_pending_wait_semaphore = slot.to_graphics;
 	draw_graph.set_compute_only_queue(false);
@@ -8452,8 +8448,9 @@ void RenderingDevice::async_compute_wait_on_graphics() {
 	f.active_command_buffer = next_gfx;
 	driver->command_buffer_begin(f.active_command_buffer);
 	draw_graph.begin(false);
+	DEV_ASSERT(f.semaphores_to_wait_on.is_empty());
 	f.semaphores_to_wait_on.push_back(f.async_pending_wait_semaphore);
-	f.semaphores_to_wait_stages.push_back(RDD::PIPELINE_STAGE_FRAGMENT_SHADER_BIT | RDD::PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+	f.first_wait_stages = RDD::PIPELINE_STAGE_FRAGMENT_SHADER_BIT | RDD::PIPELINE_STAGE_COMPUTE_SHADER_BIT;
 	f.async_pending_wait_semaphore = RDD::SemaphoreID();
 }
 
@@ -8469,12 +8466,8 @@ void RenderingDevice::execute_chained_cmds(bool p_present_swap_chain, RenderingD
 	const VectorView<RDD::SwapChainID> swap_chains = p_present_swap_chain ? VectorView<RDD::SwapChainID>(f.swap_chains_to_present) : VectorView<RDD::SwapChainID>();
 	const VectorView<RDD::SemaphoreID> signal = p_dst_draw_semaphore_to_signal ? VectorView<RDD::SemaphoreID>(p_dst_draw_semaphore_to_signal) : VectorView<RDD::SemaphoreID>();
 
-	while (f.semaphores_to_wait_stages.size() < f.semaphores_to_wait_on.size()) {
-		f.semaphores_to_wait_stages.push_back(RDD::PIPELINE_STAGE_ALL_COMMANDS_BIT);
-	}
-
 	// Fast path when no custom wait stages exist and only a single command buffer is submitted.
-	if (f.semaphores_to_wait_stages.is_empty() && command_buffer_count == 1) {
+	if (f.first_wait_stages.is_empty() && command_buffer_count == 1) {
 		driver->command_queue_execute_and_present(main_queue, f.semaphores_to_wait_on, f.active_command_buffer, signal, p_draw_fence, swap_chains);
 		f.semaphores_to_wait_on.clear();
 		return;
@@ -8482,18 +8475,16 @@ void RenderingDevice::execute_chained_cmds(bool p_present_swap_chain, RenderingD
 
 	// The frame and pool own the arrays for the duration of the driver call.
 	// Each intermediate semaphore connects exactly two neighboring submissions.
-	const BitField<RDD::PipelineStageBits> wait_all = RDD::PIPELINE_STAGE_ALL_COMMANDS_BIT;
 	thread_local LocalVector<RDD::CommandQueueSubmit> submits;
 	submits.resize(command_buffer_count);
 	submits[0].cmd_buffers = f.active_command_buffer;
 	submits[0].wait_semaphores = f.semaphores_to_wait_on;
-	submits[0].wait_stages = f.semaphores_to_wait_stages;
+	submits[0].wait_stages = f.first_wait_stages;
 	for (uint32_t i = 0; i < pool_extra; i++) {
 		const uint32_t index = pool_start + i;
 		submits[i].signal_semaphores = buffer_pool.semaphores[index];
 		submits[i + 1].cmd_buffers = buffer_pool.buffers[index];
 		submits[i + 1].wait_semaphores = buffer_pool.semaphores[index];
-		submits[i + 1].wait_stages = wait_all;
 	}
 	submits[pool_extra].signal_semaphores = signal;
 
@@ -8501,7 +8492,7 @@ void RenderingDevice::execute_chained_cmds(bool p_present_swap_chain, RenderingD
 	submits.clear();
 
 	f.semaphores_to_wait_on.clear();
-	f.semaphores_to_wait_stages.clear();
+	f.first_wait_stages = {};
 }
 
 void RenderingDevice::_execute_frame(bool p_present) {
@@ -8827,16 +8818,6 @@ Error RenderingDevice::initialize(RenderingContextDriver *p_context, DisplayServ
 
 		// Assign the main queue family and command pool to the command buffer pool.
 		frames[i].command_buffer_pool.pool = frames[i].command_pool;
-
-		// Create the semaphores for the transfer workers.
-		frames[i].transfer_worker_semaphores.resize(transfer_worker_pool_max_size);
-		for (uint32_t j = 0; j < transfer_worker_pool_max_size; j++) {
-			frames[i].transfer_worker_semaphores[j] = driver->semaphore_create();
-			if (!frames[i].transfer_worker_semaphores[j]) {
-				frame_failed = true;
-				break;
-			}
-		}
 	}
 	if (frame_failed) {
 		// Clean up created data.
@@ -8855,11 +8836,6 @@ Error RenderingDevice::initialize(RenderingContextDriver *p_context, DisplayServ
 			}
 			if (frames[i].timestamp_pool) {
 				driver->timestamp_query_pool_free(frames[i].timestamp_pool);
-			}
-			for (uint32_t j = 0; j < frames[i].transfer_worker_semaphores.size(); j++) {
-				if (frames[i].transfer_worker_semaphores[j]) {
-					driver->semaphore_free(frames[i].transfer_worker_semaphores[j]);
-				}
 			}
 		}
 		frames.clear();
@@ -9309,8 +9285,8 @@ void RenderingDevice::finalize() {
 			driver->semaphore_free(buffer_pool.semaphores[j]);
 		}
 
-		for (uint32_t j = 0; j < frames[i].transfer_worker_semaphores.size(); j++) {
-			driver->semaphore_free(frames[i].transfer_worker_semaphores[j]);
+		for (const RDD::SemaphoreID &semaphore : frames[i].transfer_semaphores) {
+			driver->semaphore_free(semaphore);
 		}
 	}
 
