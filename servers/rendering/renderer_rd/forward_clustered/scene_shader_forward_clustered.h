@@ -149,7 +149,7 @@ public:
 				uint32_t cluster_has_reflection_probe : 1;
 				uint32_t use_volumetric_fog : 1;
 				uint32_t fast_depth_normals : 1;
-				uint32_t skip_alpha_discard : 1;
+				uint32_t : 1; // Keep the remaining specialization bits aligned with GLSL.
 				uint32_t fast_depth_skip_fragment : 1;
 				uint32_t use_tiered_shadow_filter : 1;
 				uint32_t plain_area_lights : 1;
@@ -257,6 +257,7 @@ public:
 
 		static const uint32_t VERTEX_INPUT_MASKS_SIZE = ShaderVersion::SHADER_VERSION_COLOR_PASS * 2 + SHADER_COLOR_PASS_FLAG_COUNT;
 		std::atomic<uint64_t> vertex_input_masks[VERTEX_INPUT_MASKS_SIZE] = {};
+		std::atomic<RID> pipeline_shaders[VERTEX_INPUT_MASKS_SIZE] = {};
 
 		Vector<ShaderCompiler::GeneratedCode::Texture> texture_uniforms;
 
@@ -292,6 +293,7 @@ public:
 
 		bool unshaded = false;
 		bool uses_vertex = false;
+		bool shadow_far_static = false;
 		bool uses_position = false;
 		bool uses_sss = false;
 		bool uses_transmittance = false;
@@ -333,13 +335,12 @@ public:
 		}
 
 		_FORCE_INLINE_ bool uses_shared_shadow_material() const {
-			bool valid_cull = cull_mode == RSE::CULL_MODE_BACK || cull_mode == RSE::CULL_MODE_DISABLED;
-			return !uses_particle_trails && !writes_modelview_or_projection && !uses_skip_vertex_transform && !uses_vertex && !uses_position && !uses_discard && !uses_depth_prepass_alpha && !uses_alpha_clip && !uses_alpha_antialiasing && valid_cull && !uses_point_size && !uses_world_coordinates && !wireframe && !uses_z_clip_scale && !stencil_enabled;
+			return !uses_vertex && uses_shared_shadow_material_far();
 		}
 
 		_FORCE_INLINE_ bool uses_shared_shadow_material_far() const {
 			bool valid_cull = cull_mode == RSE::CULL_MODE_BACK || cull_mode == RSE::CULL_MODE_DISABLED;
-			return !uses_particle_trails && !writes_modelview_or_projection && !uses_skip_vertex_transform && !uses_position && !uses_discard && !uses_depth_prepass_alpha && !uses_alpha_clip && !uses_alpha_antialiasing && valid_cull && !uses_point_size && !uses_world_coordinates && !wireframe && !uses_z_clip_scale && !stencil_enabled;
+			return (!uses_vertex || shadow_far_static) && !uses_particle_trails && !writes_modelview_or_projection && !uses_skip_vertex_transform && !uses_position && !uses_discard && !uses_depth_prepass_alpha && !uses_alpha_clip && !uses_alpha_antialiasing && valid_cull && !uses_point_size && !uses_world_coordinates && !wireframe && !uses_z_clip_scale && !stencil_enabled;
 		}
 
 		virtual void set_code(const String &p_Code);
@@ -350,7 +351,7 @@ public:
 		virtual Pair<ShaderRD *, RID> get_native_shader_and_version() const;
 		uint16_t _get_shader_version(PipelineVersion p_pipeline_version, uint32_t p_color_pass_flags, bool p_ubershader) const;
 		RID _get_shader_variant(uint16_t p_shader_version) const;
-		void _clear_vertex_input_mask_cache();
+		void _clear_pipeline_shader_cache();
 		RID get_shader_variant(PipelineVersion p_pipeline_version, uint32_t p_color_pass_flags, bool p_ubershader) const;
 		uint64_t get_vertex_input_mask(PipelineVersion p_pipeline_version, uint32_t p_color_pass_flags, bool p_ubershader);
 		RD::PolygonCullMode get_cull_mode_from_cull_variant(CullVariant p_cull_variant);

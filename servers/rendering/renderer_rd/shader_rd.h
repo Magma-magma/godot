@@ -224,8 +224,8 @@ public:
 		if (version->group_compilation_tasks[group] != 0) {
 			_compile_version_end(version, group);
 		} else if (inactive_group_mode == InactiveGroupMode::COMPILE_ON_DEMAND && !version->variants.is_empty() && version->variants[p_variant].is_null()) {
-			// A pipeline worker can request a variant before scene prewarming.
-			// Compile only this version under its mutex. Global groups belong to the renderer.
+			// A vertex input lookup can request a group before scene prewarming.
+			// Compile it for this version without enabling it globally.
 			_compile_version_start(version, group);
 			_compile_version_end(version, group);
 		}

@@ -39,12 +39,13 @@
 using namespace RendererSceneRenderImplementation;
 
 void SceneShaderForwardClustered::ShaderData::set_code(const String &p_code) {
-	//compile
+	// Finish workers using the previous shader RIDs before replacing the version or its inputs.
+	pipeline_hash_map.clear_pipelines();
+	_clear_pipeline_shader_cache();
 
 	code = p_code;
 	ubo_size = 0;
 	uniforms.clear();
-	_clear_vertex_input_mask_cache();
 
 	if (code.is_empty()) {
 		return; //just invalid, but no error
@@ -76,6 +77,7 @@ void SceneShaderForwardClustered::ShaderData::set_code(const String &p_code) {
 
 	unshaded = false;
 	uses_vertex = false;
+	shadow_far_static = false;
 	uses_position = false;
 	uses_sss = false;
 	uses_transmittance = false;
@@ -124,6 +126,7 @@ void SceneShaderForwardClustered::ShaderData::set_code(const String &p_code) {
 	actions.render_mode_flags["particle_trails"] = &uses_particle_trails;
 	actions.render_mode_flags["world_vertex_coords"] = &uses_world_coordinates;
 	actions.render_mode_flags["skip_vertex_transform"] = &uses_skip_vertex_transform;
+	actions.render_mode_flags["shadow_far_static"] = &shadow_far_static;
 
 	actions.usage_flag_pointers["ALPHA"] = &uses_alpha;
 	actions.usage_flag_pointers["ALPHA_SCISSOR_THRESHOLD"] = &uses_alpha_clip;
@@ -240,8 +243,6 @@ void SceneShaderForwardClustered::ShaderData::set_code(const String &p_code) {
 	ubo_size = gen_code.uniform_total_size;
 	ubo_offsets = gen_code.uniform_offsets;
 	texture_uniforms = gen_code.texture_uniforms;
-
-	pipeline_hash_map.clear_pipelines();
 
 	// If any form of Alpha Antialiasing is enabled, set the blend mode to alpha to coverage.
 	if (alpha_antialiasing_mode != ALPHA_ANTIALIASING_OFF) {
@@ -516,7 +517,10 @@ void SceneShaderForwardClustered::ShaderData::_create_pipeline(PipelineKey p_pip
 	sc.type = RD::PIPELINE_SPECIALIZATION_CONSTANT_TYPE_BOOL;
 	specialization_constants.push_back(sc);
 
-	RID shader_rid = get_shader_variant(p_pipeline_key.version, p_pipeline_key.color_pass_flags, p_pipeline_key.ubershader);
+	// Both submission paths resolve the vertex inputs before queueing this task.
+	// Taking the version mutex here could block the workers needed to compile the next group.
+	const uint16_t variant = _get_shader_version(p_pipeline_key.version, p_pipeline_key.color_pass_flags, p_pipeline_key.ubershader);
+	const RID shader_rid = pipeline_shaders[variant].load(std::memory_order_acquire);
 	ERR_FAIL_COND(shader_rid.is_null());
 
 	RID pipeline = RD::get_singleton()->render_pipeline_create(shader_rid, p_pipeline_key.framebuffer_format_id, p_pipeline_key.vertex_format_id, primitive_rd, raster_state, multisample_state, depth_stencil_state, blend_state, 0, 0, specialization_constants);
@@ -544,9 +548,10 @@ RID SceneShaderForwardClustered::ShaderData::_get_shader_variant(uint16_t p_shad
 	}
 }
 
-void SceneShaderForwardClustered::ShaderData::_clear_vertex_input_mask_cache() {
+void SceneShaderForwardClustered::ShaderData::_clear_pipeline_shader_cache() {
 	for (uint32_t i = 0; i < VERTEX_INPUT_MASKS_SIZE; i++) {
 		vertex_input_masks[i].store(0);
+		pipeline_shaders[i].store(RID());
 	}
 }
 
@@ -557,13 +562,14 @@ RID SceneShaderForwardClustered::ShaderData::get_shader_variant(PipelineVersion 
 uint64_t SceneShaderForwardClustered::ShaderData::get_vertex_input_mask(PipelineVersion p_pipeline_version, uint32_t p_color_pass_flags, bool p_ubershader) {
 	// Vertex input masks require knowledge of the shader. Since querying the shader can be expensive due to high contention and the necessary mutex, we cache the result instead.
 	uint16_t shader_version = _get_shader_version(p_pipeline_version, p_color_pass_flags, p_ubershader);
-	uint64_t input_mask = vertex_input_masks[shader_version].load(std::memory_order_relaxed);
+	uint64_t input_mask = vertex_input_masks[shader_version].load(std::memory_order_acquire);
 	if (input_mask == 0) {
 		RID shader_rid = _get_shader_variant(shader_version);
 		ERR_FAIL_COND_V(shader_rid.is_null(), 0);
 
 		input_mask = RD::get_singleton()->shader_get_vertex_input_attribute_mask(shader_rid);
-		vertex_input_masks[shader_version].store(input_mask, std::memory_order_relaxed);
+		pipeline_shaders[shader_version].store(shader_rid, std::memory_order_release);
+		vertex_input_masks[shader_version].store(input_mask, std::memory_order_release);
 	}
 
 	return input_mask;

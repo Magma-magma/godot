@@ -1373,10 +1373,9 @@ void fragment_shader(in SceneData scene_data) {
 		alpha = 1.0;
 	}
 #else
-	if (!sc_skip_alpha_discard()) {
-		if (alpha < alpha_scissor_threshold) {
-			discard;
-		}
+	// A different cutout can contribute the same depth in the prepass.
+	if (alpha < alpha_scissor_threshold) {
+		discard;
 	}
 #endif // MODE_RENDER_MATERIAL
 #endif // ALPHA_SCISSOR_USED
@@ -1422,20 +1421,18 @@ void fragment_shader(in SceneData scene_data) {
 
 // alpha hash can be used in unison with alpha antialiasing
 #ifdef ALPHA_HASH_USED
-	if (!sc_skip_alpha_discard()) {
-		vec3 object_pos = (inverse(read_model_matrix) * inv_view_matrix * vec4(vertex, 1.0)).xyz;
+	vec3 object_pos = (inverse(read_model_matrix) * inv_view_matrix * vec4(vertex, 1.0)).xyz;
 #ifdef MODE_RENDER_MATERIAL
-		if (alpha < compute_alpha_hash_threshold(object_pos, alpha_hash_scale)) {
-			alpha = 0.0;
-		} else {
-			alpha = 1.0;
-		}
-#else
-		if (alpha < compute_alpha_hash_threshold(object_pos, alpha_hash_scale)) {
-			discard;
-		}
-#endif // MODE_RENDER_MATERIAL
+	if (alpha < compute_alpha_hash_threshold(object_pos, alpha_hash_scale)) {
+		alpha = 0.0;
+	} else {
+		alpha = 1.0;
 	}
+#else
+	if (alpha < compute_alpha_hash_threshold(object_pos, alpha_hash_scale)) {
+		discard;
+	}
+#endif // MODE_RENDER_MATERIAL
 #endif // ALPHA_HASH_USED
 
 // If we are not edge antialiasing, we need to remove the output alpha channel from scissor and hash

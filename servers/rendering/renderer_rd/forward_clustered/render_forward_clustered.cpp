@@ -593,13 +593,6 @@ void RenderForwardClustered::_render_list_template(RenderingDevice::DrawListID p
 			if (pipeline_specialization.use_external_gi_opaque && !(surf->flags & GeometryInstanceSurfaceDataCache::FLAG_PASS_DEPTH)) {
 				pipeline_specialization.use_external_gi_opaque = 0;
 			}
-			if constexpr ((p_color_pass_flags & COLOR_PASS_FLAG_TRANSPARENT) == 0) {
-				if (opt_early_z_alpha_color && p_params->has_depth_prepass && scene_shader.depth_prepass_enabled &&
-						(surf->flags & GeometryInstanceSurfaceDataCache::FLAG_PASS_DEPTH) &&
-						shader->uses_alpha_clip && !shader->uses_discard && !shader->writes_depth && !shader->uses_alpha_antialiasing) {
-					pipeline_specialization.skip_alpha_discard = 1;
-				}
-			}
 		}
 
 		pipeline_key.color_pass_flags = 0;
@@ -2925,7 +2918,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 
 					// Depth Pre-Pass Phase 1: draw predicted-visible geometry.
 					{
-						RenderListParameters phase1_params(render_list[RENDER_LIST_OPAQUE].elements.ptr(), render_list[RENDER_LIST_OPAQUE].element_info.ptr(), depth_element_count, reverse_cull, depth_pass_mode, 0, rb_data.is_null(), p_render_data->directional_light_soft_shadows, rp_uniform_set, false, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, base_specialization, !is_reflection_probe, depth_order_ptr, false, false, hiz.indirect_pass1_buffer, hiz.elem_to_slot.ptr());
+						RenderListParameters phase1_params(render_list[RENDER_LIST_OPAQUE].elements.ptr(), render_list[RENDER_LIST_OPAQUE].element_info.ptr(), depth_element_count, reverse_cull, depth_pass_mode, 0, rb_data.is_null(), p_render_data->directional_light_soft_shadows, rp_uniform_set, false, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, base_specialization, !is_reflection_probe, depth_order_ptr, false, hiz.indirect_pass1_buffer, hiz.elem_to_slot.ptr());
 						_render_list_with_draw_list(&phase1_params, depth_framebuffer, RD::DrawFlags(needs_pre_resolve ? RD::DRAW_DEFAULT_ALL : RD::DRAW_CLEAR_ALL), depth_pass_clear, 0.0f, 0u, p_render_data->render_region);
 					}
 
@@ -3023,7 +3016,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 						}
 
 						// Depth Pre-Pass Phase 2: draw newly disoccluded geometry (preserves Phase 1 depth/normals).
-						RenderListParameters phase2_params(render_list[RENDER_LIST_OPAQUE].elements.ptr(), render_list[RENDER_LIST_OPAQUE].element_info.ptr(), hiz.phase2_order.size(), reverse_cull, depth_pass_mode, 0, rb_data.is_null(), p_render_data->directional_light_soft_shadows, rp_uniform_set, false, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, base_specialization, !is_reflection_probe, hiz.phase2_order.ptr(), false, false, hiz.indirect_pass2_buffer, hiz.elem_to_slot.ptr());
+						RenderListParameters phase2_params(render_list[RENDER_LIST_OPAQUE].elements.ptr(), render_list[RENDER_LIST_OPAQUE].element_info.ptr(), hiz.phase2_order.size(), reverse_cull, depth_pass_mode, 0, rb_data.is_null(), p_render_data->directional_light_soft_shadows, rp_uniform_set, false, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, base_specialization, !is_reflection_probe, hiz.phase2_order.ptr(), false, hiz.indirect_pass2_buffer, hiz.elem_to_slot.ptr());
 						_render_list_with_draw_list(&phase2_params, depth_framebuffer, RD::DRAW_DEFAULT_ALL, Vector<Color>(), 0.0f, 0u, p_render_data->render_region);
 
 						// Refresh Hi-Z for next frame only if Phase 2 drew anything (GPU indirect dispatch).
@@ -3197,7 +3190,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 
 			uint32_t opaque_color_pass_flags = using_motion_pass ? (color_pass_flags & ~uint32_t(COLOR_PASS_FLAG_MOTION_VECTORS)) : color_pass_flags;
 			RID opaque_framebuffer = using_motion_pass ? rb_data->get_color_pass_fb(opaque_color_pass_flags) : color_framebuffer;
-			RenderListParameters render_list_params(render_list[RENDER_LIST_OPAQUE].elements.ptr(), render_list[RENDER_LIST_OPAQUE].element_info.ptr(), render_list[RENDER_LIST_OPAQUE].elements.size(), reverse_cull, PASS_MODE_COLOR, opaque_color_pass_flags, rb_data.is_null(), p_render_data->directional_light_soft_shadows, rp_uniform_set, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, opaque_specialization, !is_reflection_probe, nullptr, depth_pre_pass, false, hiz_active_this_frame ? hiz.indirect_color_buffer : RID(), hiz_active_this_frame ? hiz.elem_to_slot.ptr() : nullptr);
+			RenderListParameters render_list_params(render_list[RENDER_LIST_OPAQUE].elements.ptr(), render_list[RENDER_LIST_OPAQUE].element_info.ptr(), render_list[RENDER_LIST_OPAQUE].elements.size(), reverse_cull, PASS_MODE_COLOR, opaque_color_pass_flags, rb_data.is_null(), p_render_data->directional_light_soft_shadows, rp_uniform_set, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, opaque_specialization, !is_reflection_probe, nullptr, false, hiz_active_this_frame ? hiz.indirect_color_buffer : RID(), hiz_active_this_frame ? hiz.elem_to_slot.ptr() : nullptr);
 			_render_list_with_draw_list(&render_list_params, opaque_framebuffer, RD::DrawFlags(load_color ? RD::DRAW_DEFAULT_ALL : RD::DRAW_CLEAR_COLOR_ALL) | (depth_pre_pass ? RD::DRAW_DEFAULT_ALL : RD::DRAW_CLEAR_DEPTH), c, 0.0f, 0u, p_render_data->render_region);
 		}
 
@@ -3223,7 +3216,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 
 			rp_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_MOTION, p_render_data, is_multiview, radiance_texture, samplers, opaque_pass_uniform_buffer_index, true);
 
-			RenderListParameters render_list_params(render_list[RENDER_LIST_MOTION].elements.ptr(), render_list[RENDER_LIST_MOTION].element_info.ptr(), render_list[RENDER_LIST_MOTION].elements.size(), reverse_cull, PASS_MODE_COLOR, color_pass_flags, rb_data.is_null(), p_render_data->directional_light_soft_shadows, rp_uniform_set, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, opaque_specialization, !is_reflection_probe, nullptr, depth_pre_pass);
+			RenderListParameters render_list_params(render_list[RENDER_LIST_MOTION].elements.ptr(), render_list[RENDER_LIST_MOTION].element_info.ptr(), render_list[RENDER_LIST_MOTION].elements.size(), reverse_cull, PASS_MODE_COLOR, color_pass_flags, rb_data.is_null(), p_render_data->directional_light_soft_shadows, rp_uniform_set, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, opaque_specialization, !is_reflection_probe);
 			_render_list_with_draw_list(&render_list_params, color_framebuffer);
 
 			RD::get_singleton()->draw_command_end_label();
@@ -3932,7 +3925,7 @@ void RenderForwardClustered::_render_shadow_end() {
 	RD::get_singleton()->draw_command_begin_label("Shadow Render");
 
 	for (SceneState::ShadowPass &shadow_pass : scene_state.shadow_passes) {
-		RenderListParameters render_list_parameters(render_list[RENDER_LIST_SECONDARY].elements.ptr() + shadow_pass.element_from, render_list[RENDER_LIST_SECONDARY].element_info.ptr() + shadow_pass.element_from, shadow_pass.element_count, shadow_pass.flip_cull, shadow_pass.pass_mode, 0, true, false, shadow_pass.rp_uniform_set, false, Vector2(), shadow_pass.lod_distance_multiplier, shadow_pass.screen_mesh_lod_threshold, 1, shadow_pass.element_from, {}, false, nullptr, false, shadow_pass.far_shadow_pass);
+		RenderListParameters render_list_parameters(render_list[RENDER_LIST_SECONDARY].elements.ptr() + shadow_pass.element_from, render_list[RENDER_LIST_SECONDARY].element_info.ptr() + shadow_pass.element_from, shadow_pass.element_count, shadow_pass.flip_cull, shadow_pass.pass_mode, 0, true, false, shadow_pass.rp_uniform_set, false, Vector2(), shadow_pass.lod_distance_multiplier, shadow_pass.screen_mesh_lod_threshold, 1, shadow_pass.element_from, {}, false, nullptr, shadow_pass.far_shadow_pass);
 		if (!instance_cull.shadows.jobs.is_empty() && shadow_pass.element_from < instance_cull.shadow_jobs.size()) {
 			render_list_parameters.shadow_jobs = instance_cull.shadow_jobs.ptr() + shadow_pass.element_from;
 		}
@@ -6262,7 +6255,6 @@ RenderForwardClustered::RenderForwardClustered() {
 	opt_plain_area_lights = _is_p3b_opt_enabled("HAKUREI_RENDER_OPT_AREA_PLAIN", true);
 	opt_shadow_lod_bias = _is_render_opt_enabled("HAKUREI_RENDER_OPT_SHADOW_LOD");
 	opt_shadow_far_cache = _is_render_opt_enabled("HAKUREI_RENDER_OPT_SHADOW_CACHE");
-	opt_early_z_alpha_color = _is_p3a_opt_enabled("HAKUREI_RENDER_OPT_EARLY_Z_ALPHA");
 	opt_depth_prepass_sort = _is_p3a_opt_enabled("HAKUREI_RENDER_OPT_DEPTH_SORT");
 	opt_shared_shadow_cull_disabled = _is_p3a_opt_enabled("HAKUREI_RENDER_OPT_SHARED_SHADOW");
 	opt_far_shadow_shared_wind = _is_p3a_opt_enabled("HAKUREI_RENDER_OPT_FAR_SHADOW_WIND");

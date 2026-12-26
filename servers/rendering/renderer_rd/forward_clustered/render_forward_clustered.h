@@ -385,13 +385,12 @@ private:
 		SceneShaderForwardClustered::ShaderSpecialization base_specialization = {};
 		bool use_material_feedback = false;
 		const uint32_t *element_order = nullptr;
-		bool has_depth_prepass = false;
 		bool far_shadow_pass = false;
 		RID hiz_indirect_buffer;
 		const uint32_t *hiz_slots = nullptr;
 		const uint32_t *shadow_jobs = nullptr;
 
-		RenderListParameters(GeometryInstanceSurfaceDataCache **p_elements, RenderElementInfo *p_element_info, int p_element_count, bool p_reverse_cull, PassMode p_pass_mode, uint32_t p_color_pass_flags, bool p_no_gi, bool p_use_directional_soft_shadows, RID p_render_pass_uniform_set, bool p_force_wireframe = false, const Vector2 &p_uv_offset = Vector2(), float p_lod_distance_multiplier = 0.0, float p_screen_mesh_lod_threshold = 0.0, uint32_t p_view_count = 1, uint32_t p_element_offset = 0, SceneShaderForwardClustered::ShaderSpecialization p_base_specialization = {}, bool p_use_material_feedback = false, const uint32_t *p_element_order = nullptr, bool p_has_depth_prepass = false, bool p_far_shadow_pass = false, RID p_hiz_indirect_buffer = RID(), const uint32_t *p_hiz_slots = nullptr) {
+		RenderListParameters(GeometryInstanceSurfaceDataCache **p_elements, RenderElementInfo *p_element_info, int p_element_count, bool p_reverse_cull, PassMode p_pass_mode, uint32_t p_color_pass_flags, bool p_no_gi, bool p_use_directional_soft_shadows, RID p_render_pass_uniform_set, bool p_force_wireframe = false, const Vector2 &p_uv_offset = Vector2(), float p_lod_distance_multiplier = 0.0, float p_screen_mesh_lod_threshold = 0.0, uint32_t p_view_count = 1, uint32_t p_element_offset = 0, SceneShaderForwardClustered::ShaderSpecialization p_base_specialization = {}, bool p_use_material_feedback = false, const uint32_t *p_element_order = nullptr, bool p_far_shadow_pass = false, RID p_hiz_indirect_buffer = RID(), const uint32_t *p_hiz_slots = nullptr) {
 			elements = p_elements;
 			element_info = p_element_info;
 			element_count = p_element_count;
@@ -410,7 +409,6 @@ private:
 			base_specialization = p_base_specialization;
 			use_material_feedback = p_use_material_feedback;
 			element_order = p_element_order;
-			has_depth_prepass = p_has_depth_prepass;
 			far_shadow_pass = p_far_shadow_pass;
 			hiz_indirect_buffer = p_hiz_indirect_buffer;
 			hiz_slots = p_hiz_slots;
@@ -1015,7 +1013,6 @@ private:
 	bool opt_plain_area_lights = false;
 	bool opt_shadow_lod_bias = false;
 	bool opt_shadow_far_cache = false;
-	bool opt_early_z_alpha_color = false;
 	bool opt_depth_prepass_sort = false;
 	bool opt_shared_shadow_cull_disabled = false;
 	bool opt_far_shadow_shared_wind = false;
