@@ -9025,19 +9025,15 @@ Vector<uint8_t> RenderingDevice::_load_pipeline_cache() {
 void RenderingDevice::update_pipeline_cache(bool p_closing) {
 	ERR_FAIL_COND(!pipeline_cache_enabled);
 
-	MutexLock lock(_thread_safe_);
+	// Pipeline creation and application pause can request a save concurrently.
+	// Only one writer may use the last size query, and shutdown must join it.
+	MutexLock lock(pipeline_cache_mutex);
 	if (pipeline_cache_save_task != WorkerThreadPool::INVALID_TASK_ID) {
 		WorkerThreadPool *pool = WorkerThreadPool::get_singleton();
-		if (p_closing) {
-			// finalize() has stopped pipeline creation. The writer takes this lock to serialize.
-			lock.temp_unlock();
-			pool->wait_for_task_completion(pipeline_cache_save_task);
-			lock.temp_relock();
-		} else if (pool->is_task_completed(pipeline_cache_save_task)) {
-			pool->wait_for_task_completion(pipeline_cache_save_task);
-		} else {
+		if (!p_closing && !pool->is_task_completed(pipeline_cache_save_task)) {
 			return;
 		}
+		pool->wait_for_task_completion(pipeline_cache_save_task);
 		pipeline_cache_save_task = WorkerThreadPool::INVALID_TASK_ID;
 	}
 
@@ -9072,9 +9068,9 @@ void RenderingDevice::update_pipeline_cache(bool p_closing) {
 void RenderingDevice::_save_pipeline_cache(void *p_data) {
 	RenderingDevice *self = static_cast<RenderingDevice *>(p_data);
 
-	self->_thread_safe_.lock();
+	// The driver already shares its cache with parallel pipeline creation.
+	// Do not block unrelated device calls while copying and hashing the data.
 	Vector<uint8_t> cache_blob = self->driver->pipeline_cache_serialize();
-	self->_thread_safe_.unlock();
 
 	if (cache_blob.is_empty()) {
 		return;
