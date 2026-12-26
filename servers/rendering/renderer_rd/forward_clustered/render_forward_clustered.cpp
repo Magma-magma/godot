@@ -400,6 +400,14 @@ bool RenderForwardClustered::free(RID p_rid) {
 
 void RenderForwardClustered::update() {
 	RendererSceneRenderRD::update();
+	// Check once per frame. Another viewport may use the layers after a view
+	// with no shadows, and removing the last camera can stop scene draws entirely.
+	if (shadow_layers_last_frame && shadow_layers_last_frame + 1 < RSG::rasterizer->get_frame_number()) {
+		_free_shadow_layers();
+	}
+	if (instance_cull.sources.is_valid() && !RendererRD::MeshStorage::get_singleton()->has_cull_multimeshes()) {
+		_free_instance_cull_buffers();
+	}
 	_update_global_pipeline_data_requirements_from_project();
 	_update_global_pipeline_data_requirements_from_light_storage();
 }
@@ -1838,9 +1846,6 @@ void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, boo
 			// Open the pass for directional shadows.
 			light_storage->update_directional_shadow_atlas();
 			const uint32_t dir_count = p_render_data->directional_shadows.size();
-			if (opt_shadow_layers && dir_count != 2 && !p_render_data->reflection_probe.is_valid()) {
-				_free_shadow_layers();
-			}
 			if (opt_shadow_far_cache && !p_render_data->reflection_probe.is_valid() && dir_count == 4) {
 				RID dir_light = p_render_data->render_shadows[p_render_data->directional_shadows[0]].light;
 				RID dir_base = light_storage->light_instance_get_base_light(dir_light);
@@ -2627,9 +2632,6 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	bool depth_pre_pass = (force_depth_pre_pass || scene_shader.depth_prepass_enabled) && depth_framebuffer.is_valid();
 	instance_cull.camera.clear();
 	const bool has_cull_sources = RendererRD::MeshStorage::get_singleton()->has_cull_multimeshes();
-	if (!has_cull_sources && instance_cull.sources.is_valid()) {
-		_free_instance_cull_buffers();
-	}
 	if (instance_cull.enabled && has_cull_sources && !is_reflection_probe && !opt_hiz_occlusion && (!depth_pre_pass || depth_pass_mode != PASS_MODE_DEPTH)) {
 		_queue_instance_culling(p_render_data, screen_size, 0, render_list[RENDER_LIST_OPAQUE].elements.size());
 		_dispatch_instance_culling(instance_cull.camera, false);

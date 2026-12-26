@@ -982,6 +982,7 @@ private:
 		bool within_half_texel(const Transform3D &p_transform, const Projection &p_projection, const Size2i &p_size) const;
 	};
 	StaticShadowLayer static_shadow_layers[2];
+	uint64_t shadow_layers_last_frame = 0;
 	LocalVector<StaticShadowCaster> shadow_casters;
 	LocalVector<uint32_t> shadow_static_draws;
 	LocalVector<uint32_t> shadow_dynamic_draws;

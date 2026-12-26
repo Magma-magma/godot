@@ -48,6 +48,10 @@ void RenderForwardClustered::_free_shadow_layers() {
 		}
 		layer = {};
 	}
+	shadow_layers_last_frame = 0;
+	shadow_casters.reset();
+	shadow_static_draws.reset();
+	shadow_dynamic_draws.reset();
 }
 
 bool RenderForwardClustered::StaticShadowLayer::within_half_texel(const Transform3D &p_transform, const Projection &p_projection, const Size2i &p_size) const {
@@ -70,6 +74,7 @@ bool RenderForwardClustered::StaticShadowLayer::within_half_texel(const Transfor
 
 bool RenderForwardClustered::_render_shadow_layer(const SceneState::ShadowPass &p_pass, RenderListParameters &p_params) {
 	GodotProfileZone("Forward+ directional shadow layer");
+	shadow_layers_last_frame = RSG::rasterizer->get_frame_number();
 	StaticShadowLayer &layer = static_shadow_layers[p_pass.static_layer];
 	RendererRD::MeshStorage *meshes = RendererRD::MeshStorage::get_singleton();
 	shadow_casters.clear();
@@ -87,7 +92,7 @@ bool RenderForwardClustered::_render_shadow_layer(const SceneState::ShadowPass &
 	}
 
 	// Keep an entire instanced draw together. Its push constant indexes the original instance buffer.
-	const uint64_t frame = RSG::rasterizer->get_frame_number();
+	const uint64_t frame = shadow_layers_last_frame;
 	for (int first = 0; first < p_params.element_count;) {
 		const int end = first + p_params.element_info[first].repeat;
 		const uint32_t before = shadow_casters.size();
