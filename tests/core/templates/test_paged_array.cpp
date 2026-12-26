@@ -196,4 +196,31 @@ TEST_CASE("[PagedArray] Extensive merge_unordered() test") {
 	}
 }
 
+TEST_CASE("[PagedArray] Reuse worker pages after merging pointer arrays") {
+	PagedArrayPool<uint32_t *> pool(512);
+	PagedArray<uint32_t *> result;
+	PagedArray<uint32_t *> worker;
+	result.set_page_pool(&pool);
+	worker.set_page_pool(&pool);
+
+	uint32_t visits[1031] = {};
+	uint32_t next = 0;
+	for (uint32_t count : { 17u, 0u, 496u, 512u, 6u }) {
+		for (uint32_t i = 0; i < count; ++i) {
+			worker.push_back(&visits[next++]);
+		}
+		result.merge_unordered(worker);
+		CHECK(worker.size() == 0);
+		REQUIRE(result.size() == next);
+	}
+	for (uint32_t i = 0; i < result.size(); ++i) {
+		REQUIRE(result[i] >= visits);
+		REQUIRE(result[i] < visits + next);
+		(*result[i])++;
+	}
+	for (uint32_t count : visits) {
+		CHECK(count == 1);
+	}
+}
+
 } // namespace TestPagedArray
