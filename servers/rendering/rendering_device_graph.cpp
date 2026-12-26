@@ -2292,22 +2292,22 @@ void RenderingDeviceGraph::add_draw_list_bind_uniform_sets(RDD::ShaderID p_shade
 }
 
 void RenderingDeviceGraph::add_draw_list_bind_vertex_buffers(Span<RDD::BufferID> p_vertex_buffers, Span<uint64_t> p_vertex_buffer_offsets, bool p_has_dynamic_buffers) {
-	DEV_ASSERT(p_vertex_buffers.size() == p_vertex_buffer_offsets.size());
+	DEV_ASSERT(p_vertex_buffer_offsets.is_empty() || p_vertex_buffers.size() == p_vertex_buffer_offsets.size());
 
-	uint32_t instruction_size = sizeof(DrawListBindVertexBuffersInstruction) + sizeof(RDD::BufferID) * p_vertex_buffers.size() + sizeof(uint64_t) * p_vertex_buffer_offsets.size();
+	uint32_t instruction_size = sizeof(DrawListBindVertexBuffersInstruction) + (sizeof(RDD::BufferID) + sizeof(uint64_t)) * p_vertex_buffers.size();
 	DrawListBindVertexBuffersInstruction *instruction = reinterpret_cast<DrawListBindVertexBuffersInstruction *>(_allocate_draw_list_instruction(instruction_size));
 	instruction->type = DrawListInstruction::TYPE_BIND_VERTEX_BUFFERS;
 	instruction->vertex_buffers_count = p_vertex_buffers.size();
 	instruction->dynamic_offsets_mask = p_has_dynamic_buffers ? driver->buffer_get_dynamic_offsets(p_vertex_buffers) : 0;
 
-	RDD::BufferID *vertex_buffers = instruction->vertex_buffers();
-	uint64_t *vertex_buffer_offsets = instruction->vertex_buffer_offsets();
-	for (uint32_t i = 0; i < instruction->vertex_buffers_count; i++) {
-		vertex_buffers[i] = p_vertex_buffers[i];
-		vertex_buffer_offsets[i] = p_vertex_buffer_offsets[i];
-	}
-
 	if (instruction->vertex_buffers_count > 0) {
+		memcpy(instruction->vertex_buffers(), p_vertex_buffers.ptr(), sizeof(RDD::BufferID) * instruction->vertex_buffers_count);
+		const size_t offset_bytes = sizeof(uint64_t) * instruction->vertex_buffers_count;
+		if (p_vertex_buffer_offsets.is_empty()) {
+			memset(instruction->vertex_buffer_offsets(), 0, offset_bytes);
+		} else {
+			memcpy(instruction->vertex_buffer_offsets(), p_vertex_buffer_offsets.ptr(), offset_bytes);
+		}
 		draw_instruction_list.stages.set_flag(RDD::PIPELINE_STAGE_VERTEX_INPUT_BIT);
 	}
 }

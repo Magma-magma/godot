@@ -421,7 +421,7 @@ public:
 	Error _texture_initialize(RID p_texture, uint32_t p_layer, const Vector<uint8_t> &p_data, RDD::TextureLayout p_dst_layout, bool p_immediate_flush);
 	void _texture_check_shared_fallback(Texture *p_texture);
 	void _texture_update_shared_fallback(RID p_texture_rid, Texture *p_texture, bool p_for_writing);
-	void _texture_free_shared_fallback(Texture *p_texture);
+	void _texture_free_shared_fallback(Texture::SharedFallback *p_fallback);
 	void _texture_copy_shared(RID p_src_texture_rid, Texture *p_src_texture, RID p_dst_texture_rid, Texture *p_dst_texture);
 	void _texture_create_reinterpret_buffer(Texture *p_texture);
 	void _texture_check_pending_clear(RID p_texture_rid, Texture *p_texture);
@@ -832,7 +832,7 @@ private:
 		Vector<uint64_t> offsets;
 		Vector<int32_t> transfer_worker_indices;
 		Vector<uint64_t> transfer_worker_operations;
-		HashSet<RID> untracked_buffers;
+		Vector<RID> untracked_buffers;
 	};
 
 	RID_Owner<VertexArray, true> vertex_array_owner;
@@ -1793,15 +1793,24 @@ private:
 	// when the frame is cycled.
 
 	struct Frame {
-		// List in usage order, from last to free to first to free.
-		List<Buffer> buffers_to_dispose_of;
-		List<Texture> textures_to_dispose_of;
-		List<Framebuffer> framebuffers_to_dispose_of;
-		List<RDD::SamplerID> samplers_to_dispose_of;
-		List<Shader> shaders_to_dispose_of;
-		List<UniformSet> uniform_sets_to_dispose_of;
-		List<RenderPipeline> render_pipelines_to_dispose_of;
-		List<ComputePipeline> compute_pipelines_to_dispose_of;
+		// Keep only the data needed to release the driver resources after the frame fence.
+		struct PendingBuffer {
+			RDD::BufferID driver_id;
+			uint64_t size;
+		};
+		struct PendingTexture {
+			RDD::TextureID driver_id;
+			Texture::SharedFallback *shared_fallback;
+			bool bound;
+		};
+		LocalVector<PendingBuffer> buffers_to_dispose_of;
+		LocalVector<PendingTexture> textures_to_dispose_of;
+		LocalVector<RDG::FramebufferCache *> framebuffers_to_dispose_of;
+		LocalVector<RDD::SamplerID> samplers_to_dispose_of;
+		LocalVector<RDD::ShaderID> shaders_to_dispose_of;
+		LocalVector<RDD::UniformSetID> uniform_sets_to_dispose_of;
+		LocalVector<RDD::PipelineID> render_pipelines_to_dispose_of;
+		LocalVector<RDD::PipelineID> compute_pipelines_to_dispose_of;
 		List<AccelerationStructure> acceleration_structures_to_dispose_of;
 		List<RaytracingPipeline> raytracing_pipelines_to_dispose_of;
 

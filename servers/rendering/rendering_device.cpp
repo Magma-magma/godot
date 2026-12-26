@@ -305,11 +305,7 @@ Error RenderingDevice::_acceleration_structure_scratch_buffer_create(Acceleratio
 	if (p_acceleration_structure->scratch_buffer) {
 		uint64_t scratch_buffer_size = driver->buffer_get_allocation_size(p_acceleration_structure->scratch_buffer);
 		if (scratch_buffer_size < scratch_size) {
-			Buffer to_dispose = Buffer();
-			to_dispose.driver_id = p_acceleration_structure->scratch_buffer;
-			DEV_ASSERT(scratch_buffer_size <= UINT32_MAX);
-			to_dispose.size = scratch_buffer_size;
-			frames[frame].buffers_to_dispose_of.push_back(to_dispose);
+			frames[frame].buffers_to_dispose_of.push_back({ p_acceleration_structure->scratch_buffer, scratch_buffer_size });
 			p_acceleration_structure->scratch_buffer = RDD::BufferID();
 		}
 	}
@@ -643,7 +639,7 @@ Error RenderingDevice::_hit_sbt_buffer_update(HitShaderBindingTable *p_hit_sbt, 
 		ERR_FAIL_COND_V(!buffer, ERR_CANT_CREATE);
 
 		RDG::resource_tracker_free(p_hit_sbt->draw_tracker);
-		frames[frame].buffers_to_dispose_of.push_back(*p_hit_sbt);
+		frames[frame].buffers_to_dispose_of.push_back({ p_hit_sbt->driver_id, p_hit_sbt->size });
 
 		p_hit_sbt->driver_id = buffer;
 		p_hit_sbt->size = buffer_size;
@@ -2478,29 +2474,22 @@ void RenderingDevice::_texture_update_shared_fallback(RID p_texture_rid, Texture
 	}
 }
 
-void RenderingDevice::_texture_free_shared_fallback(Texture *p_texture) {
-	if (p_texture->shared_fallback != nullptr) {
-		if (p_texture->shared_fallback->texture_tracker != nullptr) {
-			RDG::resource_tracker_free(p_texture->shared_fallback->texture_tracker);
-		}
-
-		if (p_texture->shared_fallback->buffer_tracker != nullptr) {
-			RDG::resource_tracker_free(p_texture->shared_fallback->buffer_tracker);
-		}
-
-		if (p_texture->shared_fallback->texture.id != 0) {
-			texture_memory.sub(driver->texture_get_allocation_size(p_texture->shared_fallback->texture));
-			driver->texture_free(p_texture->shared_fallback->texture);
-		}
-
-		if (p_texture->shared_fallback->buffer.id != 0) {
-			buffer_memory.sub(driver->buffer_get_allocation_size(p_texture->shared_fallback->buffer));
-			driver->buffer_free(p_texture->shared_fallback->buffer);
-		}
-
-		memdelete(p_texture->shared_fallback);
-		p_texture->shared_fallback = nullptr;
+void RenderingDevice::_texture_free_shared_fallback(Texture::SharedFallback *p_fallback) {
+	if (p_fallback->texture_tracker != nullptr) {
+		RDG::resource_tracker_free(p_fallback->texture_tracker);
 	}
+	if (p_fallback->buffer_tracker != nullptr) {
+		RDG::resource_tracker_free(p_fallback->buffer_tracker);
+	}
+	if (p_fallback->texture.id != 0) {
+		texture_memory.sub(driver->texture_get_allocation_size(p_fallback->texture));
+		driver->texture_free(p_fallback->texture);
+	}
+	if (p_fallback->buffer.id != 0) {
+		buffer_memory.sub(driver->buffer_get_allocation_size(p_fallback->buffer));
+		driver->buffer_free(p_fallback->buffer);
+	}
+	memdelete(p_fallback);
 }
 
 void RenderingDevice::_texture_copy_shared(RID p_src_texture_rid, Texture *p_src_texture, RID p_dst_texture_rid, Texture *p_dst_texture) {
@@ -4032,11 +4021,15 @@ RID RenderingDevice::vertex_array_create(uint32_t p_vertex_count, VertexFormatID
 
 	VertexArray vertex_array;
 
-	if (p_offsets.is_empty()) {
-		vertex_array.offsets.resize_initialized(p_src_buffers.size());
-	} else {
+	// An empty offsets vector represents zero for every binding.
+	if (!p_offsets.is_empty()) {
 		ERR_FAIL_COND_V(p_offsets.size() != p_src_buffers.size(), RID());
-		vertex_array.offsets = p_offsets;
+		for (uint64_t offset : p_offsets) {
+			if (offset != 0) {
+				vertex_array.offsets = p_offsets;
+				break;
+			}
+		}
 	}
 
 	vertex_array.vertex_count = p_vertex_count;
@@ -4044,8 +4037,9 @@ RID RenderingDevice::vertex_array_create(uint32_t p_vertex_count, VertexFormatID
 	vertex_array.max_instances_allowed = 0xFFFFFFFF; // By default as many as you want.
 	vertex_array.buffers.resize(p_src_buffers.size());
 
-	HashSet<RID> unique_buffers;
-	unique_buffers.reserve(p_src_buffers.size());
+	// A vertex array normally refers to a handful of buffers, often more than once.
+	LocalVector<RID> unique_buffers;
+	unique_buffers.reserve(vd.vertex_formats.size());
 
 	for (const VertexAttribute &atf : vd.vertex_formats) {
 		ERR_FAIL_COND_V_MSG(atf.binding >= p_src_buffers.size(), RID(), vformat("Vertex attribute location (%d) is missing a buffer for binding (%d).", atf.location, atf.binding));
@@ -4090,12 +4084,12 @@ RID RenderingDevice::vertex_array_create(uint32_t p_vertex_count, VertexFormatID
 			continue;
 		}
 
-		unique_buffers.insert(buf);
+		unique_buffers.push_back(buf);
 
 		if (buffer->draw_tracker != nullptr) {
 			vertex_array.draw_trackers.push_back(buffer->draw_tracker);
 		} else {
-			vertex_array.untracked_buffers.insert(buf);
+			vertex_array.untracked_buffers.push_back(buf);
 		}
 
 		if (buffer->transfer_worker_index >= 0) {
@@ -4497,23 +4491,30 @@ RID RenderingDevice::uniform_set_create(const VectorView<RD::Uniform> &p_uniform
 	LocalVector<RDD::BoundUniform> driver_uniforms;
 	driver_uniforms.resize(set_uniform_count);
 	uint32_t dynamic_buffer_count = 0;
+	bool has_texture = false;
+	bool in_binding_order = true;
 
 	// Used for verification to make sure a uniform set does not use a framebuffer bound texture.
 	LocalVector<UniformSet::AttachableTexture> attachable_textures;
 	Vector<RDG::ResourceTracker *> draw_trackers;
 	Vector<RDG::ResourceUsage> draw_trackers_usage;
 	HashMap<RID, RDG::ResourceUsage> untracked_usage;
-	Vector<UniformSet::SharedTexture> shared_textures_to_update;
+	LocalVector<UniformSet::SharedTexture> shared_textures_to_update;
 	LocalVector<RID> pending_clear_textures;
 	Vector<RID> acceleration_structures;
 
 	for (uint32_t i = 0; i < set_uniform_count; i++) {
 		const ShaderUniform &set_uniform = set_uniforms[i];
 		int uniform_idx = -1;
-		for (int j = 0; j < (int)uniform_count; j++) {
-			if (uniforms[j].binding == set_uniform.binding) {
-				uniform_idx = j;
-				break;
+		if (in_binding_order && i < uniform_count && uniforms[i].binding == set_uniform.binding) {
+			uniform_idx = i;
+		} else {
+			in_binding_order = false;
+			for (uint32_t j = 0; j < uniform_count; j++) {
+				if (uniforms[j].binding == set_uniform.binding) {
+					uniform_idx = j;
+					break;
+				}
 			}
 		}
 		ERR_FAIL_COND_V_MSG(uniform_idx == -1, RID(),
@@ -4549,6 +4550,7 @@ RID RenderingDevice::uniform_set_create(const VectorView<RD::Uniform> &p_uniform
 				}
 			} break;
 			case UNIFORM_TYPE_SAMPLER_WITH_TEXTURE: {
+				has_texture = true;
 				if (uniform.get_id_count() != (uint32_t)set_uniform.length * 2) {
 					if (set_uniform.length > 1) {
 						ERR_FAIL_V_MSG(RID(), "SamplerTexture (binding: " + itos(uniform.binding) + ") is an array of (" + itos(set_uniform.length) + ") sampler&texture elements, so it should provided twice the amount of IDs (sampler,texture pairs) to satisfy it (IDs provided: " + itos(uniform.get_id_count()) + ").");
@@ -4605,6 +4607,7 @@ RID RenderingDevice::uniform_set_create(const VectorView<RD::Uniform> &p_uniform
 				}
 			} break;
 			case UNIFORM_TYPE_TEXTURE: {
+				has_texture = true;
 				if (uniform.get_id_count() != (uint32_t)set_uniform.length) {
 					if (set_uniform.length > 1) {
 						ERR_FAIL_V_MSG(RID(), "Texture (binding: " + itos(uniform.binding) + ") is an array of (" + itos(set_uniform.length) + ") textures, so it should be provided equal number of texture IDs to satisfy it (IDs provided: " + itos(uniform.get_id_count()) + ").");
@@ -4657,6 +4660,7 @@ RID RenderingDevice::uniform_set_create(const VectorView<RD::Uniform> &p_uniform
 				}
 			} break;
 			case UNIFORM_TYPE_IMAGE: {
+				has_texture = true;
 				if (uniform.get_id_count() != (uint32_t)set_uniform.length) {
 					if (set_uniform.length > 1) {
 						ERR_FAIL_V_MSG(RID(), "Image (binding: " + itos(uniform.binding) + ") is an array of (" + itos(set_uniform.length) + ") textures, so it should be provided equal number of texture IDs to satisfy it (IDs provided: " + itos(uniform.get_id_count()) + ").");
@@ -4899,28 +4903,28 @@ RID RenderingDevice::uniform_set_create(const VectorView<RD::Uniform> &p_uniform
 	RDD::UniformSetID driver_uniform_set = driver->uniform_set_create(driver_uniforms, shader->driver_id, p_shader_set, p_linear_pool ? frame : -1);
 	ERR_FAIL_COND_V(!driver_uniform_set, RID());
 
-	UniformSet uniform_set;
+	const RID id = uniform_set_owner.make_rid();
+	UniformSet &uniform_set = *uniform_set_owner.get_or_null(id);
 	uniform_set.driver_id = driver_uniform_set;
 	uniform_set.dynamic_buffer_count = dynamic_buffer_count;
 	uniform_set.format = shader->set_formats[p_shader_set];
-	uniform_set.attachable_textures = attachable_textures;
-	uniform_set.draw_trackers = draw_trackers;
-	uniform_set.draw_trackers_usage = draw_trackers_usage;
-	uniform_set.untracked_usage = untracked_usage;
-	uniform_set.shared_textures_to_update = shared_textures_to_update;
-	uniform_set.pending_clear_textures = pending_clear_textures;
-	uniform_set.acceleration_structures = acceleration_structures;
+	uniform_set.attachable_textures = std::move(attachable_textures);
+	uniform_set.draw_trackers = std::move(draw_trackers);
+	uniform_set.draw_trackers_usage = std::move(draw_trackers_usage);
+	uniform_set.untracked_usage = std::move(untracked_usage);
+	uniform_set.shared_textures_to_update = std::move(shared_textures_to_update);
+	uniform_set.pending_clear_textures = std::move(pending_clear_textures);
+	uniform_set.acceleration_structures = std::move(acceleration_structures);
 	uniform_set.shader_set = p_shader_set;
 	uniform_set.shader_id = p_shader;
 	uniform_set.is_linear_pool = p_linear_pool;
 
-	// Store the original uniforms so the set can be re-created if a texture is replaced.
-	uniform_set.bound_uniforms.resize(uniform_count);
-	for (uint32_t i = 0; i < uniform_count; i++) {
-		uniform_set.bound_uniforms[i] = uniforms[i];
+	// Only sets with texture dependencies need to be rebuilt by texture_replace_rid().
+	// Extra inputs can also introduce dependencies even if the shader doesn't use them.
+	if (has_texture || uniform_count != set_uniform_count) {
+		uniform_set.bound_uniforms = Span(uniforms, uniform_count);
 	}
 
-	RID id = uniform_set_owner.make_rid(uniform_set);
 #ifdef DEV_ENABLED
 	set_resource_name(id, "RID:" + itos(id.get_id()));
 #endif
@@ -7523,11 +7527,11 @@ void RenderingDevice::_free_internal(RID p_id) {
 			}
 		}
 
-		frames[frame].textures_to_dispose_of.push_back(*texture);
+		frames[frame].textures_to_dispose_of.push_back({ texture->driver_id, texture->shared_fallback, texture->bound });
 		texture_owner.free(p_id);
 	} else if (framebuffer_owner.owns(p_id)) {
 		Framebuffer *framebuffer = framebuffer_owner.get_or_null(p_id);
-		frames[frame].framebuffers_to_dispose_of.push_back(*framebuffer);
+		frames[frame].framebuffers_to_dispose_of.push_back(framebuffer->framebuffer_cache);
 
 		if (framebuffer->invalidated_callback != nullptr) {
 			framebuffer->invalidated_callback(framebuffer->invalidated_callback_userdata);
@@ -7543,7 +7547,7 @@ void RenderingDevice::_free_internal(RID p_id) {
 		_check_transfer_worker_buffer(vertex_buffer);
 
 		RDG::resource_tracker_free(vertex_buffer->draw_tracker);
-		frames[frame].buffers_to_dispose_of.push_back(*vertex_buffer);
+		frames[frame].buffers_to_dispose_of.push_back({ vertex_buffer->driver_id, vertex_buffer->size });
 		vertex_buffer_owner.free(p_id);
 	} else if (vertex_array_owner.owns(p_id)) {
 		vertex_array_owner.free(p_id);
@@ -7552,14 +7556,14 @@ void RenderingDevice::_free_internal(RID p_id) {
 		_check_transfer_worker_buffer(index_buffer);
 
 		RDG::resource_tracker_free(index_buffer->draw_tracker);
-		frames[frame].buffers_to_dispose_of.push_back(*index_buffer);
+		frames[frame].buffers_to_dispose_of.push_back({ index_buffer->driver_id, index_buffer->size });
 		index_buffer_owner.free(p_id);
 	} else if (index_array_owner.owns(p_id)) {
 		index_array_owner.free(p_id);
 	} else if (shader_owner.owns(p_id)) {
 		Shader *shader = shader_owner.get_or_null(p_id);
 		if (shader->driver_id) { // Not placeholder?
-			frames[frame].shaders_to_dispose_of.push_back(*shader);
+			frames[frame].shaders_to_dispose_of.push_back(shader->driver_id);
 		}
 		shader_owner.free(p_id);
 	} else if (uniform_buffer_owner.owns(p_id)) {
@@ -7567,37 +7571,39 @@ void RenderingDevice::_free_internal(RID p_id) {
 		_check_transfer_worker_buffer(uniform_buffer);
 
 		RDG::resource_tracker_free(uniform_buffer->draw_tracker);
-		frames[frame].buffers_to_dispose_of.push_back(*uniform_buffer);
+		frames[frame].buffers_to_dispose_of.push_back({ uniform_buffer->driver_id, uniform_buffer->size });
 		uniform_buffer_owner.free(p_id);
 	} else if (texture_buffer_owner.owns(p_id)) {
 		Buffer *texture_buffer = texture_buffer_owner.get_or_null(p_id);
 		_check_transfer_worker_buffer(texture_buffer);
 
 		RDG::resource_tracker_free(texture_buffer->draw_tracker);
-		frames[frame].buffers_to_dispose_of.push_back(*texture_buffer);
+		frames[frame].buffers_to_dispose_of.push_back({ texture_buffer->driver_id, texture_buffer->size });
 		texture_buffer_owner.free(p_id);
 	} else if (storage_buffer_owner.owns(p_id)) {
 		Buffer *storage_buffer = storage_buffer_owner.get_or_null(p_id);
 		_check_transfer_worker_buffer(storage_buffer);
 
 		RDG::resource_tracker_free(storage_buffer->draw_tracker);
-		frames[frame].buffers_to_dispose_of.push_back(*storage_buffer);
+		frames[frame].buffers_to_dispose_of.push_back({ storage_buffer->driver_id, storage_buffer->size });
 		storage_buffer_owner.free(p_id);
 	} else if (uniform_set_owner.owns(p_id)) {
 		UniformSet *uniform_set = uniform_set_owner.get_or_null(p_id);
-		frames[frame].uniform_sets_to_dispose_of.push_back(*uniform_set);
+		frames[frame].uniform_sets_to_dispose_of.push_back(uniform_set->driver_id);
+		const InvalidationCallback callback = uniform_set->invalidated_callback;
+		void *const userdata = uniform_set->invalidated_callback_userdata;
 		uniform_set_owner.free(p_id);
 
-		if (uniform_set->invalidated_callback != nullptr) {
-			uniform_set->invalidated_callback(uniform_set->invalidated_callback_userdata);
+		if (callback != nullptr) {
+			callback(userdata);
 		}
 	} else if (render_pipeline_owner.owns(p_id)) {
 		RenderPipeline *pipeline = render_pipeline_owner.get_or_null(p_id);
-		frames[frame].render_pipelines_to_dispose_of.push_back(*pipeline);
+		frames[frame].render_pipelines_to_dispose_of.push_back(pipeline->driver_id);
 		render_pipeline_owner.free(p_id);
 	} else if (compute_pipeline_owner.owns(p_id)) {
 		ComputePipeline *pipeline = compute_pipeline_owner.get_or_null(p_id);
-		frames[frame].compute_pipelines_to_dispose_of.push_back(*pipeline);
+		frames[frame].compute_pipelines_to_dispose_of.push_back(pipeline->driver_id);
 		compute_pipeline_owner.free(p_id);
 	} else if (acceleration_structure_owner.owns(p_id)) {
 		AccelerationStructure *acceleration_structure = acceleration_structure_owner.get_or_null(p_id);
@@ -7616,7 +7622,7 @@ void RenderingDevice::_free_internal(RID p_id) {
 	} else if (hit_sbt_owner.owns(p_id)) {
 		HitShaderBindingTable *hit_sbt = hit_sbt_owner.get_or_null(p_id);
 		RDG::resource_tracker_free(hit_sbt->draw_tracker);
-		frames[frame].buffers_to_dispose_of.push_back(*hit_sbt);
+		frames[frame].buffers_to_dispose_of.push_back({ hit_sbt->driver_id, hit_sbt->size });
 		hit_sbt_owner.free(p_id);
 	} else {
 #ifdef DEV_ENABLED
@@ -7699,21 +7705,20 @@ void RenderingDevice::texture_replace_rid(RID p_old_texture, RID p_new_texture) 
 		UniformSet *new_us = uniform_set_owner.get_or_null(new_us_rid);
 		ERR_CONTINUE(!new_us);
 
-		// Create a temporary UniformSet with only the driver_id so it gets freed.
-		UniformSet old_us_for_disposal;
-		old_us_for_disposal.driver_id = us->driver_id;
-		frames[frame].uniform_sets_to_dispose_of.push_back(old_us_for_disposal);
+		frames[frame].uniform_sets_to_dispose_of.push_back(us->driver_id);
 
-		// Copy new data in.
+		// The temporary RID is released below. Keep this set's own cache callback.
 		us->driver_id = new_us->driver_id;
 		us->format = new_us->format;
-		us->attachable_textures = new_us->attachable_textures;
-		us->draw_trackers = new_us->draw_trackers;
-		us->draw_trackers_usage = new_us->draw_trackers_usage;
-		us->untracked_usage = new_us->untracked_usage;
-		us->shared_textures_to_update = new_us->shared_textures_to_update;
-		us->pending_clear_textures = new_us->pending_clear_textures;
-		us->bound_uniforms = new_us->bound_uniforms;
+		us->dynamic_buffer_count = new_us->dynamic_buffer_count;
+		us->attachable_textures = std::move(new_us->attachable_textures);
+		us->draw_trackers = std::move(new_us->draw_trackers);
+		us->draw_trackers_usage = std::move(new_us->draw_trackers_usage);
+		us->untracked_usage = std::move(new_us->untracked_usage);
+		us->shared_textures_to_update = std::move(new_us->shared_textures_to_update);
+		us->pending_clear_textures = std::move(new_us->pending_clear_textures);
+		us->acceleration_structures = std::move(new_us->acceleration_structures);
+		us->bound_uniforms = std::move(new_us->bound_uniforms);
 
 		// Replace old texture dependency with new.
 		_replace_dependency(us_rid, p_old_texture, p_new_texture);
@@ -7978,23 +7983,18 @@ void RenderingDevice::sync() {
 }
 
 void RenderingDevice::_free_pending_resources(int p_frame) {
-	// Free in dependency usage order, so nothing weird happens.
-	// Pipelines.
-	while (frames[p_frame].render_pipelines_to_dispose_of.front()) {
-		RenderPipeline *pipeline = &frames[p_frame].render_pipelines_to_dispose_of.front()->get();
-
-		driver->pipeline_free(pipeline->driver_id);
-
-		frames[p_frame].render_pipelines_to_dispose_of.pop_front();
+	// Free in dependency order. Release the temporary arrays after each batch so
+	// unloading a large scene does not retain its peak capacity on every frame.
+	Frame &pending = frames[p_frame];
+	for (RDD::PipelineID pipeline : pending.render_pipelines_to_dispose_of) {
+		driver->pipeline_free(pipeline);
 	}
+	pending.render_pipelines_to_dispose_of.reset();
 
-	while (frames[p_frame].compute_pipelines_to_dispose_of.front()) {
-		ComputePipeline *pipeline = &frames[p_frame].compute_pipelines_to_dispose_of.front()->get();
-
-		driver->pipeline_free(pipeline->driver_id);
-
-		frames[p_frame].compute_pipelines_to_dispose_of.pop_front();
+	for (RDD::PipelineID pipeline : pending.compute_pipelines_to_dispose_of) {
+		driver->pipeline_free(pipeline);
 	}
+	pending.compute_pipelines_to_dispose_of.reset();
 
 	while (frames[p_frame].raytracing_pipelines_to_dispose_of.front()) {
 		RaytracingPipeline *pipeline = &frames[p_frame].raytracing_pipelines_to_dispose_of.front()->get();
@@ -8032,62 +8032,48 @@ void RenderingDevice::_free_pending_resources(int p_frame) {
 	}
 
 	// Uniform sets.
-	while (frames[p_frame].uniform_sets_to_dispose_of.front()) {
-		UniformSet *uniform_set = &frames[p_frame].uniform_sets_to_dispose_of.front()->get();
-
-		driver->uniform_set_free(uniform_set->driver_id);
-
-		frames[p_frame].uniform_sets_to_dispose_of.pop_front();
+	for (RDD::UniformSetID uniform_set : pending.uniform_sets_to_dispose_of) {
+		driver->uniform_set_free(uniform_set);
 	}
+	pending.uniform_sets_to_dispose_of.reset();
 
 	// Shaders.
-	while (frames[p_frame].shaders_to_dispose_of.front()) {
-		Shader *shader = &frames[p_frame].shaders_to_dispose_of.front()->get();
-
-		driver->shader_free(shader->driver_id);
-
-		frames[p_frame].shaders_to_dispose_of.pop_front();
+	for (RDD::ShaderID shader : pending.shaders_to_dispose_of) {
+		driver->shader_free(shader);
 	}
+	pending.shaders_to_dispose_of.reset();
 
 	// Samplers.
-	while (frames[p_frame].samplers_to_dispose_of.front()) {
-		RDD::SamplerID sampler = frames[p_frame].samplers_to_dispose_of.front()->get();
-
+	for (RDD::SamplerID sampler : pending.samplers_to_dispose_of) {
 		driver->sampler_free(sampler);
-
-		frames[p_frame].samplers_to_dispose_of.pop_front();
 	}
+	pending.samplers_to_dispose_of.reset();
 
 	// Framebuffers.
-	while (frames[p_frame].framebuffers_to_dispose_of.front()) {
-		Framebuffer *framebuffer = &frames[p_frame].framebuffers_to_dispose_of.front()->get();
-		draw_graph.framebuffer_cache_free(driver, framebuffer->framebuffer_cache);
-		frames[p_frame].framebuffers_to_dispose_of.pop_front();
+	for (RDG::FramebufferCache *cache : pending.framebuffers_to_dispose_of) {
+		draw_graph.framebuffer_cache_free(driver, cache);
 	}
+	pending.framebuffers_to_dispose_of.reset();
 
 	// Textures.
-	while (frames[p_frame].textures_to_dispose_of.front()) {
-		Texture *texture = &frames[p_frame].textures_to_dispose_of.front()->get();
-		if (texture->bound) {
+	for (const Frame::PendingTexture &texture : pending.textures_to_dispose_of) {
+		if (texture.bound) {
 			WARN_PRINT("Deleted a texture while it was bound.");
 		}
-
-		_texture_free_shared_fallback(texture);
-
-		texture_memory.sub(driver->texture_get_allocation_size(texture->driver_id));
-		driver->texture_free(texture->driver_id);
-
-		frames[p_frame].textures_to_dispose_of.pop_front();
+		if (texture.shared_fallback != nullptr) {
+			_texture_free_shared_fallback(texture.shared_fallback);
+		}
+		texture_memory.sub(driver->texture_get_allocation_size(texture.driver_id));
+		driver->texture_free(texture.driver_id);
 	}
+	pending.textures_to_dispose_of.reset();
 
 	// Buffers.
-	while (frames[p_frame].buffers_to_dispose_of.front()) {
-		Buffer &buffer = frames[p_frame].buffers_to_dispose_of.front()->get();
+	for (const Frame::PendingBuffer &buffer : pending.buffers_to_dispose_of) {
 		driver->buffer_free(buffer.driver_id);
 		buffer_memory.sub(buffer.size);
-
-		frames[p_frame].buffers_to_dispose_of.pop_front();
 	}
+	pending.buffers_to_dispose_of.reset();
 
 	if (frames_pending_resources_for_processing > 0u) {
 		--frames_pending_resources_for_processing;
