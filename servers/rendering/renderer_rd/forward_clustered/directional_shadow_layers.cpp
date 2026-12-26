@@ -137,7 +137,7 @@ bool RenderForwardClustered::_render_shadow_layer(const SceneState::ShadowPass &
 	}
 	// Seed a layer only after two identical sets. Keep the single draw list during movement.
 	if (!unchanged || shadow_static_draws.is_empty()) {
-		layer.casters = shadow_casters;
+		SWAP(layer.casters, shadow_casters);
 		layer.valid = false;
 		return false;
 	}
