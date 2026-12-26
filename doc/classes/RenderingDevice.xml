@@ -73,7 +73,7 @@
 			<param index="1" name="offset_bytes" type="int" default="0" />
 			<param index="2" name="size_bytes" type="int" default="0" />
 			<description>
-				Returns a copy of the data of the specified [param buffer], optionally [param offset_bytes] and [param size_bytes] can be set to copy only a portion of the buffer.
+				Returns a copy of [param size_bytes] bytes from [param buffer] starting at [param offset_bytes]. A size of [code]0[/code] copies the remaining bytes from that offset to the end of the buffer.
 				[b]Note:[/b] This method will block the GPU from working until the data is retrieved. Refer to [method buffer_get_data_async] for an alternative that returns the data in more performant way.
 			</description>
 		</method>

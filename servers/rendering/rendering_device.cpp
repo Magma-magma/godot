@@ -1390,50 +1390,73 @@ Error RenderingDevice::buffer_clear(RID p_buffer, uint32_t p_offset, uint32_t p_
 }
 
 Vector<uint8_t> RenderingDevice::buffer_get_data(RID p_buffer, uint32_t p_offset, uint32_t p_size) {
-	ERR_RENDER_THREAD_GUARD_V(Vector<uint8_t>());
-
-	Buffer *buffer = _get_buffer_from_owner(p_buffer);
-	if (!buffer) {
-		ERR_FAIL_V_MSG(Vector<uint8_t>(), "Buffer is either invalid or this type of buffer can't be retrieved.");
+	Vector<uint8_t> data;
+	const BufferReadback read = { p_buffer, &data, p_offset, p_size };
+	if (buffer_get_data_batch(Span(&read, 1)) != OK) {
+		return Vector<uint8_t>();
 	}
+	return data;
+}
 
-	// Size of buffer to retrieve.
-	if (!p_size) {
-		p_size = buffer->size;
-	} else {
-		ERR_FAIL_COND_V_MSG(p_size + p_offset > buffer->size, Vector<uint8_t>(),
-				"Size is larger than the buffer.");
+Error RenderingDevice::buffer_get_data_batch(Span<BufferReadback> p_reads) {
+	ERR_RENDER_THREAD_GUARD_V(ERR_UNAVAILABLE);
+
+	// Keep common mesh reads on the stack and bound the extra staging memory for
+	// very large meshes. A single buffer can still exceed the staging budget.
+	struct Copy {
+		Buffer *source;
+		RDD::BufferCopyRegion region;
+	};
+	Copy copies[16];
+	uint64_t first = 0;
+	while (first < p_reads.size()) {
+		uint32_t count = 0;
+		uint64_t bytes = 0;
+		while (count < std::size(copies) && first + count < p_reads.size()) {
+			const BufferReadback &read = p_reads[first + count];
+			ERR_FAIL_NULL_V(read.data, ERR_INVALID_PARAMETER);
+			Buffer *source = _get_buffer_from_owner(read.buffer);
+			ERR_FAIL_NULL_V_MSG(source, ERR_INVALID_PARAMETER, "Buffer is either invalid or this type of buffer can't be retrieved.");
+			ERR_FAIL_COND_V_MSG(read.offset >= source->size || read.size > source->size - read.offset, ERR_INVALID_PARAMETER, "Read is outside the buffer.");
+			const uint32_t size = read.size ? read.size : source->size - read.offset;
+			const uint64_t dst = (bytes + 31) & ~uint64_t(31);
+			if (count && dst + size > download_staging_buffers.max_size) {
+				break;
+			}
+			copies[count++] = { source, { read.offset, dst, size } };
+			bytes = dst + size;
+		}
+
+		RDD::BufferID staging = driver->buffer_create(bytes, RDD::BUFFER_USAGE_TRANSFER_TO_BIT, RDD::MEMORY_ALLOCATION_TYPE_CPU, frames_drawn);
+		ERR_FAIL_COND_V(!staging, ERR_OUT_OF_MEMORY);
+		for (uint32_t i = 0; i < count; i++) {
+			Buffer *source = copies[i].source;
+			_check_transfer_worker_buffer(source);
+			draw_graph.add_buffer_get_data(source->driver_id, source->draw_tracker, staging, copies[i].region);
+		}
+		_flush_and_stall_for_all_frames();
+
+		const uint8_t *mapped = driver->buffer_map(staging);
+		if (!mapped) {
+			driver->buffer_free(staging);
+			ERR_FAIL_V(ERR_CANT_ACQUIRE_RESOURCE);
+		}
+		Error err = OK;
+		for (uint32_t i = 0; i < count; i++) {
+			const RDD::BufferCopyRegion &region = copies[i].region;
+			Vector<uint8_t> &data = *p_reads[first + i].data;
+			err = data.resize_uninitialized(region.size);
+			if (err != OK) {
+				break;
+			}
+			memcpy(data.ptrw(), mapped + region.dst_offset, region.size);
+		}
+		driver->buffer_unmap(staging);
+		driver->buffer_free(staging);
+		RETURN_IF_ERROR(err);
+		first += count;
 	}
-
-	_check_transfer_worker_buffer(buffer);
-
-	RDD::BufferID tmp_buffer = driver->buffer_create(buffer->size, RDD::BUFFER_USAGE_TRANSFER_TO_BIT, RDD::MEMORY_ALLOCATION_TYPE_CPU, frames_drawn);
-	ERR_FAIL_COND_V(!tmp_buffer, Vector<uint8_t>());
-
-	RDD::BufferCopyRegion region;
-	region.src_offset = p_offset;
-	region.size = p_size;
-
-	draw_graph.add_buffer_get_data(buffer->driver_id, buffer->draw_tracker, tmp_buffer, region);
-
-	// Flush everything so memory can be safely mapped.
-	_flush_and_stall_for_all_frames();
-
-	uint8_t *buffer_mem = driver->buffer_map(tmp_buffer);
-	ERR_FAIL_NULL_V(buffer_mem, Vector<uint8_t>());
-
-	Vector<uint8_t> buffer_data;
-	{
-		buffer_data.resize(p_size);
-		uint8_t *w = buffer_data.ptrw();
-		memcpy(w, buffer_mem, p_size);
-	}
-
-	driver->buffer_unmap(tmp_buffer);
-
-	driver->buffer_free(tmp_buffer);
-
-	return buffer_data;
+	return OK;
 }
 
 Error RenderingDevice::buffer_get_data_async(RID p_buffer, const Callable &p_callback, uint32_t p_offset, uint32_t p_size) {

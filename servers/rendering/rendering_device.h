@@ -293,6 +293,14 @@ public:
 	 */
 	Error buffer_update(RID p_buffer, uint32_t p_offset, uint32_t p_size, const void *p_data, bool p_skip_check = false);
 	Error buffer_clear(RID p_buffer, uint32_t p_offset, uint32_t p_size);
+	// Synchronous native reads. Output vectors must stay alive until the call returns.
+	struct BufferReadback {
+		RID buffer;
+		Vector<uint8_t> *data = nullptr;
+		uint32_t offset = 0;
+		uint32_t size = 0;
+	};
+	Error buffer_get_data_batch(Span<BufferReadback> p_reads);
 	Vector<uint8_t> buffer_get_data(RID p_buffer, uint32_t p_offset = 0, uint32_t p_size = 0); // This causes stall, only use to retrieve large buffers for saving.
 	Error buffer_get_data_async(RID p_buffer, const Callable &p_callback, uint32_t p_offset = 0, uint32_t p_size = 0);
 	uint64_t buffer_get_device_address(RID p_buffer);

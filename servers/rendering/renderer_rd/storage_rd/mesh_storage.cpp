@@ -869,42 +869,48 @@ RenderingServerTypes::SurfaceData MeshStorage::mesh_get_surface(RID p_mesh, int 
 
 	RenderingServerTypes::SurfaceData sd;
 	sd.format = s.format;
+	LocalVector<RD::BufferReadback> reads;
+	reads.reserve(5 + s.lod_count);
 	if (s.vertex_buffer.is_valid()) {
-		sd.vertex_data = RD::get_singleton()->buffer_get_data(s.vertex_buffer);
-		// When using an uncompressed buffer with normals, but without tangents, we have to trim the padding.
-		if (!(s.format & RSE::ARRAY_FLAG_COMPRESS_ATTRIBUTES) && (s.format & RSE::ARRAY_FORMAT_NORMAL) && !(s.format & RSE::ARRAY_FORMAT_TANGENT)) {
-			sd.vertex_data.resize(sd.vertex_data.size() - sizeof(uint16_t) * 2);
-		}
+		reads.push_back({ s.vertex_buffer, &sd.vertex_data });
 	}
 	if (s.attribute_buffer.is_valid()) {
-		sd.attribute_data = RD::get_singleton()->buffer_get_data(s.attribute_buffer);
+		reads.push_back({ s.attribute_buffer, &sd.attribute_data });
 	}
 	if (s.skin_buffer.is_valid()) {
-		sd.skin_data = RD::get_singleton()->buffer_get_data(s.skin_buffer);
+		reads.push_back({ s.skin_buffer, &sd.skin_data });
 	}
 	sd.vertex_count = s.vertex_count;
 	sd.index_count = s.index_count;
 	sd.primitive = s.primitive;
 
 	if (sd.index_count) {
-		sd.index_data = RD::get_singleton()->buffer_get_data(s.index_buffer);
+		reads.push_back({ s.index_buffer, &sd.index_data });
 	}
 	sd.aabb = s.aabb;
 	sd.uv_scale = s.uv_scale;
+	// Allocate all LODs before taking addresses of their index arrays.
+	sd.lods.resize(s.lod_count);
 	for (uint32_t i = 0; i < s.lod_count; i++) {
-		RenderingServerTypes::SurfaceData::LOD lod;
+		RenderingServerTypes::SurfaceData::LOD &lod = sd.lods.write[i];
 		lod.edge_length = s.lods[i].edge_length;
-		lod.index_data = RD::get_singleton()->buffer_get_data(s.lods[i].index_buffer);
-		sd.lods.push_back(lod);
+		reads.push_back({ s.lods[i].index_buffer, &lod.index_data });
 	}
 
 	sd.bone_aabbs = s.bone_aabbs;
 	sd.mesh_to_skeleton_xform = s.mesh_to_skeleton_xform;
 
 	if (s.blend_shape_buffer.is_valid()) {
-		sd.blend_shape_data = RD::get_singleton()->buffer_get_data(s.blend_shape_buffer);
+		reads.push_back({ s.blend_shape_buffer, &sd.blend_shape_data });
 	}
 
+	if (RD::get_singleton()->buffer_get_data_batch(reads) != OK) {
+		return RenderingServerTypes::SurfaceData();
+	}
+	// Uncompressed normals without tangents have four bytes of padding.
+	if (!sd.vertex_data.is_empty() && !(sd.format & RSE::ARRAY_FLAG_COMPRESS_ATTRIBUTES) && (sd.format & RSE::ARRAY_FORMAT_NORMAL) && !(sd.format & RSE::ARRAY_FORMAT_TANGENT)) {
+		sd.vertex_data.resize(sd.vertex_data.size() - sizeof(uint16_t) * 2);
+	}
 	return sd;
 }
 
