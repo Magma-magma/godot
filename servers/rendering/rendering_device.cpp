@@ -50,6 +50,10 @@
 #include "modules/glslang/shader_compile.h"
 #endif
 
+#ifdef STREAMLINE_ENABLED
+#include "drivers/streamline/streamline_context.h"
+#endif
+
 #define FORCE_SEPARATE_PRESENT_QUEUE 0
 #define PRINT_FRAMEBUFFER_FORMAT 0
 
@@ -8311,7 +8315,21 @@ void RenderingDevice::_begin_frame(bool p_presented) {
 		GodotProfileZoneGrouped(_profile_zone, "driver->command_pool_reset");
 		bool reset = driver->command_pool_reset(frames[frame].command_pool);
 		ERR_FAIL_COND(!reset);
+		if (frames[frame].async_command_pool) {
+			bool async_reset = driver->command_pool_reset(frames[frame].async_command_pool);
+			ERR_FAIL_COND(!async_reset);
+		}
 	}
+
+	frames[frame].active_command_buffer = frames[frame].command_buffer;
+	frames[frame].gfx_split_used = 0;
+	frames[frame].semaphores_to_wait_stages.clear();
+	frames[frame].command_buffer_pool.buffers_used = 0;
+	frames[frame].command_buffer_pool_submitted = 0;
+	frames[frame].async_slots_used = 0;
+	frames[frame].async_active_slot = 0;
+	frames[frame].async_pending_wait_semaphore = RDD::SemaphoreID();
+	frames[frame].async_command_buffer_pool.buffers_used = 0;
 
 	if (p_presented) {
 		GodotProfileZoneGrouped(_profile_zone, "update_perf_report");
@@ -8357,6 +8375,20 @@ void RenderingDevice::_begin_frame(bool p_presented) {
 }
 
 void RenderingDevice::_end_frame() {
+	if (async_compute_active) {
+		ERR_PRINT("Found open async compute scope at the end of the frame; ending it automatically.");
+		async_compute_end();
+	}
+
+	if (frames[frame].async_pending_wait_semaphore) {
+		while (frames[frame].semaphores_to_wait_stages.size() < frames[frame].semaphores_to_wait_on.size()) {
+			frames[frame].semaphores_to_wait_stages.push_back(RDD::PIPELINE_STAGE_ALL_COMMANDS_BIT);
+		}
+		frames[frame].semaphores_to_wait_on.push_back(frames[frame].async_pending_wait_semaphore);
+		frames[frame].semaphores_to_wait_stages.push_back(RDD::PIPELINE_STAGE_FRAGMENT_SHADER_BIT | RDD::PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+		frames[frame].async_pending_wait_semaphore = RDD::SemaphoreID();
+	}
+
 	if (draw_list.active) {
 		ERR_PRINT("Found open draw list at the end of the frame, this should never happen (further drawing will likely not work).");
 	}
@@ -8370,7 +8402,7 @@ void RenderingDevice::_end_frame() {
 	}
 
 	// The command buffer must be copied into a stack variable as the driver workarounds can change the command buffer in use.
-	RDD::CommandBufferID command_buffer = frames[frame].command_buffer;
+	RDD::CommandBufferID command_buffer = frames[frame].active_command_buffer;
 	GodotProfileZoneGroupedFirst(_profile_zone, "_submit_transfer_workers");
 	_submit_transfer_workers(command_buffer);
 	GodotProfileZoneGrouped(_profile_zone, "_submit_transfer_barriers");
@@ -8385,68 +8417,299 @@ void RenderingDevice::_end_frame() {
 #endif
 
 	GodotProfileZoneGrouped(_profile_zone, "draw_graph.end");
-	draw_graph.end(reorder_commands, full_barriers, command_buffer, frames[frame].command_buffer_pool);
+	draw_graph.end(reorder_commands, full_barriers, command_buffer, frames[frame].command_buffer_pool, true);
 	GodotProfileZoneGrouped(_profile_zone, "driver->command_buffer_end");
 	driver->command_buffer_end(command_buffer);
 	GodotProfileZoneGrouped(_profile_zone, "driver->end_segment");
 	driver->end_segment();
 }
 
+RDD::CommandBufferID RenderingDevice::_acquire_gfx_split_buffer(Frame &r_frame) {
+	while (r_frame.gfx_split_used >= r_frame.gfx_split_buffers.size()) {
+		RDD::CommandBufferID cb = driver->command_buffer_create(r_frame.command_pool);
+		ERR_FAIL_COND_V(!cb, RDD::CommandBufferID());
+		r_frame.gfx_split_buffers.push_back(cb);
+	}
+	return r_frame.gfx_split_buffers[r_frame.gfx_split_used++];
+}
+
+void RenderingDevice::_submit_current_graphics_segment(RDD::SemaphoreID p_signal_semaphore) {
+	Frame &f = frames[frame];
+	RDD::CommandBufferID command_buffer = f.active_command_buffer;
+	_submit_transfer_workers(command_buffer);
+	_submit_transfer_barriers(command_buffer);
+
+#ifdef DEBUG_ENABLED
+	bool reorder_commands = draw_graph_reorder_commands;
+	bool full_barriers = draw_graph_full_barriers;
+#else
+	constexpr bool reorder_commands = (RENDER_GRAPH_REORDER == 1);
+	constexpr bool full_barriers = (RENDER_GRAPH_FULL_BARRIERS == 1);
+#endif
+
+	draw_graph.end(reorder_commands, full_barriers, command_buffer, f.command_buffer_pool, false);
+	driver->command_buffer_end(command_buffer);
+	execute_chained_cmds(false, RDD::FenceID(), p_signal_semaphore);
+}
+
+bool RenderingDevice::async_compute_is_supported() const {
+	return is_main_instance && bool(async_compute_queue);
+}
+
+bool RenderingDevice::async_compute_has_pending_work() const {
+	return is_main_instance && !async_compute_active && !frames.is_empty() && bool(frames[frame].async_pending_wait_semaphore);
+}
+
+bool RenderingDevice::async_compute_begin(const TypedArray<RID> &p_read_textures, const TypedArray<RID> &p_write_textures) {
+	ERR_RENDER_THREAD_GUARD_V(false);
+
+	if (!is_main_instance || !async_compute_queue || async_compute_active) {
+		return false;
+	}
+	if (draw_list.active || compute_list.active || raytracing_list.active) {
+		ERR_PRINT("Cannot begin async compute while a draw, compute, or raytracing list is active.");
+		return false;
+	}
+
+	Frame &f = frames[frame];
+	if (!f.async_command_pool) {
+		return false;
+	}
+
+	// Transition shared input/output textures on the main graphics queue before handing off to compute-only queue.
+	LocalVector<RDG::ResourceTracker *> trackers;
+	LocalVector<RDG::ResourceUsage> usages;
+	bool added_sync = false;
+
+	auto add_tex_usage = [&](RID p_rid, RDG::ResourceUsage p_usage, bool p_require_mutable) {
+		if (!p_rid.is_valid()) {
+			return;
+		}
+		Texture *tex = texture_owner.get_or_null(p_rid);
+		if (!tex) {
+			return;
+		}
+		_texture_check_pending_clear(p_rid, tex);
+		_check_transfer_worker_texture(tex);
+		if (p_require_mutable && _texture_make_mutable(tex, p_rid) && !added_sync) {
+			draw_graph.add_synchronization();
+			added_sync = true;
+		}
+		if (!tex->draw_tracker) {
+			return;
+		}
+		for (uint32_t i = 0; i < trackers.size(); i++) {
+			if (trackers[i] == tex->draw_tracker) {
+				if (p_require_mutable) {
+					usages[i] = p_usage;
+				}
+				return;
+			}
+		}
+		trackers.push_back(tex->draw_tracker);
+		usages.push_back(p_usage);
+	};
+
+	for (int i = 0; i < p_read_textures.size(); i++) {
+		add_tex_usage(p_read_textures[i], RDG::RESOURCE_USAGE_TEXTURE_SAMPLE, false);
+	}
+	for (int i = 0; i < p_write_textures.size(); i++) {
+		add_tex_usage(p_write_textures[i], RDG::RESOURCE_USAGE_STORAGE_IMAGE_READ_WRITE, true);
+	}
+	if (!trackers.is_empty()) {
+		draw_graph.add_resource_transitions(trackers, usages, RDD::PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+	}
+
+	// Allocate/reuse async slot for this frame.
+	const uint32_t slot = f.async_slots_used;
+	while (slot >= f.async_cmd_buffers.size()) {
+		RDD::CommandBufferID acb = driver->command_buffer_create(f.async_command_pool);
+		RDD::SemaphoreID s_to_c = driver->semaphore_create();
+		RDD::SemaphoreID s_to_g = driver->semaphore_create();
+		if (!acb || !s_to_c || !s_to_g) {
+			if (s_to_c) {
+				driver->semaphore_free(s_to_c);
+			}
+			if (s_to_g) {
+				driver->semaphore_free(s_to_g);
+			}
+			return false;
+		}
+		f.async_cmd_buffers.push_back(acb);
+		f.async_sem_to_compute.push_back(s_to_c);
+		f.async_sem_to_gfx.push_back(s_to_g);
+	}
+	f.async_slots_used++;
+	f.async_active_slot = slot;
+
+	if (f.async_pending_wait_semaphore) {
+		while (f.semaphores_to_wait_stages.size() < f.semaphores_to_wait_on.size()) {
+			f.semaphores_to_wait_stages.push_back(RDD::PIPELINE_STAGE_ALL_COMMANDS_BIT);
+		}
+		f.semaphores_to_wait_on.push_back(f.async_pending_wait_semaphore);
+		f.semaphores_to_wait_stages.push_back(RDD::PIPELINE_STAGE_ALL_COMMANDS_BIT);
+		f.async_pending_wait_semaphore = RDD::SemaphoreID();
+	}
+
+	// Submit Phase 1 on main graphics queue signaling async_sem_to_compute.
+	_submit_current_graphics_segment(f.async_sem_to_compute[slot]);
+
+	// Switch draw_graph recording onto the dedicated async compute command buffer.
+	driver->command_buffer_begin(f.async_cmd_buffers[slot]);
+	draw_graph.set_compute_only_queue(true);
+	draw_graph.begin(false);
+	async_compute_active = true;
+	return true;
+}
+
+void RenderingDevice::async_compute_end() {
+	ERR_RENDER_THREAD_GUARD();
+
+	if (!async_compute_active) {
+		return;
+	}
+	ERR_FAIL_COND_MSG(draw_list.active || compute_list.active || raytracing_list.active, "Cannot end async compute while a command list is still active.");
+
+	Frame &f = frames[frame];
+	const uint32_t slot = f.async_active_slot;
+	RDD::CommandBufferID async_cb = f.async_cmd_buffers[slot];
+
+#ifdef DEBUG_ENABLED
+	bool reorder_commands = draw_graph_reorder_commands;
+	bool full_barriers = draw_graph_full_barriers;
+#else
+	constexpr bool reorder_commands = (RENDER_GRAPH_REORDER == 1);
+	constexpr bool full_barriers = (RENDER_GRAPH_FULL_BARRIERS == 1);
+#endif
+
+	draw_graph.end(reorder_commands, full_barriers, async_cb, f.async_command_buffer_pool, false);
+	driver->command_buffer_end(async_cb);
+
+	// Submit compute workload immediately to the hardware async compute queue, waiting specifically at COMPUTE_SHADER_BIT.
+	const BitField<RDD::PipelineStageBits> compute_wait_stage = RDD::PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+	RDD::CommandQueueSubmit async_submit;
+	async_submit.wait_semaphores = f.async_sem_to_compute[slot];
+	async_submit.wait_stages = compute_wait_stage;
+	async_submit.cmd_buffers = async_cb;
+	async_submit.signal_semaphores = f.async_sem_to_gfx[slot];
+	driver->command_queue_execute_batched(async_compute_queue, async_submit, RDD::FenceID(), VectorView<RDD::SwapChainID>());
+
+	f.async_pending_wait_semaphore = f.async_sem_to_gfx[slot];
+	draw_graph.set_compute_only_queue(false);
+	async_compute_active = false;
+
+	// Resume main graphics queue recording immediately (without waiting on async_sem_to_gfx) so Shadow Render overlaps.
+	RDD::CommandBufferID next_gfx = _acquire_gfx_split_buffer(f);
+	ERR_FAIL_COND(!next_gfx);
+	f.active_command_buffer = next_gfx;
+	driver->command_buffer_begin(f.active_command_buffer);
+	draw_graph.begin(false);
+}
+
+void RenderingDevice::async_compute_wait_on_graphics() {
+	ERR_RENDER_THREAD_GUARD();
+
+	if (!is_main_instance || async_compute_active) {
+		return;
+	}
+	Frame &f = frames[frame];
+	if (!f.async_pending_wait_semaphore) {
+		return;
+	}
+	ERR_FAIL_COND_MSG(draw_list.active || compute_list.active || raytracing_list.active, "Cannot sync async compute while a command list is still active.");
+
+	// Record end-of-overlapped-graphics timestamp if timestamps are active this frame.
+	if (f.timestamp_count > 0 && f.timestamp_count < max_timestamp_query_elements) {
+		capture_timestamp("async_shadow_end");
+	}
+
+	// Flush Phase 2 (Shadows / SSAO / SSCS / Light Cluster) onto main_queue IMMEDIATELY (without waiting on
+	// async compute) so main_queue never starves while the CPU records Phase 3 (Opaque Pass + Post).
+	_submit_current_graphics_segment(RDD::SemaphoreID());
+
+	// Start Phase 3 (Opaque Pass + Post) and attach the cross-queue wait semaphore at FRAGMENT_SHADER | COMPUTE_SHADER
+	// so Opaque vertex/raster/early-Z setup can overlap any short-shadow SWRT tail while GI layout transitions & fragment reads wait safely.
+	RDD::CommandBufferID next_gfx = _acquire_gfx_split_buffer(f);
+	ERR_FAIL_COND(!next_gfx);
+	f.active_command_buffer = next_gfx;
+	driver->command_buffer_begin(f.active_command_buffer);
+	draw_graph.begin(false);
+	f.semaphores_to_wait_on.push_back(f.async_pending_wait_semaphore);
+	f.semaphores_to_wait_stages.push_back(RDD::PIPELINE_STAGE_FRAGMENT_SHADER_BIT | RDD::PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+	f.async_pending_wait_semaphore = RDD::SemaphoreID();
+}
+
 void RenderingDevice::execute_chained_cmds(bool p_present_swap_chain, RenderingDeviceDriver::FenceID p_draw_fence,
 		RenderingDeviceDriver::SemaphoreID p_dst_draw_semaphore_to_signal) {
-	// Execute command buffers and use semaphores to wait on the execution of the previous one.
-	// Normally there's only one command buffer, but driver workarounds can force situations where
-	// there'll be more.
-	uint32_t command_buffer_count = 1;
-	RDG::CommandBufferPool &buffer_pool = frames[frame].command_buffer_pool;
-	if (buffer_pool.buffers_used > 0) {
-		command_buffer_count += buffer_pool.buffers_used;
-		buffer_pool.buffers_used = 0;
-	}
+	Frame &f = frames[frame];
+	RDG::CommandBufferPool &buffer_pool = f.command_buffer_pool;
+	const uint32_t pool_start = f.command_buffer_pool_submitted;
+	const uint32_t pool_extra = (buffer_pool.buffers_used > pool_start) ? (buffer_pool.buffers_used - pool_start) : 0;
+	const uint32_t command_buffer_count = 1 + pool_extra;
+	f.command_buffer_pool_submitted = buffer_pool.buffers_used;
 
 	thread_local LocalVector<RDD::SwapChainID> swap_chains;
 	swap_chains.clear();
-
-	// Instead of having just one command; we have potentially many (which had to be split due to an
-	// Adreno workaround on mobile, only if the workaround is active). Thus we must execute all of them
-	// and chain them together via semaphores as dependent executions.
-	thread_local LocalVector<RDD::SemaphoreID> wait_semaphores;
-	wait_semaphores = frames[frame].semaphores_to_wait_on;
-
-	for (uint32_t i = 0; i < command_buffer_count; i++) {
-		RDD::CommandBufferID command_buffer;
-		RDD::SemaphoreID signal_semaphore;
-		RDD::FenceID signal_fence;
-		if (i > 0) {
-			command_buffer = buffer_pool.buffers[i - 1];
-		} else {
-			command_buffer = frames[frame].command_buffer;
-		}
-
-		if (i == (command_buffer_count - 1)) {
-			// This is the last command buffer, it should signal the semaphore & fence.
-			signal_semaphore = p_dst_draw_semaphore_to_signal;
-			signal_fence = p_draw_fence;
-
-			if (p_present_swap_chain) {
-				// Just present the swap chains as part of the last command execution.
-				swap_chains = frames[frame].swap_chains_to_present;
-			}
-		} else {
-			signal_semaphore = buffer_pool.semaphores[i];
-			// Semaphores always need to be signaled if it's not the last command buffer.
-		}
-
-		driver->command_queue_execute_and_present(main_queue, wait_semaphores, command_buffer,
-				signal_semaphore ? signal_semaphore : VectorView<RDD::SemaphoreID>(), signal_fence,
-				swap_chains);
-
-		// Make the next command buffer wait on the semaphore signaled by this one.
-		wait_semaphores.resize(1);
-		wait_semaphores[0] = signal_semaphore;
+	if (p_present_swap_chain) {
+		swap_chains = f.swap_chains_to_present;
 	}
 
-	frames[frame].semaphores_to_wait_on.clear();
+	while (f.semaphores_to_wait_stages.size() < f.semaphores_to_wait_on.size()) {
+		f.semaphores_to_wait_stages.push_back(RDD::PIPELINE_STAGE_ALL_COMMANDS_BIT);
+	}
+
+	// Fast path when no custom wait stages exist and only a single command buffer is submitted.
+	if (f.semaphores_to_wait_stages.is_empty() && command_buffer_count == 1) {
+		driver->command_queue_execute_and_present(main_queue, f.semaphores_to_wait_on, f.active_command_buffer,
+				p_dst_draw_semaphore_to_signal ? p_dst_draw_semaphore_to_signal : VectorView<RDD::SemaphoreID>(),
+				p_draw_fence, swap_chains);
+		f.semaphores_to_wait_on.clear();
+		return;
+	}
+
+	// Build batched submission with explicit wait stage masks across all command buffers in this segment.
+	struct GfxSubmitStorage {
+		LocalVector<RDD::CommandBufferID> cmd_buffers;
+		LocalVector<RDD::SemaphoreID> wait_semaphores;
+		LocalVector<BitField<RDD::PipelineStageBits>> wait_stages;
+		LocalVector<RDD::SemaphoreID> signal_semaphores;
+	};
+	LocalVector<GfxSubmitStorage> current_segs;
+	current_segs.resize(command_buffer_count);
+	for (uint32_t i = 0; i < command_buffer_count; i++) {
+		GfxSubmitStorage &seg = current_segs[i];
+		seg.cmd_buffers.push_back(i == 0 ? f.active_command_buffer : buffer_pool.buffers[pool_start + i - 1]);
+		if (i == 0) {
+			seg.wait_semaphores = f.semaphores_to_wait_on;
+			seg.wait_stages = f.semaphores_to_wait_stages;
+		} else {
+			seg.wait_semaphores.push_back(buffer_pool.semaphores[pool_start + i - 1]);
+			seg.wait_stages.push_back(RDD::PIPELINE_STAGE_ALL_COMMANDS_BIT);
+		}
+		if (i + 1 == command_buffer_count) {
+			if (p_dst_draw_semaphore_to_signal) {
+				seg.signal_semaphores.push_back(p_dst_draw_semaphore_to_signal);
+			}
+		} else {
+			seg.signal_semaphores.push_back(buffer_pool.semaphores[pool_start + i]);
+		}
+	}
+
+	LocalVector<RDD::CommandQueueSubmit> submits;
+	submits.resize(command_buffer_count);
+	for (uint32_t i = 0; i < command_buffer_count; i++) {
+		const GfxSubmitStorage &seg = current_segs[i];
+		RDD::CommandQueueSubmit &dst = submits[i];
+		dst.wait_semaphores = seg.wait_semaphores;
+		dst.wait_stages = seg.wait_stages;
+		dst.cmd_buffers = seg.cmd_buffers;
+		dst.signal_semaphores = seg.signal_semaphores;
+	}
+
+	driver->command_queue_execute_batched(main_queue, submits, p_draw_fence, swap_chains);
+
+	f.semaphores_to_wait_on.clear();
+	f.semaphores_to_wait_stages.clear();
 }
 
 void RenderingDevice::_execute_frame(bool p_present) {
@@ -8650,7 +8913,11 @@ Error RenderingDevice::initialize(RenderingContextDriver *p_context, DisplayServ
 		}
 
 		// Output our device version.
-		Engine::get_singleton()->print_header(vformat("%s %s - %s - Using Device #%d: %s - %s", get_device_api_name(), get_device_api_version(), rendering_method, device_index, _get_device_vendor_name(device), device.name));
+		String streamline_enabled = "";
+#ifdef STREAMLINE_ENABLED
+		streamline_enabled = (StreamlineContext::get().slInit != nullptr ? " - Streamline" : "");
+#endif
+		Engine::get_singleton()->print_header(vformat("%s %s - %s%s - Using Device #%d: %s - %s", get_device_api_name(), get_device_api_version(), rendering_method, streamline_enabled, device_index, _get_device_vendor_name(device), device.name));
 	}
 
 	// Pick the main queue family. It is worth noting we explicitly do not request the transfer bit, as apparently the specification defines
@@ -8688,6 +8955,18 @@ Error RenderingDevice::initialize(RenderingContextDriver *p_context, DisplayServ
 	transfer_queue = driver->command_queue_create(transfer_queue_family);
 	ERR_FAIL_COND_V(!transfer_queue, FAILED);
 
+	// Create a dedicated async compute queue if the device exposes a compute-only queue family.
+	if (is_main_instance) {
+		RDD::CommandQueueFamilyID candidate_async_family = driver->command_queue_family_get(RDD::COMMAND_QUEUE_FAMILY_COMPUTE_BIT);
+		if (candidate_async_family && candidate_async_family != main_queue_family) {
+			async_compute_queue_family = candidate_async_family;
+			async_compute_queue = driver->command_queue_create(async_compute_queue_family);
+			if (!async_compute_queue) {
+				async_compute_queue_family = RDD::CommandQueueFamilyID();
+			}
+		}
+	}
+
 	if (present_queue_family) {
 		// Create the present queue.
 		present_queue = driver->command_queue_create(present_queue_family);
@@ -8722,6 +9001,15 @@ Error RenderingDevice::initialize(RenderingContextDriver *p_context, DisplayServ
 		if (!frames[i].command_buffer) {
 			frame_failed = true;
 			break;
+		}
+		frames[i].active_command_buffer = frames[i].command_buffer;
+		if (async_compute_queue) {
+			frames[i].async_command_pool = driver->command_pool_create(async_compute_queue_family, RDD::COMMAND_BUFFER_TYPE_PRIMARY);
+			if (!frames[i].async_command_pool) {
+				frame_failed = true;
+				break;
+			}
+			frames[i].async_command_buffer_pool.pool = frames[i].async_command_pool;
 		}
 		frames[i].semaphore = driver->semaphore_create();
 		if (!frames[i].semaphore) {
@@ -8763,6 +9051,9 @@ Error RenderingDevice::initialize(RenderingContextDriver *p_context, DisplayServ
 		for (uint32_t i = 0; i < frames.size(); i++) {
 			if (frames[i].command_pool) {
 				driver->command_pool_free(frames[i].command_pool);
+			}
+			if (frames[i].async_command_pool) {
+				driver->command_pool_free(frames[i].async_command_pool);
 			}
 			if (frames[i].semaphore) {
 				driver->semaphore_free(frames[i].semaphore);
@@ -9000,7 +9291,9 @@ uint64_t RenderingDevice::get_driver_resource(DriverResource p_resource, RID p_r
 			break;
 		case DRIVER_RESOURCE_TEXTURE:
 		case DRIVER_RESOURCE_TEXTURE_VIEW:
-		case DRIVER_RESOURCE_TEXTURE_DATA_FORMAT: {
+		case DRIVER_RESOURCE_TEXTURE_DATA_FORMAT:
+		case DRIVER_RESOURCE_TEXTURE_DEVICE_MEMORY:
+		case DRIVER_RESOURCE_TEXTURE_USAGE_FLAGS: {
 			Texture *tex = texture_owner.get_or_null(p_rid);
 			ERR_FAIL_NULL_V(tex, 0);
 
@@ -9205,6 +9498,19 @@ void RenderingDevice::finalize() {
 		int f = (frame + i) % frames.size();
 		_free_pending_resources(f);
 		driver->command_pool_free(frames[i].command_pool);
+		if (frames[i].async_command_pool) {
+			driver->command_pool_free(frames[i].async_command_pool);
+		}
+		for (uint32_t j = 0; j < frames[i].async_sem_to_compute.size(); j++) {
+			driver->semaphore_free(frames[i].async_sem_to_compute[j]);
+		}
+		for (uint32_t j = 0; j < frames[i].async_sem_to_gfx.size(); j++) {
+			driver->semaphore_free(frames[i].async_sem_to_gfx[j]);
+		}
+		RDG::CommandBufferPool &async_pool = frames[i].async_command_buffer_pool;
+		for (uint32_t j = 0; j < async_pool.buffers.size(); j++) {
+			driver->semaphore_free(async_pool.semaphores[j]);
+		}
 		driver->timestamp_query_pool_free(frames[i].timestamp_pool);
 		driver->semaphore_free(frames[i].semaphore);
 		driver->fence_free(frames[i].fence);
@@ -9262,6 +9568,14 @@ void RenderingDevice::finalize() {
 		}
 
 		present_queue = RDD::CommandQueueID();
+	}
+
+	if (async_compute_queue) {
+		if (main_queue != async_compute_queue) {
+			driver->command_queue_free(async_compute_queue);
+		}
+		async_compute_queue = RDD::CommandQueueID();
+		async_compute_queue_family = RDD::CommandQueueFamilyID();
 	}
 
 	if (transfer_queue) {
@@ -9479,6 +9793,11 @@ void RenderingDevice::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("submit"), &RenderingDevice::submit);
 	ClassDB::bind_method(D_METHOD("sync"), &RenderingDevice::sync);
 
+	ClassDB::bind_method(D_METHOD("async_compute_is_supported"), &RenderingDevice::async_compute_is_supported);
+	ClassDB::bind_method(D_METHOD("async_compute_begin", "read_textures", "write_textures"), &RenderingDevice::async_compute_begin, DEFVAL(TypedArray<RID>()), DEFVAL(TypedArray<RID>()));
+	ClassDB::bind_method(D_METHOD("async_compute_end"), &RenderingDevice::async_compute_end);
+	ClassDB::bind_method(D_METHOD("async_compute_wait_on_graphics"), &RenderingDevice::async_compute_wait_on_graphics);
+
 #ifndef DISABLE_DEPRECATED
 	ClassDB::bind_method(D_METHOD("barrier", "from", "to"), &RenderingDevice::barrier, DEFVAL(BARRIER_MASK_ALL_BARRIERS), DEFVAL(BARRIER_MASK_ALL_BARRIERS));
 	ClassDB::bind_method(D_METHOD("full_barrier"), &RenderingDevice::full_barrier);
@@ -9531,6 +9850,8 @@ void RenderingDevice::_bind_methods() {
 	BIND_ENUM_CONSTANT(DRIVER_RESOURCE_TEXTURE);
 	BIND_ENUM_CONSTANT(DRIVER_RESOURCE_TEXTURE_VIEW);
 	BIND_ENUM_CONSTANT(DRIVER_RESOURCE_TEXTURE_DATA_FORMAT);
+	BIND_ENUM_CONSTANT(DRIVER_RESOURCE_TEXTURE_DEVICE_MEMORY);
+	BIND_ENUM_CONSTANT(DRIVER_RESOURCE_TEXTURE_USAGE_FLAGS);
 	BIND_ENUM_CONSTANT(DRIVER_RESOURCE_SAMPLER);
 	BIND_ENUM_CONSTANT(DRIVER_RESOURCE_UNIFORM_SET);
 	BIND_ENUM_CONSTANT(DRIVER_RESOURCE_BUFFER);

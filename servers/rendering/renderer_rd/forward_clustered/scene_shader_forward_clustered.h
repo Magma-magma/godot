@@ -62,7 +62,9 @@ public:
 		constexpr static uint16_t SHADER_VERSION_DEPTH_PASS_WITH_NORMAL_AND_ROUGHNESS_AND_VOXEL_GI_MULTIVIEW = 6;
 		constexpr static uint16_t SHADER_VERSION_DEPTH_PASS_WITH_MATERIAL = 7;
 		constexpr static uint16_t SHADER_VERSION_DEPTH_PASS_WITH_SDF = 8;
-		constexpr static uint16_t SHADER_VERSION_COLOR_PASS = 9;
+		constexpr static uint16_t SHADER_VERSION_DEPTH_PASS_WITH_MOTION_VECTORS = 9;
+		constexpr static uint16_t SHADER_VERSION_DEPTH_PASS_WITH_MOTION_VECTORS_MULTIVIEW = 10;
+		constexpr static uint16_t SHADER_VERSION_COLOR_PASS = 11;
 	};
 
 	enum ShaderColorPassFlags {
@@ -84,6 +86,8 @@ public:
 		PIPELINE_VERSION_DEPTH_PASS_MULTIVIEW,
 		PIPELINE_VERSION_DEPTH_PASS_WITH_NORMAL_AND_ROUGHNESS_MULTIVIEW,
 		PIPELINE_VERSION_DEPTH_PASS_WITH_NORMAL_AND_ROUGHNESS_AND_VOXEL_GI_MULTIVIEW,
+		PIPELINE_VERSION_DEPTH_PASS_WITH_MOTION_VECTORS,
+		PIPELINE_VERSION_DEPTH_PASS_WITH_MOTION_VECTORS_MULTIVIEW,
 		PIPELINE_VERSION_COLOR_PASS,
 		PIPELINE_VERSION_MAX
 	};
@@ -130,6 +134,13 @@ public:
 				uint32_t cluster_has_area_light : 1;
 				uint32_t use_lightmap_specular : 1;
 				uint32_t material_feedback : 1;
+				uint32_t use_external_gi_opaque : 1;
+				uint32_t cluster_has_decal : 1;
+				uint32_t cluster_has_omni_light : 1;
+				uint32_t cluster_has_spot_light : 1;
+				uint32_t cluster_has_reflection_probe : 1;
+				uint32_t use_volumetric_fog : 1;
+				uint32_t fast_depth_normals : 1;
 			};
 		};
 
@@ -247,6 +258,7 @@ public:
 		bool uses_alpha_antialiasing = false;
 		bool uses_depth_prepass_alpha = false;
 		bool uses_discard = false;
+		bool writes_depth = false;
 		bool uses_roughness = false;
 		bool uses_normal = false;
 		bool uses_tangent = false;
@@ -330,6 +342,8 @@ public:
 
 	struct MaterialData : public RendererRD::MaterialStorage::MaterialData {
 		ShaderData *shader_data = nullptr;
+		// Packed half floats: occupancy and projected sheet width in meters. Solid by default.
+		uint32_t sdfgi_sheet = 0x3c00;
 		RID uniform_set;
 		uint64_t last_pass = 0;
 		uint32_t index = 0;

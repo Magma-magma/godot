@@ -2221,6 +2221,7 @@ void RendererSceneCull::_light_instance_setup_directional_shadow(int p_shadow_in
 	real_t texture_size = RSG::light_storage->get_directional_light_shadow_size(light->instance);
 
 	bool overlap = RSG::light_storage->light_directional_get_blend_splits(p_instance->base);
+	float soft_shadow_angle = RSG::light_storage->light_get_param(p_instance->base, RSE::LIGHT_PARAM_SIZE);
 
 	cull.shadow_count = p_shadow_index + 1;
 	cull.shadows[p_shadow_index].cascade_count = splits;
@@ -2234,14 +2235,20 @@ void RendererSceneCull::_light_instance_setup_directional_shadow(int p_shadow_in
 		Projection camera_matrix;
 
 		real_t aspect = p_cam_projection.get_aspect();
+		// In PCF mode (soft_shadow_angle <= 0), split blending only spans the outer 10% [0.9 * d_i, d_i],
+		// so tightening cascade i>0 near plane to 0.88 * d_i avoids redundant 100%-split caster overlap.
+		real_t split_near = distances[i];
+		if (i > 0 && overlap) {
+			split_near = soft_shadow_angle > 0.0f ? distances[i - 1] : MAX(distances[i - 1], distances[i] * real_t(0.88));
+		}
 
 		if (p_cam_orthogonal) {
 			Vector2 vp_he = p_cam_projection.get_viewport_half_extents();
 
-			camera_matrix.set_orthogonal(vp_he.y * 2.0, aspect, distances[(i == 0 || !overlap) ? i : i - 1], distances[i + 1], false);
+			camera_matrix.set_orthogonal(vp_he.y * 2.0, aspect, split_near, distances[i + 1], false);
 		} else {
 			real_t fov = p_cam_projection.get_fov(); //this is actually yfov, because set aspect tries to keep it
-			camera_matrix.set_perspective(fov, aspect, distances[(i == 0 || !overlap) ? i : i - 1], distances[i + 1], true);
+			camera_matrix.set_perspective(fov, aspect, split_near, distances[i + 1], true);
 		}
 
 		Vector<Plane> receiver_frustum_planes = camera_matrix.get_projection_planes(p_cam_transform);
@@ -2922,6 +2929,7 @@ void RendererSceneCull::_scene_cull(CullData &cull_data, InstanceCullResult &cul
 
 	uint32_t sdfgi_last_light_index = 0xFFFFFFFF;
 	uint32_t sdfgi_last_light_cascade = 0xFFFFFFFF;
+	const bool exclude_shadow_proxies = cull_data.cull->sdfgi.region_count > 0 && bool(GLOBAL_GET("rendering/global_illumination/sdfgi/exclude_shadow_proxies"));
 
 	RID instance_pair_buffer[MAX_INSTANCE_PAIRS];
 
@@ -3304,7 +3312,8 @@ void RendererSceneCull::_scene_cull(CullData &cull_data, InstanceCullResult &cul
 						}
 					}
 				} else if ((1 << base_type) & RSE::INSTANCE_GEOMETRY_MASK) {
-					if ((idata.flags & InstanceData::FLAG_USES_BAKED_LIGHT) && (cull_data.visible_layers & idata.layer_mask)) {
+					if ((idata.flags & InstanceData::FLAG_USES_BAKED_LIGHT) && (cull_data.visible_layers & idata.layer_mask) &&
+							!(exclude_shadow_proxies && (idata.flags & InstanceData::FLAG_CAST_SHADOWS_ONLY))) {
 						cull_result.sdfgi_region_geometry_instances[j].push_back(idata.instance_geometry);
 						mesh_visible = true;
 					}
@@ -3820,9 +3829,7 @@ bool RendererSceneCull::_render_reflection_probe_step(Instance *p_instance, int 
 		return true;
 	}
 
-	const bool amortize_faces = RSG::light_storage->reflection_probe_get_update_mode(p_instance->base) == RSE::REFLECTION_PROBE_UPDATE_ONCE;
-	const bool render_faces_step = amortize_faces ? (p_step < 6) : (p_step == 0);
-	if (render_faces_step) {
+	if (p_step == 0) {
 		static const Vector3 view_normals[6] = {
 			Vector3(+1, 0, 0),
 			Vector3(-1, 0, 0),
@@ -3849,14 +3856,12 @@ bool RendererSceneCull::_render_reflection_probe_step(Instance *p_instance, int 
 		RID shadow_atlas = use_shadows ? scenario->reflection_probe_shadow_atlas : RID();
 		RID environment = scenario->environment.is_valid() ? scenario->environment : scenario->fallback_environment;
 		Ref<RenderSceneBuffers> render_buffers = RSG::light_storage->reflection_probe_atlas_get_render_buffers(scenario->reflection_atlas);
-		for (uint32_t f = 0; f < 6; f++) {
-			Vector3 edge = view_normals[f] * probe_size / 2;
-			float distance = Math::abs(view_normals[f].dot(edge) - view_normals[f].dot(origin_offset));
+		for (uint32_t face = 0; face < 6; face++) {
+			// Compute distance from origin offset to the actual view distance limit.
+			Vector3 edge = view_normals[face] * probe_size / 2;
+			float distance = Math::abs(view_normals[face].dot(edge) - view_normals[face].dot(origin_offset));
 			max_distance = MAX(max_distance, distance);
-		}
-		const uint32_t face_begin = amortize_faces ? uint32_t(p_step) : 0u;
-		const uint32_t face_end = amortize_faces ? uint32_t(p_step + 1) : 6u;
-		for (uint32_t face = face_begin; face < face_end; face++) {
+
 			// Render cubemap side.
 			Projection cm;
 			cm.set_perspective(90, 1, 0.01, max_distance);
@@ -3872,9 +3877,7 @@ bool RendererSceneCull::_render_reflection_probe_step(Instance *p_instance, int 
 			_render_scene(&camera_data, render_buffers, environment, RID(), RID(), RSG::light_storage->reflection_probe_get_cull_mask(p_instance->base), p_instance->scenario->self, RID(), shadow_atlas, reflection_probe->instance, face, mesh_lod_threshold, use_shadows);
 		}
 
-		if (!amortize_faces || p_step == 5) {
-			RSG::light_storage->reflection_probe_instance_end_render(reflection_probe->instance, scenario->reflection_atlas);
-		}
+		RSG::light_storage->reflection_probe_instance_end_render(reflection_probe->instance, scenario->reflection_atlas);
 	} else {
 		// Do roughness postprocess step until it believes it's done.
 		RENDER_TIMESTAMP("Post-Process ReflectionProbe, Step " + itos(p_step));
