@@ -3006,6 +3006,15 @@ void fragment_shader(in SceneData scene_data) {
 		item_from = subgroupBroadcastFirst(subgroupMin(item_from));
 		item_to = subgroupBroadcastFirst(subgroupMax(item_to));
 
+		// The specular LTC lookup depends on the shaded fragment, independent of the light.
+		mat3 area_matrix = mat3(1.0);
+		vec2 area_fresnel = vec2(0.0);
+#if !defined(SPECULAR_DISABLED) || (defined(LIGHT_CODE_USED) && defined(AREA_LIGHT_CODE_USED))
+		if (sc_plain_area_lights() && item_from < item_to) {
+			ltc_lookup_specular(vec3(hvec3(normal)), vec3(hvec3(view)), float(half(roughness)), SAMPLER_LINEAR_CLAMP, ltc_lut1, ltc_lut2, area_matrix, area_fresnel);
+		}
+#endif
+
 		for (uint i = item_from; i < item_to; i++) {
 			uint mask = cluster_buffer.data[cluster_area_offset + i];
 			mask &= cluster_get_range_clip_mask(i, item_min, item_max);
@@ -3030,6 +3039,7 @@ void fragment_shader(in SceneData scene_data) {
 				}
 
 				light_process_area(light_index, vertex, view, normal, vertex_ddx, vertex_ddy, f0, roughness, metallic, scene_data.taa_frame_count, albedo, alpha, screen_uv, energy_compensation,
+						area_matrix, area_fresnel,
 #ifdef LIGHT_BACKLIGHT_USED
 						backlight,
 #endif

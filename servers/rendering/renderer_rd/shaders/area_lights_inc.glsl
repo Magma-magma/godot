@@ -289,6 +289,19 @@ void clip_area_rectangle(inout vec3 L[5], out int n) {
 #endif
 
 float ltc_integrate_clipped_quad(vec3 L[5], vec3 L_proj[5], int vertices_above_horizon) {
+#ifdef CLUSTERED_AREA_LIGHTS
+	// Four nonnegative dot products use the same branch of integrate_edge() for every edge.
+	if (sc_plain_area_lights() && vertices_above_horizon == 4) {
+		vec4 y = vec4(dot(L_proj[0], L_proj[1]), dot(L_proj[1], L_proj[2]), dot(L_proj[2], L_proj[3]), dot(L_proj[3], L_proj[0]));
+		if (all(greaterThanEqual(y, vec4(0.0)))) {
+			vec4 x = vec4(L_proj[0].x, L_proj[1].x, L_proj[2].x, L_proj[3].x);
+			vec4 z = vec4(L_proj[0].z, L_proj[1].z, L_proj[2].z, L_proj[3].z);
+			vec4 theta = (5.42031 + (3.12829 + 0.0902326 * y) * y) / (3.45068 + (4.18814 + y) * y);
+			vec4 edges = theta * (z * x.yzwx - x * z.yzwx);
+			return abs(edges.x + edges.y + edges.z + edges.w);
+		}
+	}
+#endif
 	float I;
 	I = integrate_edge(L_proj[0], L_proj[1], L[0], L[1]);
 	I += integrate_edge(L_proj[1], L_proj[2], L[1], L[2]);
@@ -375,7 +388,7 @@ void ltc_evaluate(vec3 normal, vec3 eye_vec, mat3 M_inv, vec3 points[4], vec4 te
 	integral = I / (2.0 * M_PI);
 }
 
-void ltc_evaluate_specular(vec3 normal, vec3 eye_vec, float roughness, vec3 points[4], vec4 texture_rect, float max_mipmap, texture2D area_light_atlas, sampler texture_sampler, sampler lut_sampler, texture2D ltc_lut1, texture2D ltc_lut2, out float ltc_specular, out vec2 fresnel, out vec3 ltc_specular_tex_color) {
+void ltc_lookup_specular(vec3 normal, vec3 eye_vec, float roughness, sampler lut_sampler, texture2D ltc_lut1, texture2D ltc_lut2, out mat3 M_inv, out vec2 fresnel) {
 	float theta = acos_approx(dot(normal, eye_vec));
 	const float LTC_LUT_SIZE = float(64.0);
 	vec2 lut_pos = vec2(max(roughness, float(0.02)), theta / float(0.5 * M_PI));
@@ -384,13 +397,18 @@ void ltc_evaluate_specular(vec3 normal, vec3 eye_vec, float roughness, vec3 poin
 	vec3 M_brdf_e_mag_fres = texture(sampler2D(ltc_lut2, lut_sampler), lut_uv).xyz;
 	float scale = 1.0 / (M_brdf_abcd.x * M_brdf_e_mag_fres.x - M_brdf_abcd.y * M_brdf_abcd.w);
 
-	mat3 M_inv = mat3(
+	M_inv = mat3(
 			vec3(0, 0, 1.0 / M_brdf_abcd.z),
 			vec3(-M_brdf_abcd.w * scale, M_brdf_abcd.x * scale, 0),
 			vec3(-M_brdf_e_mag_fres.x * scale, M_brdf_abcd.y * scale, 0));
 
-	ltc_evaluate(normal, eye_vec, M_inv, points, texture_rect, max_mipmap, area_light_atlas, texture_sampler, ltc_specular, ltc_specular_tex_color);
 	fresnel = vec2(M_brdf_e_mag_fres.yz);
+}
+
+void ltc_evaluate_specular(vec3 normal, vec3 eye_vec, float roughness, vec3 points[4], vec4 texture_rect, float max_mipmap, texture2D area_light_atlas, sampler texture_sampler, sampler lut_sampler, texture2D ltc_lut1, texture2D ltc_lut2, out float ltc_specular, out vec2 fresnel, out vec3 ltc_specular_tex_color) {
+	mat3 M_inv;
+	ltc_lookup_specular(normal, eye_vec, roughness, lut_sampler, ltc_lut1, ltc_lut2, M_inv, fresnel);
+	ltc_evaluate(normal, eye_vec, M_inv, points, texture_rect, max_mipmap, area_light_atlas, texture_sampler, ltc_specular, ltc_specular_tex_color);
 }
 
 void ltc_evaluate_diff(vec3 normal, vec3 points[4], vec4 texture_rect, float max_mipmap, texture2D area_light_atlas, sampler texture_sampler, out float integral, out vec3 tex_color) {
