@@ -218,44 +218,45 @@ private:
 	struct MultiMesh {
 		RID mesh;
 		int instances = 0;
-		RSE::MultimeshTransformFormat xform_format = RSE::MULTIMESH_TRANSFORM_3D;
-		bool uses_colors = false;
-		bool uses_custom_data = false;
 		int visible_instances = -1;
-		AABB aabb;
-		AABB custom_aabb;
-		bool aabb_dirty = false;
-		bool buffer_set = false;
-		bool indirect = false;
-		bool cull_instances = false;
-		float cull_card_limit = 0.0f;
-		float cull_margin = 0.0f;
+
+		// Keep the fields read by multimesh_prepare_cull_source together.
+		uint64_t motion_vectors_last_change = -1;
 		uint64_t cull_generation = 0;
 		uint32_t cull_offset = 0;
+		uint32_t cull_frame = 0;
+		uint32_t stride_cache = 0;
+		uint32_t custom_data_offset_cache = 0;
+		float cull_card_limit = 0.0f;
+		float cull_margin = 0.0f;
+		bool buffer_set = false;
+		bool cull_instances = false;
 		bool cull_source_dirty = false;
 		bool motion_vectors_enabled = false;
+
+		bool uses_colors = false;
+		bool uses_custom_data = false;
+		bool indirect = false;
+		bool dirty = false;
 		uint32_t motion_vectors_current_offset = 0;
 		uint32_t motion_vectors_previous_offset = 0;
-		uint32_t cull_frame = 0;
-		uint64_t motion_vectors_last_change = -1;
-		uint32_t stride_cache = 0;
 		uint32_t color_offset_cache = 0;
-		uint32_t custom_data_offset_cache = 0;
-
-		Vector<float> data_cache; //used if individual setting is used
-		bool *data_cache_dirty_regions = nullptr;
-		uint32_t data_cache_dirty_region_count = 0;
-		bool *previous_data_cache_dirty_regions = nullptr;
-		uint32_t previous_data_cache_dirty_region_count = 0;
-
+		RSE::MultimeshTransformFormat xform_format = RSE::MULTIMESH_TRANSFORM_3D;
 		RID buffer; //storage buffer
 		RID uniform_set_3d;
 		RID uniform_set_2d;
 		RID command_buffer; //used if indirect setting is used
 
-		bool dirty = false;
+		Vector<float> data_cache; //used if individual setting is used
+		bool *data_cache_dirty_regions = nullptr;
+		bool *previous_data_cache_dirty_regions = nullptr;
+		uint32_t data_cache_dirty_region_count = 0;
+		uint32_t previous_data_cache_dirty_region_count = 0;
 		MultiMesh *dirty_list = nullptr;
 
+		AABB aabb;
+		AABB custom_aabb;
+		bool aabb_dirty = false;
 		RendererMeshStorage::MultiMeshInterpolator interpolator;
 
 		Dependency dependency;
