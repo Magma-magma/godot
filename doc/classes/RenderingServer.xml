@@ -2979,6 +2979,17 @@
 				Sets the custom AABB for this MultiMesh resource.
 			</description>
 		</method>
+		<method name="multimesh_set_instance_culling">
+			<return type="void" />
+			<param index="0" name="multimesh" type="RID" />
+			<param index="1" name="enabled" type="bool" />
+			<param index="2" name="margin" type="float" default="0.0" />
+			<param index="3" name="card_range" type="bool" default="false" />
+			<description>
+				Allows Forward+ to compact static 3D instances for opaque camera passes. Shadow passes retain the original buffer. Set [param margin] to cover vertex displacement in world units. Use only with shaders independent of [code]INSTANCE_ID[/code] and buffers updated through the MultiMesh API.
+				[param card_range] enables the tree-to-billboard cutoff. Custom data must supply the transition scale, maximum distance in meters and relative fade width in its first three channels.
+			</description>
+		</method>
 		<method name="multimesh_set_mesh">
 			<return type="void" />
 			<param index="0" name="multimesh" type="RID" />

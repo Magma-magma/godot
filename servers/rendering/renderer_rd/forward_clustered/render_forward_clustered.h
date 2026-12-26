@@ -42,6 +42,7 @@
 #include "servers/rendering/renderer_rd/shaders/forward_clustered/best_fit_normal.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/forward_clustered/hiz_cull.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/forward_clustered/hiz_downsample.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/forward_clustered/instance_cull.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/forward_clustered/integrate_dfg.glsl.gen.h"
 
 #ifdef METAL_ENABLED
@@ -275,6 +276,41 @@ private:
 		LocalVector<uint32_t> elem_to_slot;
 		LocalVector<uint32_t> phase2_order;
 	} hiz;
+
+	struct InstanceCullJob {
+		float transform[12];
+		float center_margin[4];
+		float extent[4];
+		uint32_t source_offset, stride, instance_count, card_offset;
+		uint32_t first_instance, first_command, levels, index_count;
+		float distances[4];
+		uint32_t counts[4];
+	};
+	static_assert(sizeof(InstanceCullJob) == 144);
+
+	struct InstanceCull {
+		bool enabled = false;
+		bool use_lod = true;
+		bool trace = false;
+		uint32_t frames = 0;
+		InstanceCullShaderRD shader;
+		RID version;
+		RID pipeline;
+		RID sources;
+		RID inputs;
+		RID output;
+		RID commands;
+		RID transforms;
+		RID compute_set;
+		uint32_t input_capacity = 0;
+		uint32_t output_capacity = 0;
+		uint32_t source_used = 0;
+		uint32_t generation = 0;
+		LocalVector<InstanceCullJob> jobs;
+	} instance_cull;
+
+	void _prepare_instance_culling(const RenderDataRD *p_render_data, const Size2i &p_size);
+	void _free_instance_culling();
 
 	void _hiz_ensure_buffers(uint32_t p_slot_count);
 	void _hiz_build_pyramid(Ref<RenderSceneBuffersRD> p_rb, Ref<RenderBufferDataForwardClustered> p_rb_data, bool p_indirect_refresh);
@@ -649,6 +685,7 @@ private:
 		RSE::PrimitiveType primitive = RSE::PRIMITIVE_MAX;
 		uint32_t flags = 0;
 		uint32_t surface_index = 0;
+		uint32_t instance_cull_job = UINT32_MAX;
 		bool uses_lightmap_specular = false;
 		uint32_t color_pass_inclusion_mask = 0;
 

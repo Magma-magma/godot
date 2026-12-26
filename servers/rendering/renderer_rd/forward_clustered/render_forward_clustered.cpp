@@ -443,6 +443,8 @@ void RenderForwardClustered::_render_list_template(RenderingDevice::DrawListID p
 	bool should_request_redraw = false;
 
 	const bool use_order = p_params->element_order != nullptr;
+	const bool use_instance_culling = !instance_cull.jobs.is_empty() &&
+			(p_params->elements == render_list[RENDER_LIST_OPAQUE].elements.ptr() || p_params->elements == render_list[RENDER_LIST_MOTION].elements.ptr());
 	for (uint32_t idx = p_from_element; idx < p_to_element; idx++) {
 		const uint32_t i = use_order ? p_params->element_order[idx] : idx;
 		const GeometryInstanceSurfaceDataCache *surf = p_params->elements[i];
@@ -541,7 +543,8 @@ void RenderForwardClustered::_render_list_template(RenderingDevice::DrawListID p
 
 		pipeline_key.primitive_type = surf->primitive;
 
-		RID xforms_uniform_set = surf->owner->transforms_uniform_set;
+		const InstanceCullJob *job = use_instance_culling && surf->instance_cull_job != UINT32_MAX ? &instance_cull.jobs[surf->instance_cull_job] : nullptr;
+		RID xforms_uniform_set = job ? instance_cull.transforms : surf->owner->transforms_uniform_set;
 
 		SceneShaderForwardClustered::ShaderSpecialization pipeline_specialization = p_params->base_specialization;
 		pipeline_specialization.multimesh = bool(surf->owner->base_flags & INSTANCE_DATA_FLAG_MULTIMESH);
@@ -722,7 +725,10 @@ void RenderForwardClustered::_render_list_template(RenderingDevice::DrawListID p
 				prev_material_uniform_set = material_uniform_set;
 			}
 
-			if (surf->owner->base_flags & INSTANCE_DATA_FLAG_PARTICLES) {
+			if (job) {
+				push_constant.multimesh_motion_vectors_current_offset = job->first_instance;
+				push_constant.multimesh_motion_vectors_previous_offset = job->first_instance;
+			} else if (surf->owner->base_flags & INSTANCE_DATA_FLAG_PARTICLES) {
 				particles_storage->particles_get_instance_buffer_motion_vectors_offsets(surf->owner->data->base, push_constant.multimesh_motion_vectors_current_offset, push_constant.multimesh_motion_vectors_previous_offset);
 			} else if (surf->owner->base_flags & INSTANCE_DATA_FLAG_MULTIMESH) {
 				mesh_storage->_multimesh_get_motion_vectors_offsets(surf->owner->data->base, push_constant.multimesh_motion_vectors_current_offset, push_constant.multimesh_motion_vectors_previous_offset);
@@ -756,6 +762,18 @@ void RenderForwardClustered::_render_list_template(RenderingDevice::DrawListID p
 					WARN_PRINT("Indirect draws are not supported when emulating point size.");
 				}
 				RD::get_singleton()->draw_list_draw(draw_list, false, mesh_storage->mesh_surface_get_vertex_count(mesh_surface), instance_count * 6);
+			} else if (job) {
+				for (uint32_t level = 0; level < job->levels; level++) {
+					if (level > 0) {
+						prev_index_array_rd = mesh_storage->mesh_surface_get_index_array(mesh_surface, element_info.lod_index + level);
+						RD::get_singleton()->draw_list_bind_index_array(draw_list, prev_index_array_rd);
+						const uint32_t first = job->first_instance + level * job->instance_count;
+						push_constant.multimesh_motion_vectors_current_offset = first;
+						push_constant.multimesh_motion_vectors_previous_offset = first;
+						RD::get_singleton()->draw_list_set_push_constant(draw_list, &push_constant, push_constant_size);
+					}
+					RD::get_singleton()->draw_list_draw_indirect(draw_list, true, instance_cull.commands, (job->first_command + level) * 20, 1, 0);
+				}
 			} else if (indirect) {
 				RD::get_singleton()->draw_list_draw_indirect(draw_list, index_array_rd.is_valid(), mesh_storage->_multimesh_get_command_buffer_rd_rid(surf->owner->data->base), surf->surface_index * sizeof(uint32_t) * mesh_storage->INDIRECT_MULTIMESH_COMMAND_STRIDE, 1, 0);
 			} else if (p_params->hiz_indirect_buffer.is_valid() && hiz_slot != UINT32_MAX) {
@@ -2611,6 +2629,10 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	bool debug_sdfgi_probes = get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_SDFGI_PROBES;
 	bool force_depth_pre_pass = scene_state.used_opaque_stencil || using_ssao || using_ssr || using_sscs || using_ssil || using_external_gi;
 	bool depth_pre_pass = (force_depth_pre_pass || scene_shader.depth_prepass_enabled) && depth_framebuffer.is_valid();
+	instance_cull.jobs.clear();
+	if (instance_cull.enabled && !is_reflection_probe && !opt_hiz_occlusion && (!depth_pre_pass || depth_pass_mode != PASS_MODE_DEPTH)) {
+		_prepare_instance_culling(p_render_data, screen_size);
+	}
 
 	SceneShaderForwardClustered::ShaderSpecialization base_specialization = scene_shader.default_specialization;
 	base_specialization.use_depth_fog = p_render_data->environment.is_valid() && environment_get_fog_mode(p_render_data->environment) == RSE::EnvironmentFogMode::ENV_FOG_MODE_DEPTH;
@@ -6183,6 +6205,9 @@ RenderForwardClustered::RenderForwardClustered() {
 	opt_far_shadow_shared_wind = _is_p3a_opt_enabled("HAKUREI_RENDER_OPT_FAR_SHADOW_WIND");
 	opt_shadow_filter_tier = _is_p3a_opt_enabled("HAKUREI_RENDER_OPT_SHADOW_TIER");
 	opt_hiz_occlusion = _is_p3b_opt_enabled("HAKUREI_RENDER_OPT_HIZ_OCCLUSION", false);
+	instance_cull.enabled = _is_p3b_opt_enabled("HAKUREI_RENDER_OPT_INSTANCE_CULL", false);
+	instance_cull.use_lod = _is_p3b_opt_enabled("HAKUREI_RENDER_OPT_INSTANCE_LOD", true);
+	instance_cull.trace = _is_p3b_opt_enabled("HAKUREI_RENDER_TRACE_INSTANCE_CULL", false);
 	opt_static_csm_cache = _is_p3b_opt_enabled("HAKUREI_RENDER_OPT_STATIC_CSM", true);
 	opt_shadow_layers = _is_p3b_opt_enabled("HAKUREI_RENDER_OPT_SHADOW_LAYERS", false);
 	opt_shadow_hold = _is_p3b_opt_enabled("HAKUREI_RENDER_OPT_SHADOW_HOLD", false);
@@ -6362,6 +6387,15 @@ RenderForwardClustered::RenderForwardClustered() {
 		RD::get_singleton()->compute_list_end();
 	}
 
+	if (instance_cull.enabled && !opt_hiz_occlusion) {
+		Vector<String> modes;
+		modes.push_back("\n");
+		instance_cull.shader.initialize(modes);
+		instance_cull.version = instance_cull.shader.version_create();
+		instance_cull.pipeline = RD::get_singleton()->compute_pipeline_create(instance_cull.shader.version_get_shader(instance_cull.version, 0));
+		instance_cull.enabled = instance_cull.pipeline.is_valid();
+	}
+
 	/* Two-Pass GPU Hi-Z Occlusion Culling (opt-in via HAKUREI_RENDER_OPT_HIZ_OCCLUSION=1) */
 	if (opt_hiz_occlusion) {
 		Vector<String> ds_modes;
@@ -6407,6 +6441,7 @@ RenderForwardClustered::RenderForwardClustered() {
 }
 
 RenderForwardClustered::~RenderForwardClustered() {
+	_free_instance_culling();
 	_free_shadow_layers();
 	if (ss_effects != nullptr) {
 		memdelete(ss_effects);

@@ -245,6 +245,12 @@ private:
 		bool aabb_dirty = false;
 		bool buffer_set = false;
 		bool indirect = false;
+		bool cull_instances = false;
+		bool cull_card_range = false;
+		float cull_margin = 0.0f;
+		RID cull_copy;
+		uint32_t cull_offset = 0;
+		uint32_t cull_generation = 0;
 		bool motion_vectors_enabled = false;
 		uint32_t motion_vectors_current_offset = 0;
 		uint32_t motion_vectors_previous_offset = 0;
@@ -472,6 +478,14 @@ public:
 	_FORCE_INLINE_ uint32_t mesh_surface_get_vertex_count(void *p_surface) {
 		Mesh::Surface *surface = reinterpret_cast<Mesh::Surface *>(p_surface);
 		return surface->vertex_count;
+	}
+
+	_FORCE_INLINE_ uint32_t mesh_surface_get_lod_count(void *p_surface) const {
+		return static_cast<Mesh::Surface *>(p_surface)->lod_count;
+	}
+
+	_FORCE_INLINE_ float mesh_surface_get_lod_error(void *p_surface, uint32_t p_level) const {
+		return static_cast<Mesh::Surface *>(p_surface)->lods[p_level - 1].edge_length;
 	}
 
 	_FORCE_INLINE_ bool mesh_surface_has_lod(void *p_surface) const {
@@ -725,6 +739,14 @@ public:
 	virtual RID _multimesh_get_buffer_rd_rid(RID p_multimesh) const override;
 	virtual Vector<float> _multimesh_get_buffer(RID p_multimesh) const override;
 
+	virtual void multimesh_set_instance_culling(RID p_multimesh, bool p_enabled, float p_margin, bool p_card_range) override;
+	struct InstanceCullSource {
+		uint32_t offset;
+		uint32_t stride;
+		uint32_t card_offset;
+		float margin;
+	};
+	bool multimesh_prepare_cull_source(RID p_multimesh, RID p_pool, uint32_t p_generation, uint32_t p_capacity, uint32_t &r_offset, InstanceCullSource &r_source);
 	virtual void _multimesh_set_visible_instances(RID p_multimesh, int p_visible) override;
 	virtual int _multimesh_get_visible_instances(RID p_multimesh) const override;
 

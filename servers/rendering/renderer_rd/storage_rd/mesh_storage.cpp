@@ -1868,6 +1868,8 @@ void MeshStorage::_multimesh_allocate_data(RID p_multimesh, int p_instances, RSE
 	multimesh->instances = p_instances;
 	multimesh->xform_format = p_transform_format;
 	multimesh->uses_colors = p_use_colors;
+	multimesh->cull_copy = RID();
+	multimesh->cull_instances = false;
 	multimesh->color_offset_cache = p_transform_format == RSE::MULTIMESH_TRANSFORM_2D ? 8 : 12;
 	multimesh->uses_custom_data = p_use_custom_data;
 	multimesh->custom_data_offset_cache = multimesh->color_offset_cache + (p_use_colors ? 4 : 0);
@@ -2072,6 +2074,7 @@ bool MeshStorage::_multimesh_uses_motion_vectors(MultiMesh *multimesh) {
 }
 
 void MeshStorage::_multimesh_mark_dirty(MultiMesh *multimesh, int p_index, bool p_aabb) {
+	multimesh->cull_copy = RID();
 	uint32_t region_index = p_index / MULTIMESH_DIRTY_REGION_SIZE;
 #ifdef DEBUG_ENABLED
 	uint32_t data_cache_dirty_region_count = Math::division_round_up(multimesh->instances, MULTIMESH_DIRTY_REGION_SIZE);
@@ -2415,6 +2418,7 @@ void MeshStorage::_multimesh_set_buffer(RID p_multimesh, const Vector<float> &p_
 	ERR_FAIL_NULL(multimesh);
 	ERR_FAIL_COND(p_buffer.size() != (multimesh->instances * (int)multimesh->stride_cache));
 
+	multimesh->cull_copy = RID();
 	bool used_motion_vectors = multimesh->motion_vectors_enabled;
 	bool uses_motion_vectors = (RSG::viewport->get_num_viewports_with_motion_vectors() > 0) || (RendererCompositorStorage::get_singleton()->get_num_compositor_effects_with_motion_vectors() > 0);
 	if (uses_motion_vectors) {
@@ -2489,6 +2493,45 @@ Vector<float> MeshStorage::_multimesh_get_buffer(RID p_multimesh) const {
 		}
 		return ret;
 	}
+}
+
+void MeshStorage::multimesh_set_instance_culling(RID p_multimesh, bool p_enabled, float p_margin, bool p_card_range) {
+	MultiMesh *multimesh = multimesh_owner.get_or_null(p_multimesh);
+	ERR_FAIL_NULL(multimesh);
+	ERR_FAIL_COND(p_margin < 0.0f || !Math::is_finite(p_margin));
+	ERR_FAIL_COND(p_enabled && (multimesh->indirect || multimesh->xform_format != RSE::MULTIMESH_TRANSFORM_3D || (p_card_range && !multimesh->uses_custom_data)));
+	multimesh->cull_instances = p_enabled;
+	multimesh->cull_margin = p_margin;
+	multimesh->cull_card_range = p_card_range;
+	multimesh->cull_copy = RID();
+}
+
+bool MeshStorage::multimesh_prepare_cull_source(RID p_multimesh, RID p_pool, uint32_t p_generation, uint32_t p_capacity, uint32_t &r_offset, InstanceCullSource &r_source) {
+	MultiMesh *mm = multimesh_owner.get_or_null(p_multimesh);
+	if (!mm->cull_instances || !mm->buffer_set || _multimesh_uses_motion_vectors(mm)) {
+		return false;
+	}
+	// Pack each static source once. Transform writes invalidate its copy, while
+	// mesh changes (e.g. a new season) keep the same transforms.
+	if (mm->cull_copy != p_pool || mm->cull_generation != p_generation) {
+		const uint64_t bytes = uint64_t(mm->instances) * mm->stride_cache * sizeof(float);
+		if (bytes > p_capacity - r_offset) {
+			return false;
+		}
+		const uint32_t first = mm->motion_vectors_current_offset * mm->stride_cache * sizeof(float);
+		if (RD::get_singleton()->buffer_copy(mm->buffer, p_pool, first, r_offset, bytes) != OK) {
+			return false;
+		}
+		mm->cull_copy = p_pool;
+		mm->cull_generation = p_generation;
+		mm->cull_offset = r_offset;
+		r_offset += bytes;
+	}
+	r_source.offset = mm->cull_offset / 16;
+	r_source.stride = mm->stride_cache / 4;
+	r_source.card_offset = mm->cull_card_range ? mm->custom_data_offset_cache / 4 : 0;
+	r_source.margin = mm->cull_margin;
+	return true;
 }
 
 void MeshStorage::_multimesh_set_visible_instances(RID p_multimesh, int p_visible) {
