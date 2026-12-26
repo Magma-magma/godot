@@ -2629,7 +2629,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	bool depth_pre_pass = (force_depth_pre_pass || scene_shader.depth_prepass_enabled) && depth_framebuffer.is_valid();
 	instance_cull.camera.clear();
 	const bool has_cull_sources = RendererRD::MeshStorage::get_singleton()->has_cull_multimeshes();
-	if (instance_cull.enabled && has_cull_sources && !is_reflection_probe && !opt_hiz_occlusion && (!depth_pre_pass || depth_pass_mode != PASS_MODE_DEPTH)) {
+	if (instance_cull.enabled && has_cull_sources && !is_reflection_probe && (!depth_pre_pass || depth_pass_mode != PASS_MODE_DEPTH)) {
 		_queue_instance_culling(p_render_data, screen_size, 0, render_list[RENDER_LIST_OPAQUE].elements.size());
 		_dispatch_instance_culling(instance_cull.camera, false);
 	}
@@ -2732,6 +2732,11 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 						return;
 					}
 					if (surf->owner->base_flags & INSTANCE_DATA_FLAG_MULTIMESH_INDIRECT) {
+						return;
+					}
+					// Compacted instances already draw in phase 1 with their own commands.
+					// Never schedule them again in the Hi-Z disocclusion pass.
+					if (!instance_cull.camera.jobs.is_empty() && (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_CULL_MULTIMESH) && surf->instance_cull_job != UINT32_MAX) {
 						return;
 					}
 					const SceneShaderForwardClustered::ShaderData *shader = (depth_pass_mode == PASS_MODE_DEPTH) ? surf->shader_shadow : surf->shader;
@@ -3847,7 +3852,7 @@ void RenderForwardClustered::_render_shadow_append(RID p_framebuffer, const Page
 	uint32_t render_list_size = render_list[RENDER_LIST_SECONDARY].elements.size() - render_list_from;
 	render_list[RENDER_LIST_SECONDARY].sort_by_key_range(render_list_from, render_list_size);
 	_fill_instance_data(RENDER_LIST_SECONDARY, p_render_info ? p_render_info->info[RSE::VIEWPORT_RENDER_INFO_TYPE_SHADOW] : (int *)nullptr, render_list_from, render_list_size, false);
-	if (instance_cull.enabled && instance_cull.use_shadows && !opt_hiz_occlusion && !p_use_dp && p_projection.is_orthogonal() && RendererRD::MeshStorage::get_singleton()->has_cull_multimeshes()) {
+	if (instance_cull.enabled && instance_cull.use_shadows && !p_use_dp && p_projection.is_orthogonal() && RendererRD::MeshStorage::get_singleton()->has_cull_multimeshes()) {
 		_queue_instance_culling(&render_data, viewport_size, render_list_from, render_list_size, p_far_shadow_pass, p_use_pancake);
 	}
 
