@@ -44,7 +44,7 @@ private:
 
 public:
 	enum ShaderGroup {
-		SHADER_GROUP_BASE, // Always compiled at the beginning.
+		SHADER_GROUP_BASE, // Variant zero provides the material uniform set layout.
 		SHADER_GROUP_MOTION,
 		SHADER_GROUP_MULTIVIEW,
 		SHADER_GROUP_ADVANCED_MULTIVIEW,
@@ -53,6 +53,9 @@ public:
 		SHADER_GROUP_VOXEL_GI,
 		SHADER_GROUP_MATERIAL,
 		SHADER_GROUP_SDF,
+		SHADER_GROUP_DEPTH,
+		SHADER_GROUP_NORMAL_ROUGHNESS,
+		SHADER_GROUP_COLOR,
 	};
 
 	// Not an enum because these values are constants that are processed as numbers

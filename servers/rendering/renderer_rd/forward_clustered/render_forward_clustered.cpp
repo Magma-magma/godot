@@ -2384,8 +2384,6 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		screen_size = rb->get_internal_size();
 
 		if (p_render_data->scene_data->calculate_motion_vectors) {
-			scene_shader.shader.enable_group(SceneShaderForwardClustered::SHADER_GROUP_MOTION);
-
 			// Indicate pipelines for motion vectors are required.
 			global_pipeline_data_required.use_motion_vectors = true;
 		}
@@ -2528,7 +2526,6 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	}
 
 	if (using_voxelgi) {
-		scene_shader.shader.enable_group(SceneShaderForwardClustered::SHADER_GROUP_VOXEL_GI);
 		global_pipeline_data_required.use_voxelgi = true;
 	}
 
@@ -5966,8 +5963,41 @@ void RenderForwardClustered::_update_dirty_geometry_instances() {
 	_update_dirty_geometry_pipelines();
 }
 
+void RenderForwardClustered::_precompile_surface_shaders(const SceneShaderForwardClustered::ShaderData *p_shader, const SceneShaderForwardClustered::ShaderData *p_shadow, bool p_uses_depth) {
+	scene_shader.shader.version_precompile_group(p_shader->version, SceneShaderForwardClustered::SHADER_GROUP_COLOR);
+	if (!p_uses_depth) {
+		return;
+	}
+
+	// Regular depth and dual-paraboloid passes can use a shared shadow material.
+	// The other prepasses require the surface's own outputs.
+	scene_shader.shader.version_precompile_group(p_shadow->version, SceneShaderForwardClustered::SHADER_GROUP_DEPTH);
+	if (global_pipeline_data_required.use_normal_and_roughness) {
+		scene_shader.shader.version_precompile_group(p_shader->version, SceneShaderForwardClustered::SHADER_GROUP_NORMAL_ROUGHNESS);
+	}
+	if (global_pipeline_data_required.use_motion_vectors) {
+		scene_shader.shader.version_precompile_group(p_shader->version, SceneShaderForwardClustered::SHADER_GROUP_MOTION);
+	}
+	if (global_pipeline_data_required.use_voxelgi) {
+		scene_shader.shader.version_precompile_group(p_shader->version, SceneShaderForwardClustered::SHADER_GROUP_VOXEL_GI);
+	}
+}
+
 void RenderForwardClustered::_update_dirty_geometry_pipelines() {
-	if (global_pipeline_data_required.key != global_pipeline_data_compiled.key) {
+	const bool features_changed = global_pipeline_data_required.key != global_pipeline_data_compiled.key;
+	if (!features_changed && !geometry_surface_compilation_dirty_list.first()) {
+		return;
+	}
+
+	// Queue the whole batch before the first vertex mask lookup waits for a shader.
+	for (GeometryInstanceSurfaceDataCache &surface_cache : geometry_surface_compilation_dirty_list) {
+		_precompile_surface_shaders(surface_cache.shader, surface_cache.shader_shadow, surface_cache.flags & GeometryInstanceSurfaceDataCache::FLAG_PASS_DEPTH);
+	}
+
+	if (features_changed) {
+		for (GeometryInstanceSurfaceDataCache &surface_cache : geometry_surface_compiled_list) {
+			_precompile_surface_shaders(surface_cache.shader, surface_cache.shader_shadow, surface_cache.flags & GeometryInstanceSurfaceDataCache::FLAG_PASS_DEPTH);
+		}
 		// New surfaces will use the updated settings in the loop below.
 		for (GeometryInstanceSurfaceDataCache &surface_cache : geometry_surface_compiled_list) {
 			_mesh_generate_all_pipelines_for_surface_cache(&surface_cache, global_pipeline_data_required);
@@ -6136,6 +6166,7 @@ void RenderForwardClustered::mesh_generate_pipelines(RID p_mesh, bool p_backgrou
 		surface.uses_transparent = material->shader_data->uses_alpha_pass();
 		surface.uses_depth = surface.uses_opaque || (surface.uses_transparent && material->shader_data->uses_depth_in_alpha_pass());
 		surface.can_use_lightmap = mesh_storage->mesh_surface_get_format(mesh_surface) & RSE::ARRAY_FORMAT_TEX_UV2;
+		_precompile_surface_shaders(surface.shader, surface.shader_shadow, surface.uses_depth);
 		_mesh_compile_pipelines_for_surface(surface, global_pipeline_data_required, RSE::PIPELINE_SOURCE_MESH, &pipeline_pairs);
 	}
 
@@ -6158,6 +6189,9 @@ void RenderForwardClustered::enable_features(BitField<FeatureBits> p_feature_bit
 
 	if (p_feature_bits.has_flag(FEATURE_ADVANCED_BIT)) {
 		// The export baker needs every group for the requested view configuration.
+		scene_shader.shader.enable_group(SceneShaderForwardClustered::SHADER_GROUP_COLOR);
+		scene_shader.shader.enable_group(SceneShaderForwardClustered::SHADER_GROUP_DEPTH);
+		scene_shader.shader.enable_group(SceneShaderForwardClustered::SHADER_GROUP_NORMAL_ROUGHNESS);
 		scene_shader.shader.enable_group(SceneShaderForwardClustered::SHADER_GROUP_MOTION);
 		scene_shader.shader.enable_group(SceneShaderForwardClustered::SHADER_GROUP_SPECULAR);
 		scene_shader.shader.enable_group(SceneShaderForwardClustered::SHADER_GROUP_LIGHTMAP);
