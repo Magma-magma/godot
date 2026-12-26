@@ -43,6 +43,7 @@
 #include "servers/rendering/rendering_device.h"
 #include "servers/rendering/rendering_server_default.h"
 #include "servers/rendering/storage/ltc_lut.gen.h"
+#include "servers/rendering/storage/specular_occlusion_lut.h"
 
 #include "modules/modules_enabled.gen.h"
 
@@ -1758,7 +1759,7 @@ void RenderForwardClustered::_process_ssr(Ref<RenderSceneBuffersRD> p_render_buf
 	ss_effects->screen_space_reflection(p_render_buffers, rb_data->ss_effects_data.ssr, p_normal_slices, environment_get_ssr_max_steps(p_environment), environment_get_ssr_fade_in(p_environment), environment_get_ssr_fade_out(p_environment), environment_get_ssr_depth_tolerance(p_environment), p_projections, reprojections, p_eye_offsets, *copy_effects);
 }
 
-void RenderForwardClustered::_process_sscs(Ref<RenderSceneBuffersRD> p_render_buffers, const Projection *p_projections, const Transform3D &p_transform, const LocalVector<int> &p_contact_shadows, const RenderShadowData *p_render_shadows, const float p_taa_frame_count) {
+void RenderForwardClustered::_process_sscs(Ref<RenderSceneBuffersRD> p_render_buffers, const Projection *p_projections, const Transform3D &p_transform, const LocalVector<int> &p_contact_shadows, const LocalVector<RID> &p_positional_contact_shadows, const RenderShadowData *p_render_shadows, const float p_taa_frame_count) {
 	ERR_FAIL_NULL(ss_effects);
 	ERR_FAIL_COND(p_render_buffers.is_null());
 
@@ -1775,7 +1776,7 @@ void RenderForwardClustered::_process_sscs(Ref<RenderSceneBuffersRD> p_render_bu
 
 	Transform3D inverse_transform = p_transform.affine_inverse();
 
-	ss_effects->sscs_allocate_buffers(p_render_buffers, rb_data->ss_effects_data.sscs, p_contact_shadows.size());
+	ss_effects->sscs_allocate_buffers(p_render_buffers, rb_data->ss_effects_data.sscs, p_contact_shadows.size() + p_positional_contact_shadows.size());
 
 	for (uint32_t i = 0; i < p_contact_shadows.size(); i++) {
 		RID light_instance = p_render_shadows[p_contact_shadows[i]].light;
@@ -1789,7 +1790,21 @@ void RenderForwardClustered::_process_sscs(Ref<RenderSceneBuffersRD> p_render_bu
 
 		float blur = light_storage->light_get_param(base, RSE::LIGHT_PARAM_CONTACT_SHADOW_BLUR);
 
-		ss_effects->screen_space_contact_shadows(p_render_buffers, rb_data->ss_effects_data.sscs, settings, p_projections, light_direction, i, blur, p_taa_frame_count);
+		ss_effects->screen_space_contact_shadows(p_render_buffers, rb_data->ss_effects_data.sscs, settings, p_projections, Vector4(light_direction.x, light_direction.y, light_direction.z, 0.0), 0.0, i, blur, p_taa_frame_count);
+	}
+
+	// Omni, spot and area lights: the same pass, with rays converging on the
+	// light's position. Layers follow the directional ones.
+	for (uint32_t i = 0; i < p_positional_contact_shadows.size(); i++) {
+		RID light_instance = p_positional_contact_shadows[i];
+		RID base = light_storage->light_instance_get_base_light(light_instance);
+		Vector3 position = inverse_transform.xform(light_storage->light_instance_get_base_transform(light_instance).origin);
+		float blur = light_storage->light_get_param(base, RSE::LIGHT_PARAM_CONTACT_SHADOW_BLUR);
+		float range = light_storage->light_get_param(base, RSE::LIGHT_PARAM_RANGE);
+		if (light_storage->light_get_type(base) == RSE::LIGHT_AREA) {
+			range += light_storage->light_area_get_size(base).length() * 0.5;
+		}
+		ss_effects->screen_space_contact_shadows(p_render_buffers, rb_data->ss_effects_data.sscs, settings, p_projections, Vector4(position.x, position.y, position.z, 1.0), range, p_contact_shadows.size() + i, blur, p_taa_frame_count);
 	}
 }
 
@@ -1852,6 +1867,37 @@ void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, boo
 				p_render_data->cube_shadows.push_back(i);
 			} else {
 				p_render_data->shadows.push_back(i);
+			}
+		}
+
+		// Positional contact shadows: shadowed omni, spot and area lights that
+		// allow them, the MAX_POSITIONAL_CONTACT_SHADOWS nearest to the camera
+		// (distance to the light's range), one screen-space pass each.
+		light_storage->contact_shadows_begin();
+		p_render_data->positional_contact_shadows.clear();
+		if (p_use_sscs && rb_data.is_valid() && ss_effects && p_render_data->lights) {
+			constexpr uint32_t MAX_POSITIONAL_CONTACT_SHADOWS = 8;
+			struct Candidate {
+				RID instance;
+				float reach;
+				bool operator<(const Candidate &p_other) const { return reach < p_other.reach; }
+			};
+			LocalVector<Candidate> candidates;
+			const Vector3 camera_position = p_render_data->scene_data->cam_transform.origin;
+			for (uint64_t k = 0; k < p_render_data->lights->size(); k++) {
+				RID li = (*p_render_data->lights)[k];
+				RID base = light_storage->light_instance_get_base_light(li);
+				if (light_storage->light_get_type(base) == RSE::LIGHT_DIRECTIONAL || !light_storage->light_has_shadow(base) || !light_storage->light_get_allow_contact_shadows(base)) {
+					continue;
+				}
+				float distance = light_storage->light_instance_get_base_transform(li).origin.distance_to(camera_position);
+				candidates.push_back({ li, distance - light_storage->light_get_param(base, RSE::LIGHT_PARAM_RANGE) });
+			}
+			candidates.sort();
+			const uint32_t count = MIN(candidates.size(), MAX_POSITIONAL_CONTACT_SHADOWS);
+			for (uint32_t i = 0; i < count; i++) {
+				p_render_data->positional_contact_shadows.push_back(candidates[i].instance);
+				light_storage->light_instance_set_contact_shadow_layer(candidates[i].instance, p_render_data->contact_shadows.size() + i);
 			}
 		}
 
@@ -2072,7 +2118,7 @@ void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, boo
 		}
 
 		if (p_use_sscs) {
-			_process_sscs(rb, p_render_data->scene_data->view_projection, p_render_data->scene_data->cam_transform, p_render_data->contact_shadows, p_render_data->render_shadows, p_render_data->scene_data->taa_frame_count);
+			_process_sscs(rb, p_render_data->scene_data->view_projection, p_render_data->scene_data->cam_transform, p_render_data->contact_shadows, p_render_data->positional_contact_shadows, p_render_data->render_shadows, p_render_data->scene_data->taa_frame_count);
 		}
 
 		if (p_use_ssr) {
@@ -4471,6 +4517,28 @@ void RenderForwardClustered::_update_render_base_uniform_set() {
 			uniforms.push_back(u);
 		}
 
+		{
+			if (specular_occlusion_lut.is_null()) {
+				RD::TextureFormat tf;
+				tf.texture_type = RD::TEXTURE_TYPE_3D;
+				tf.format = RD::DATA_FORMAT_R8_UNORM;
+				tf.width = SPECULAR_OCCLUSION_LUT_SIZE;
+				tf.height = SPECULAR_OCCLUSION_LUT_SIZE;
+				tf.depth = SPECULAR_OCCLUSION_LUT_SIZE;
+				tf.usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT;
+				Vector<uint8_t> data;
+				data.resize(sizeof(SPECULAR_OCCLUSION_LUT));
+				memcpy(data.ptrw(), SPECULAR_OCCLUSION_LUT, sizeof(SPECULAR_OCCLUSION_LUT));
+				specular_occlusion_lut = RD::get_singleton()->texture_create(tf, RD::TextureView(), { data });
+				RD::get_singleton()->set_resource_name(specular_occlusion_lut, "Specular occlusion LUT");
+			}
+			RD::Uniform u;
+			u.binding = 21;
+			u.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
+			u.append_id(specular_occlusion_lut);
+			uniforms.push_back(u);
+		}
+
 		render_base_uniform_set = RD::get_singleton()->uniform_set_create(uniforms, scene_shader.default_shader_rd, SCENE_UNIFORM_SET);
 	}
 }
@@ -6651,6 +6719,9 @@ RenderForwardClustered::~RenderForwardClustered() {
 	}
 	if (ltc.lut2_texture.is_valid()) {
 		RS::get_singleton()->free_rid(ltc.lut2_texture);
+	}
+	if (specular_occlusion_lut.is_valid()) {
+		RD::get_singleton()->free_rid(specular_occlusion_lut);
 	}
 
 	{

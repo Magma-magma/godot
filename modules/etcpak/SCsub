@@ -24,6 +24,9 @@ env_etcpak.Prepend(CPPPATH=[thirdparty_dir])
 
 env_thirdparty = env_etcpak.Clone()
 env_thirdparty.disable_warnings()
+if env["use_avx2"] and env["arch"] == "x86_64" and env.msvc and not env["use_llvm"]:
+    # MSVC /arch:AVX2 defines __AVX2__ without __SSE4_1__, which etcpak's AVX2 code requires for g_table128_SIMD.
+    env_thirdparty.Append(CPPDEFINES=["__SSE4_1__"])
 env_thirdparty.add_source_files(thirdparty_obj, thirdparty_sources)
 env.modules_sources += thirdparty_obj
 

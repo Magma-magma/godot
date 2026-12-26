@@ -1052,6 +1052,21 @@ layout(location = 2) out vec2 motion_vector;
 
 #include "../scene_forward_gi_inc.glsl"
 #define CLUSTERED_AREA_LIGHTS
+// Contact shadow of a positional light from its screen-space layer.
+#define USE_POSITIONAL_CONTACT_SHADOWS
+half positional_contact_shadow(uint p_index, vec2 p_screen_uv, float p_opacity) {
+	if (p_index == 0xFFFFFFFFu || !bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_USE_SSCS)) {
+		return half(1.0);
+	}
+#ifdef USE_MULTIVIEW
+	float layer = float(p_index * 2u + uint(ViewIndex));
+#else
+	float layer = float(p_index);
+#endif
+	float shadow = textureLod(sampler2DArray(sscs_buffer, SAMPLER_LINEAR_CLAMP), vec3(p_screen_uv, layer), 0.0).r;
+	return half(mix(1.0, shadow, p_opacity));
+}
+
 #include "../scene_forward_lights_inc.glsl"
 
 #endif //!defined(MODE_RENDER_DEPTH) && !defined(MODE_UNSHADED)
@@ -2288,13 +2303,14 @@ void fragment_shader(in SceneData scene_data) {
 		float specular_occlusion = area / (M_TAU * (1.0 - cos_a_s));
 		indirect_specular_light *= specular_occlusion;
 #else // BENT_NORMAL_MAP_USED
-		float specular_occlusion = (ambient_light.r * 0.3 + ambient_light.g * 0.59 + ambient_light.b * 0.11) * 2.0; // Luminance of ambient light.
-		specular_occlusion = min(specular_occlusion * 4.0, 1.0); // This multiplication preserves speculars on bright areas.
-
-		float reflective_f = (1.0 - roughness) * metallic;
-		// 10.0 is a magic number, it gives the intended effect in most scenarios.
-		// Low enough for occlusion, high enough for reaction to lights and shadows.
-		specular_occlusion = max(min(reflective_f * specular_occlusion * 10.0, 1.0), specular_occlusion);
+		// Fraction of the GGX lobe's reflected light that a cone of visibility
+		// around the normal lets through, with ao = sin^2 of the cone's
+		// half-angle (the visibility model of Jimenez et al. 2016). The table
+		// holds the exact integral over N.V, roughness and the cone's cosine
+		// (specular_occlusion_lut.h); texel centres sit at 0 and 1.
+		vec3 so_coord = vec3(clamp(dot(normal, view), 0.0, 1.0), roughness, sqrt(clamp(1.0 - ao, 0.0, 1.0)));
+		so_coord = so_coord * (31.0 / 32.0) + (0.5 / 32.0);
+		float specular_occlusion = textureLod(sampler3D(specular_occlusion_lut, SAMPLER_LINEAR_CLAMP), so_coord, 0.0).r;
 		indirect_specular_light *= specular_occlusion;
 #endif // BENT_NORMAL_MAP_USED
 #endif // SPECULAR_OCCLUSION_DISABLED
@@ -2584,6 +2600,8 @@ void fragment_shader(in SceneData scene_data) {
 						vec4 pssm_coord;
 						float blur_factor;
 						bool far_cascade = false;
+						vec3 rp_plane = vec3(0.0);
+						bool rp_on = bool(scene_data.flags & SCENE_DATA_FLAGS_RECEIVER_PLANE_BIAS);
 
 						if (depth_z < directional_lights.data[i].shadow_split_offsets.x) {
 							vec4 v = vec4(vertex, 1.0);
@@ -2591,6 +2609,9 @@ void fragment_shader(in SceneData scene_data) {
 							BIAS_FUNC(v, 0)
 
 							pssm_coord = (directional_lights.data[i].shadow_matrix1 * v);
+							if (rp_on) {
+								rp_plane = directional_receiver_plane(directional_lights.data[i].shadow_matrix1, vertex_ddx, vertex_ddy, scene_data.directional_shadow_pixel_size, light_dir);
+							}
 							blur_factor = 1.0;
 						} else if (depth_z < directional_lights.data[i].shadow_split_offsets.y) {
 							vec4 v = vec4(vertex, 1.0);
@@ -2598,6 +2619,9 @@ void fragment_shader(in SceneData scene_data) {
 							BIAS_FUNC(v, 1)
 
 							pssm_coord = (directional_lights.data[i].shadow_matrix2 * v);
+							if (rp_on) {
+								rp_plane = directional_receiver_plane(directional_lights.data[i].shadow_matrix2, vertex_ddx, vertex_ddy, scene_data.directional_shadow_pixel_size, light_dir);
+							}
 							// Adjust shadow blur with reference to the first split to reduce discrepancy between shadow splits.
 							blur_factor = directional_lights.data[i].shadow_split_offsets.x / directional_lights.data[i].shadow_split_offsets.y;
 						} else if (depth_z < directional_lights.data[i].shadow_split_offsets.z) {
@@ -2606,6 +2630,9 @@ void fragment_shader(in SceneData scene_data) {
 							BIAS_FUNC(v, 2)
 
 							pssm_coord = (directional_lights.data[i].shadow_matrix3 * v);
+							if (rp_on && !sc_use_tiered_shadow_filter()) {
+								rp_plane = directional_receiver_plane(directional_lights.data[i].shadow_matrix3, vertex_ddx, vertex_ddy, scene_data.directional_shadow_pixel_size, light_dir);
+							}
 							// Adjust shadow blur with reference to the first split to reduce discrepancy between shadow splits.
 							blur_factor = directional_lights.data[i].shadow_split_offsets.x / directional_lights.data[i].shadow_split_offsets.z;
 							far_cascade = true;
@@ -2615,6 +2642,9 @@ void fragment_shader(in SceneData scene_data) {
 							BIAS_FUNC(v, 3)
 
 							pssm_coord = (directional_lights.data[i].shadow_matrix4 * v);
+							if (rp_on && !sc_use_tiered_shadow_filter()) {
+								rp_plane = directional_receiver_plane(directional_lights.data[i].shadow_matrix4, vertex_ddx, vertex_ddy, scene_data.directional_shadow_pixel_size, light_dir);
+							}
 							// Adjust shadow blur with reference to the first split to reduce discrepancy between shadow splits.
 							blur_factor = directional_lights.data[i].shadow_split_offsets.x / directional_lights.data[i].shadow_split_offsets.w;
 							far_cascade = true;
@@ -2624,6 +2654,8 @@ void fragment_shader(in SceneData scene_data) {
 
 						if (sc_use_tiered_shadow_filter() && far_cascade) {
 							shadow = textureProj(sampler2DShadow(directional_shadow_atlas, shadow_sampler), vec4(pssm_coord.xy, pssm_coord.z, 1.0));
+						} else if (rp_on) {
+							shadow = sample_directional_pcf_shadow_rp(directional_shadow_atlas, scene_data.directional_shadow_pixel_size * directional_lights.data[i].soft_shadow_scale * (blur_factor + (1.0 - blur_factor) * float(directional_lights.data[i].blend_splits)), pssm_coord, scene_data.taa_frame_count, rp_plane);
 						} else {
 							shadow = sample_directional_pcf_shadow(directional_shadow_atlas, scene_data.directional_shadow_pixel_size * directional_lights.data[i].soft_shadow_scale * (blur_factor + (1.0 - blur_factor) * float(directional_lights.data[i].blend_splits)), pssm_coord, scene_data.taa_frame_count);
 						}
@@ -2632,6 +2664,7 @@ void fragment_shader(in SceneData scene_data) {
 							float pssm_blend = 0.0;
 							float blur_factor2 = 1.0;
 							bool far_cascade2 = false;
+							vec3 rp_plane2 = vec3(0.0);
 
 							if (depth_z < directional_lights.data[i].shadow_split_offsets.x) {
 								pssm_blend = smoothstep(directional_lights.data[i].shadow_split_offsets.x - directional_lights.data[i].shadow_split_offsets.x * 0.1, directional_lights.data[i].shadow_split_offsets.x, depth_z);
@@ -2639,6 +2672,9 @@ void fragment_shader(in SceneData scene_data) {
 									vec4 v = vec4(vertex, 1.0);
 									BIAS_FUNC(v, 1)
 									pssm_coord = (directional_lights.data[i].shadow_matrix2 * v);
+									if (rp_on) {
+										rp_plane2 = directional_receiver_plane(directional_lights.data[i].shadow_matrix2, vertex_ddx, vertex_ddy, scene_data.directional_shadow_pixel_size, light_dir);
+									}
 									// Adjust shadow blur with reference to the first split to reduce discrepancy between shadow splits.
 									blur_factor2 = directional_lights.data[i].shadow_split_offsets.x / directional_lights.data[i].shadow_split_offsets.y;
 								}
@@ -2648,6 +2684,9 @@ void fragment_shader(in SceneData scene_data) {
 									vec4 v = vec4(vertex, 1.0);
 									BIAS_FUNC(v, 2)
 									pssm_coord = (directional_lights.data[i].shadow_matrix3 * v);
+									if (rp_on && !sc_use_tiered_shadow_filter()) {
+										rp_plane2 = directional_receiver_plane(directional_lights.data[i].shadow_matrix3, vertex_ddx, vertex_ddy, scene_data.directional_shadow_pixel_size, light_dir);
+									}
 									// Adjust shadow blur with reference to the first split to reduce discrepancy between shadow splits.
 									blur_factor2 = directional_lights.data[i].shadow_split_offsets.x / directional_lights.data[i].shadow_split_offsets.z;
 									far_cascade2 = true;
@@ -2658,6 +2697,9 @@ void fragment_shader(in SceneData scene_data) {
 									vec4 v = vec4(vertex, 1.0);
 									BIAS_FUNC(v, 3)
 									pssm_coord = (directional_lights.data[i].shadow_matrix4 * v);
+									if (rp_on && !sc_use_tiered_shadow_filter()) {
+										rp_plane2 = directional_receiver_plane(directional_lights.data[i].shadow_matrix4, vertex_ddx, vertex_ddy, scene_data.directional_shadow_pixel_size, light_dir);
+									}
 									// Adjust shadow blur with reference to the first split to reduce discrepancy between shadow splits.
 									blur_factor2 = directional_lights.data[i].shadow_split_offsets.x / directional_lights.data[i].shadow_split_offsets.w;
 									far_cascade2 = true;
@@ -2670,6 +2712,8 @@ void fragment_shader(in SceneData scene_data) {
 								float shadow2;
 								if (sc_use_tiered_shadow_filter() && far_cascade2) {
 									shadow2 = textureProj(sampler2DShadow(directional_shadow_atlas, shadow_sampler), vec4(pssm_coord.xy, pssm_coord.z, 1.0));
+								} else if (rp_on) {
+									shadow2 = sample_directional_pcf_shadow_rp(directional_shadow_atlas, scene_data.directional_shadow_pixel_size * directional_lights.data[i].soft_shadow_scale * (blur_factor2 + (1.0 - blur_factor2) * float(directional_lights.data[i].blend_splits)), pssm_coord, scene_data.taa_frame_count, rp_plane2);
 								} else {
 									shadow2 = sample_directional_pcf_shadow(directional_shadow_atlas, scene_data.directional_shadow_pixel_size * directional_lights.data[i].soft_shadow_scale * (blur_factor2 + (1.0 - blur_factor2) * float(directional_lights.data[i].blend_splits)), pssm_coord, scene_data.taa_frame_count);
 								}

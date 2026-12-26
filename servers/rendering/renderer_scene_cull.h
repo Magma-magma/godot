@@ -31,6 +31,10 @@
 #pragma once
 
 #include "core/math/dynamic_bvh.h"
+#if defined(__AVX2__) && !defined(REAL_T_IS_DOUBLE) && (defined(__FMA__) || defined(_MSC_VER))
+#include <immintrin.h>
+#define GODOT_SCENE_CULL_AVX2 1
+#endif
 #include "core/math/transform_interpolator.h"
 #include "core/templates/bin_sorted_array.h"
 #include "core/templates/local_vector.h"
@@ -150,6 +154,12 @@ public:
 		};
 		static constexpr int PLANE_COUNT = 6;
 		BoundPlane planes[PLANE_COUNT];
+#ifdef GODOT_SCENE_CULL_AVX2
+		alignas(32) float simd_nx[8] = {};
+		alignas(32) float simd_ny[8] = {};
+		alignas(32) float simd_nz[8] = {};
+		alignas(32) float simd_neg_d[8] = {};
+#endif
 
 		_ALWAYS_INLINE_ void set_plane(int p_index, const Plane &p_plane) {
 			BoundPlane &p = planes[p_index];
@@ -157,6 +167,12 @@ public:
 			p.x = p_plane.normal.x > 0 ? 0 : 3;
 			p.y = p_plane.normal.y > 0 ? 1 : 4;
 			p.z = p_plane.normal.z > 0 ? 2 : 5;
+#ifdef GODOT_SCENE_CULL_AVX2
+			simd_nx[p_index] = p_plane.normal.x;
+			simd_ny[p_index] = p_plane.normal.y;
+			simd_nz[p_index] = p_plane.normal.z;
+			simd_neg_d[p_index] = -p_plane.d;
+#endif
 		}
 	};
 
@@ -176,7 +192,7 @@ public:
 			bounds[4] = p_aabb.position.y + p_aabb.size.y;
 			bounds[5] = p_aabb.position.z + p_aabb.size.z;
 		}
-		_ALWAYS_INLINE_ bool in_frustum(const Frustum &p_frustum) const {
+		_ALWAYS_INLINE_ bool in_frustum_scalar(const Frustum &p_frustum) const {
 			// This is not a full SAT check and the possibility of false positives exist,
 			// but the tradeoff vs performance is still very good.
 
@@ -188,6 +204,36 @@ public:
 			}
 
 			return true;
+		}
+#ifdef GODOT_SCENE_CULL_AVX2
+		_ALWAYS_INLINE_ bool in_frustum_avx2(const Frustum &p_frustum) const {
+			const __m256 zero = _mm256_setzero_ps();
+			const __m256 min_x = _mm256_set1_ps(bounds[0]);
+			const __m256 min_y = _mm256_set1_ps(bounds[1]);
+			const __m256 min_z = _mm256_set1_ps(bounds[2]);
+			const __m256 max_x = _mm256_set1_ps(bounds[3]);
+			const __m256 max_y = _mm256_set1_ps(bounds[4]);
+			const __m256 max_z = _mm256_set1_ps(bounds[5]);
+
+			const __m256 nx = _mm256_loadu_ps(p_frustum.simd_nx);
+			const __m256 ny = _mm256_loadu_ps(p_frustum.simd_ny);
+			const __m256 nz = _mm256_loadu_ps(p_frustum.simd_nz);
+			const __m256 neg_d = _mm256_loadu_ps(p_frustum.simd_neg_d);
+
+			const __m256 px = _mm256_blendv_ps(max_x, min_x, _mm256_cmp_ps(nx, zero, _CMP_GT_OQ));
+			const __m256 py = _mm256_blendv_ps(max_y, min_y, _mm256_cmp_ps(ny, zero, _CMP_GT_OQ));
+			const __m256 pz = _mm256_blendv_ps(max_z, min_z, _mm256_cmp_ps(nz, zero, _CMP_GT_OQ));
+			const __m256 distance = _mm256_fmadd_ps(nz, pz, _mm256_fmadd_ps(ny, py, _mm256_fmadd_ps(nx, px, neg_d)));
+
+			return (_mm256_movemask_ps(_mm256_cmp_ps(distance, zero, _CMP_GE_OQ)) & 0x3F) == 0;
+		}
+#endif
+		_ALWAYS_INLINE_ bool in_frustum(const Frustum &p_frustum) const {
+#ifdef GODOT_SCENE_CULL_AVX2
+			return in_frustum_avx2(p_frustum);
+#else
+			return in_frustum_scalar(p_frustum);
+#endif
 		}
 		_ALWAYS_INLINE_ bool in_aabb(const AABB &p_aabb) const {
 			Vector3 end = p_aabb.position + p_aabb.size;
