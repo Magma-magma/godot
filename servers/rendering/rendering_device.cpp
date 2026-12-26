@@ -5837,7 +5837,7 @@ void RenderingDevice::_update_list_bindings(ListBindings &r_state, const Pipelin
 	if (p_pipeline.push_constant_size != r_state.pipeline_push_constant_size) {
 		compatible = 0;
 	} else {
-		switch (driver->api_trait_get(RDD::API_TRAIT_SHADER_CHANGE_INVALIDATION)) {
+		switch (shader_change_invalidation) {
 			case RDD::SHADER_CHANGE_INVALIDATION_ALL_BOUND_UNIFORM_SETS: {
 				compatible = 0;
 			} break;
@@ -5917,17 +5917,29 @@ void RenderingDevice::draw_list_bind_render_pipeline(DrawListID p_list, RID p_re
 
 void RenderingDevice::draw_list_bind_uniform_set(DrawListID p_list, RID p_uniform_set, uint32_t p_index) {
 	ERR_RENDER_THREAD_GUARD();
+	const UniformSet *uniform_set = uniform_set_owner.get_or_null(p_uniform_set);
+	ERR_FAIL_NULL(uniform_set);
+	_draw_list_bind_uniform_set(uniform_set, p_uniform_set, p_index);
+}
 
+bool RenderingDevice::draw_list_bind_uniform_set_if_valid(DrawListID p_list, RID p_uniform_set, uint32_t p_index) {
+	ERR_RENDER_THREAD_GUARD_V(false);
+	const UniformSet *uniform_set = uniform_set_owner.get_or_null(p_uniform_set);
+	if (!uniform_set) {
+		return false;
+	}
+	_draw_list_bind_uniform_set(uniform_set, p_uniform_set, p_index);
+	return true;
+}
+
+void RenderingDevice::_draw_list_bind_uniform_set(const UniformSet *uniform_set, RID p_uniform_set, uint32_t p_index) {
 	ERR_FAIL_INDEX(p_index, MAX_UNIFORM_SETS);
 #ifdef DEBUG_ENABLED
-	ERR_FAIL_COND_MSG(p_index >= driver->limit_get(LIMIT_MAX_BOUND_UNIFORM_SETS),
-			"Attempting to bind a descriptor set (" + itos(p_index) + ") greater than what the hardware supports (" + itos(driver->limit_get(LIMIT_MAX_BOUND_UNIFORM_SETS)) + ").");
+	ERR_FAIL_COND_MSG(p_index >= max_bound_uniform_sets,
+			"Attempting to bind a descriptor set (" + itos(p_index) + ") greater than what the hardware supports (" + itos(max_bound_uniform_sets) + ").");
 #endif
 
 	ERR_FAIL_COND(!draw_list.active);
-
-	const UniformSet *uniform_set = uniform_set_owner.get_or_null(p_uniform_set);
-	ERR_FAIL_NULL(uniform_set);
 
 	draw_list.state.sets[p_index].uniform_set_driver_id = uniform_set->driver_id; // Update set pointer.
 	draw_list.state.bound_sets &= ~(1u << p_index);
@@ -6153,7 +6165,7 @@ bool RenderingDevice::_bind_uniform_sets(ListBindings &state) {
 	}
 #endif
 	// APIs without pipeline barriers need preparation even for retained bindings.
-	if (!driver->api_trait_get(RDD::API_TRAIT_HONORS_PIPELINE_BARRIERS)) {
+	if (!driver_honors_barriers) {
 		for (uint32_t i = 0; i < state.set_count; i++) {
 			if (state.required_sets & (1u << i)) {
 				if constexpr (p_compute) {
@@ -6505,7 +6517,7 @@ void RenderingDevice::raytracing_list_bind_raytracing_pipeline(RaytracingListID 
 		const uint32_t *pformats = pipeline->set_formats.ptr(); // Pipeline set formats.
 
 		uint32_t first_invalid_set = UINT32_MAX; // All valid by default.
-		switch (driver->api_trait_get(RDD::API_TRAIT_SHADER_CHANGE_INVALIDATION)) {
+		switch (shader_change_invalidation) {
 			case RDD::SHADER_CHANGE_INVALIDATION_ALL_BOUND_UNIFORM_SETS: {
 				first_invalid_set = 0;
 			} break;
@@ -6561,8 +6573,8 @@ void RenderingDevice::raytracing_list_bind_uniform_set(RaytracingListID p_list, 
 	ERR_FAIL_COND(!raytracing_list.active);
 
 #ifdef DEBUG_ENABLED
-	ERR_FAIL_COND_MSG(p_index >= driver->limit_get(LIMIT_MAX_BOUND_UNIFORM_SETS) || p_index >= MAX_UNIFORM_SETS,
-			"Attempting to bind a descriptor set (" + itos(p_index) + ") greater than what the hardware supports (" + itos(driver->limit_get(LIMIT_MAX_BOUND_UNIFORM_SETS)) + ").");
+	ERR_FAIL_COND_MSG(p_index >= max_bound_uniform_sets || p_index >= MAX_UNIFORM_SETS,
+			"Attempting to bind a descriptor set (" + itos(p_index) + ") greater than what the hardware supports (" + itos(max_bound_uniform_sets) + ").");
 #endif
 
 	UniformSet *uniform_set = uniform_set_owner.get_or_null(p_uniform_set);
@@ -6655,7 +6667,7 @@ void RenderingDevice::raytracing_list_trace_rays(RaytracingListID p_list, uint32
 #endif
 
 	// Prepare descriptor sets if the API doesn't use pipeline barriers.
-	if (!driver->api_trait_get(RDD::API_TRAIT_HONORS_PIPELINE_BARRIERS)) {
+	if (!driver_honors_barriers) {
 		for (uint32_t i = 0; i < raytracing_list.state.set_count; i++) {
 			if (raytracing_list.state.sets[i].pipeline_expected_format == 0) {
 				// Nothing expected by this pipeline.
@@ -6796,8 +6808,8 @@ void RenderingDevice::compute_list_bind_uniform_set(ComputeListID p_list, RID p_
 
 	ERR_FAIL_INDEX(p_index, MAX_UNIFORM_SETS);
 #ifdef DEBUG_ENABLED
-	ERR_FAIL_COND_MSG(p_index >= driver->limit_get(LIMIT_MAX_BOUND_UNIFORM_SETS),
-			"Attempting to bind a descriptor set (" + itos(p_index) + ") greater than what the hardware supports (" + itos(driver->limit_get(LIMIT_MAX_BOUND_UNIFORM_SETS)) + ").");
+	ERR_FAIL_COND_MSG(p_index >= max_bound_uniform_sets,
+			"Attempting to bind a descriptor set (" + itos(p_index) + ") greater than what the hardware supports (" + itos(max_bound_uniform_sets) + ").");
 #endif
 
 	UniformSet *uniform_set = uniform_set_owner.get_or_null(p_uniform_set);
@@ -8707,6 +8719,11 @@ Error RenderingDevice::initialize(RenderingContextDriver *p_context, DisplayServ
 	device = context->device_get(device_index);
 	err = driver->initialize(device_index, frame_count);
 	ERR_FAIL_COND_V_MSG(err != OK, FAILED, "Failed to initialize driver for device.");
+	driver_honors_barriers = driver->api_trait_get(RDD::API_TRAIT_HONORS_PIPELINE_BARRIERS);
+	shader_change_invalidation = static_cast<RDD::ShaderChangeInvalidation>(driver->api_trait_get(RDD::API_TRAIT_SHADER_CHANGE_INVALIDATION));
+#ifdef DEBUG_ENABLED
+	max_bound_uniform_sets = driver->limit_get(LIMIT_MAX_BOUND_UNIFORM_SETS);
+#endif
 
 	if (is_main_instance) {
 		// Only the singleton instance with a display should print this information.

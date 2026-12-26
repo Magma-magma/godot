@@ -201,6 +201,11 @@ private:
 	void update_perf_report();
 	// Flag for batching descriptor sets.
 	bool descriptor_set_batching = true;
+	bool driver_honors_barriers = false;
+	RDD::ShaderChangeInvalidation shader_change_invalidation = RDD::SHADER_CHANGE_INVALIDATION_ALL_BOUND_UNIFORM_SETS;
+#ifdef DEBUG_ENABLED
+	uint32_t max_bound_uniform_sets = 0;
+#endif
 	// When true, the final draw call that copies our offscreen result into the Swapchain is put into its
 	// own cmd buffer, so that the whole rendering can start early instead of having to wait for the
 	// swapchain semaphore to be signaled (which causes bubbles).
@@ -1467,6 +1472,7 @@ private:
 	void _update_list_bindings(ListBindings &r_state, const Pipeline &p_pipeline);
 	template <bool p_compute>
 	bool _bind_uniform_sets(ListBindings &r_state);
+	void _draw_list_bind_uniform_set(const UniformSet *uniform_set, RID p_uniform_set, uint32_t p_index);
 
 	struct DrawList {
 		Rect2i viewport;
@@ -1566,6 +1572,8 @@ public:
 	void draw_list_set_blend_constants(DrawListID p_list, const Color &p_color);
 	void draw_list_bind_render_pipeline(DrawListID p_list, RID p_render_pipeline);
 	void draw_list_bind_uniform_set(DrawListID p_list, RID p_uniform_set, uint32_t p_index);
+	// A cached material set may have been invalidated by a texture replacement.
+	bool draw_list_bind_uniform_set_if_valid(DrawListID p_list, RID p_uniform_set, uint32_t p_index);
 	void draw_list_bind_vertex_array(DrawListID p_list, RID p_vertex_array);
 	void draw_list_bind_vertex_buffers_format(DrawListID p_list, VertexFormatID p_vertex_format, uint32_t p_vertex_count, const Span<RID> &p_vertex_buffers, const Span<uint64_t> &p_offsets = Vector<uint64_t>());
 	void draw_list_bind_index_array(DrawListID p_list, RID p_index_array);
