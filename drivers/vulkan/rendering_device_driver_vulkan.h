@@ -555,6 +555,8 @@ private:
 
 	bool adreno_5xx_empty_descriptor_set_layout_workaround = false;
 
+	void _command_bind_uniform_sets(VkPipelineBindPoint p_bind_point, CommandBufferID p_cmd_buffer, VectorView<UniformSetID> p_uniform_sets, ShaderID p_shader, uint32_t p_first_set_index, uint32_t p_set_count, uint32_t p_dynamic_offsets);
+
 public:
 	virtual UniformSetID uniform_set_create(VectorView<BoundUniform> p_uniforms, ShaderID p_shader, uint32_t p_set_index, int p_linear_pool_index) override final;
 	virtual void linear_uniform_set_pools_reset(int p_linear_pool_index) override final;

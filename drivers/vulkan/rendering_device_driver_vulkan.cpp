@@ -6009,15 +6009,13 @@ void RenderingDeviceDriverVulkan::command_bind_render_pipeline(CommandBufferID p
 	vkCmdBindPipeline(command_buffer->vk_command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, (VkPipeline)p_pipeline.id);
 }
 
-void RenderingDeviceDriverVulkan::command_bind_render_uniform_sets(CommandBufferID p_cmd_buffer, VectorView<UniformSetID> p_uniform_sets, ShaderID p_shader, uint32_t p_first_set_index, uint32_t p_set_count, uint32_t p_dynamic_offsets) {
+void RenderingDeviceDriverVulkan::_command_bind_uniform_sets(VkPipelineBindPoint p_bind_point, CommandBufferID p_cmd_buffer, VectorView<UniformSetID> p_uniform_sets, ShaderID p_shader, uint32_t p_first_set_index, uint32_t p_set_count, uint32_t p_dynamic_offsets) {
 	if (p_set_count == 0) {
 		return;
 	}
 
-	thread_local LocalVector<VkDescriptorSet> sets;
-	sets.clear();
-	sets.resize(p_set_count);
-
+	ERR_FAIL_COND(p_set_count > MAX_UNIFORM_SETS);
+	VkDescriptorSet sets[MAX_UNIFORM_SETS];
 	uint32_t dynamic_offsets[MAX_DYNAMIC_BUFFERS];
 	uint32_t shift = 0u;
 	uint32_t curr_dynamic_offset = 0u;
@@ -6040,7 +6038,11 @@ void RenderingDeviceDriverVulkan::command_bind_render_uniform_sets(CommandBuffer
 
 	const CommandBufferInfo *command_buffer = (const CommandBufferInfo *)p_cmd_buffer.id;
 	const ShaderInfo *shader_info = (const ShaderInfo *)p_shader.id;
-	vkCmdBindDescriptorSets(command_buffer->vk_command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, shader_info->vk_pipeline_layout, p_first_set_index, p_set_count, &sets[0], curr_dynamic_offset, dynamic_offsets);
+	vkCmdBindDescriptorSets(command_buffer->vk_command_buffer, p_bind_point, shader_info->vk_pipeline_layout, p_first_set_index, p_set_count, sets, curr_dynamic_offset, dynamic_offsets);
+}
+
+void RenderingDeviceDriverVulkan::command_bind_render_uniform_sets(CommandBufferID p_cmd_buffer, VectorView<UniformSetID> p_uniform_sets, ShaderID p_shader, uint32_t p_first_set_index, uint32_t p_set_count, uint32_t p_dynamic_offsets) {
+	_command_bind_uniform_sets(VK_PIPELINE_BIND_POINT_GRAPHICS, p_cmd_buffer, p_uniform_sets, p_shader, p_first_set_index, p_set_count, p_dynamic_offsets);
 }
 
 void RenderingDeviceDriverVulkan::command_render_draw(CommandBufferID p_cmd_buffer, uint32_t p_vertex_count, uint32_t p_instance_count, uint32_t p_base_vertex, uint32_t p_first_instance) {
@@ -6081,6 +6083,15 @@ void RenderingDeviceDriverVulkan::command_render_draw_indirect_count(CommandBuff
 
 void RenderingDeviceDriverVulkan::command_render_bind_vertex_buffers(CommandBufferID p_cmd_buffer, uint32_t p_binding_count, const BufferID *p_buffers, const uint64_t *p_offsets, uint64_t p_dynamic_offsets) {
 	const CommandBufferInfo *command_buffer = (const CommandBufferInfo *)p_cmd_buffer.id;
+	// The graph already holds the final offsets when all frame indices are zero.
+	if (p_dynamic_offsets == 0 && p_binding_count <= 32) {
+		VkBuffer buffers[32];
+		for (uint32_t i = 0; i < p_binding_count; i++) {
+			buffers[i] = ((const BufferInfo *)p_buffers[i].id)->vk_buffer;
+		}
+		vkCmdBindVertexBuffers(command_buffer->vk_command_buffer, 0, p_binding_count, buffers, p_offsets);
+		return;
+	}
 	VkBuffer *vk_buffers = ALLOCA_ARRAY(VkBuffer, p_binding_count);
 	uint64_t *vk_offsets = ALLOCA_ARRAY(uint64_t, p_binding_count);
 	for (uint32_t i = 0; i < p_binding_count; i++) {
@@ -6091,7 +6102,7 @@ void RenderingDeviceDriverVulkan::command_render_bind_vertex_buffers(CommandBuff
 			p_dynamic_offsets >>= 2;
 			offset += frame_idx * buf_info->size;
 		}
-		vk_buffers[i] = ((const BufferInfo *)p_buffers[i].id)->vk_buffer;
+		vk_buffers[i] = buf_info->vk_buffer;
 		vk_offsets[i] = offset;
 	}
 	vkCmdBindVertexBuffers(command_buffer->vk_command_buffer, 0, p_binding_count, vk_buffers, vk_offsets);
@@ -6989,37 +7000,7 @@ void RenderingDeviceDriverVulkan::command_bind_compute_pipeline(CommandBufferID 
 }
 
 void RenderingDeviceDriverVulkan::command_bind_compute_uniform_sets(CommandBufferID p_cmd_buffer, VectorView<UniformSetID> p_uniform_sets, ShaderID p_shader, uint32_t p_first_set_index, uint32_t p_set_count, uint32_t p_dynamic_offsets) {
-	if (p_set_count == 0) {
-		return;
-	}
-
-	thread_local LocalVector<VkDescriptorSet> sets;
-	sets.clear();
-	sets.resize(p_set_count);
-
-	uint32_t dynamic_offsets[MAX_DYNAMIC_BUFFERS];
-	uint32_t shift = 0u;
-	uint32_t curr_dynamic_offset = 0u;
-
-	for (uint32_t i = 0; i < p_set_count; i++) {
-		const UniformSetInfo *usi = (const UniformSetInfo *)p_uniform_sets[i].id;
-
-		sets[i] = usi->vk_descriptor_set;
-
-		// At this point this assert should already have been validated.
-		DEV_ASSERT(curr_dynamic_offset + usi->dynamic_buffers.size() <= MAX_DYNAMIC_BUFFERS);
-
-		const uint32_t dynamic_offset_count = usi->dynamic_buffers.size();
-		for (uint32_t j = 0u; j < dynamic_offset_count; ++j) {
-			const uint32_t frame_idx = (p_dynamic_offsets >> shift) & 0xFu;
-			shift += 4u;
-			dynamic_offsets[curr_dynamic_offset++] = uint32_t(frame_idx * usi->dynamic_buffers[j]->size);
-		}
-	}
-
-	const CommandBufferInfo *command_buffer = (const CommandBufferInfo *)p_cmd_buffer.id;
-	const ShaderInfo *shader_info = (const ShaderInfo *)p_shader.id;
-	vkCmdBindDescriptorSets(command_buffer->vk_command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, shader_info->vk_pipeline_layout, p_first_set_index, p_set_count, &sets[0], curr_dynamic_offset, dynamic_offsets);
+	_command_bind_uniform_sets(VK_PIPELINE_BIND_POINT_COMPUTE, p_cmd_buffer, p_uniform_sets, p_shader, p_first_set_index, p_set_count, p_dynamic_offsets);
 }
 
 void RenderingDeviceDriverVulkan::command_compute_dispatch(CommandBufferID p_cmd_buffer, uint32_t p_x_groups, uint32_t p_y_groups, uint32_t p_z_groups) {
