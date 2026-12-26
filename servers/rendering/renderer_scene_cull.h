@@ -837,7 +837,9 @@ public:
 	mutable HashSet<Instance *> heightfield_particle_colliders_update_list;
 
 	PagedArrayPool<Instance *> instance_cull_page_pool;
-	PagedArrayPool<RenderGeometryInstance *> geometry_instance_cull_page_pool;
+	// Each worker can hold a partial page for the camera and for each cascade.
+	// Keep those pages at 4 KiB on 64-bit targets to bound tail copies at merge.
+	PagedArrayPool<RenderGeometryInstance *> geometry_instance_cull_page_pool{ 512 };
 	PagedArrayPool<RID> rid_cull_page_pool;
 
 	PagedArray<Instance *> instance_cull_result;
