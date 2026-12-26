@@ -1810,7 +1810,7 @@ void MeshStorage::_multimesh_allocate_data(RID p_multimesh, int p_instances, RSE
 	multimesh->instances = p_instances;
 	multimesh->xform_format = p_transform_format;
 	multimesh->uses_colors = p_use_colors;
-	multimesh->cull_copy = RID();
+	multimesh->cull_generation = 0;
 	if (multimesh->cull_instances) {
 		--cull_multimesh_count;
 		multimesh->cull_instances = false;
@@ -2019,7 +2019,7 @@ bool MeshStorage::_multimesh_uses_motion_vectors(MultiMesh *multimesh) {
 }
 
 void MeshStorage::_multimesh_mark_dirty(MultiMesh *multimesh, int p_index, bool p_aabb) {
-	multimesh->cull_copy = RID();
+	multimesh->cull_generation = 0;
 	uint32_t region_index = p_index / MULTIMESH_DIRTY_REGION_SIZE;
 #ifdef DEBUG_ENABLED
 	uint32_t data_cache_dirty_region_count = Math::division_round_up(multimesh->instances, MULTIMESH_DIRTY_REGION_SIZE);
@@ -2363,7 +2363,7 @@ void MeshStorage::_multimesh_set_buffer(RID p_multimesh, const Vector<float> &p_
 	ERR_FAIL_NULL(multimesh);
 	ERR_FAIL_COND(p_buffer.size() != (multimesh->instances * (int)multimesh->stride_cache));
 
-	multimesh->cull_copy = RID();
+	multimesh->cull_generation = 0;
 	bool used_motion_vectors = multimesh->motion_vectors_enabled;
 	bool uses_motion_vectors = (RSG::viewport->get_num_viewports_with_motion_vectors() > 0) || (RendererCompositorStorage::get_singleton()->get_num_compositor_effects_with_motion_vectors() > 0);
 	if (uses_motion_vectors) {
@@ -2453,32 +2453,52 @@ void MeshStorage::multimesh_set_instance_culling(RID p_multimesh, bool p_enabled
 			--cull_multimesh_count;
 		}
 		multimesh->cull_instances = p_enabled;
-		multimesh->cull_copy = RID();
+		multimesh->cull_generation = 0;
 	}
 	multimesh->cull_margin = p_margin;
 	multimesh->cull_card_limit = p_card_limit;
 }
 
-bool MeshStorage::multimesh_prepare_cull_source(RID p_multimesh, RID p_pool, uint32_t p_generation, uint32_t p_capacity, uint32_t &r_offset, InstanceCullSource &r_source) {
+bool MeshStorage::multimesh_prepare_cull_source(RID p_multimesh, InstanceCullPool &r_pool, InstanceCullSource &r_source) {
 	MultiMesh *mm = multimesh_owner.get_or_null(p_multimesh);
 	if (!mm->cull_instances || !mm->buffer_set || _multimesh_uses_motion_vectors(mm)) {
 		return false;
 	}
 	// Pack each static source once. Transform writes invalidate its copy, while
 	// mesh changes (e.g. a new season) keep the same transforms.
-	if (mm->cull_copy != p_pool || mm->cull_generation != p_generation) {
+	if (r_pool.generation == 0) {
+		r_pool.generation = ++last_cull_generation;
+	}
+	if (mm->cull_generation != r_pool.generation) {
 		const uint64_t bytes = uint64_t(mm->instances) * mm->stride_cache * sizeof(float);
-		if (bytes > p_capacity - r_offset) {
+		if (bytes > InstanceCullPool::MAX_BYTES - r_pool.used) {
 			return false;
+		}
+		RD *rd = RD::get_singleton();
+		const uint32_t required = r_pool.used + uint32_t(bytes);
+		if (required > r_pool.capacity) {
+			// Queued camera and shadow jobs already reference byte offsets in this pool.
+			// Preserve the prefix and its generation when growing the backing buffer.
+			const uint32_t capacity = MAX(64u * 1024u, Math::next_power_of_2(required));
+			const RID buffer = rd->storage_buffer_create(capacity);
+			ERR_FAIL_COND_V(buffer.is_null(), false);
+			if (r_pool.buffer.is_valid()) {
+				if (r_pool.used > 0 && rd->buffer_copy(r_pool.buffer, buffer, 0, 0, r_pool.used) != OK) {
+					rd->free_rid(buffer);
+					return false;
+				}
+				rd->free_rid(r_pool.buffer);
+			}
+			r_pool.buffer = buffer;
+			r_pool.capacity = capacity;
 		}
 		const uint32_t first = mm->motion_vectors_current_offset * mm->stride_cache * sizeof(float);
-		if (RD::get_singleton()->buffer_copy(mm->buffer, p_pool, first, r_offset, bytes) != OK) {
+		if (rd->buffer_copy(mm->buffer, r_pool.buffer, first, r_pool.used, bytes) != OK) {
 			return false;
 		}
-		mm->cull_copy = p_pool;
-		mm->cull_generation = p_generation;
-		mm->cull_offset = r_offset;
-		r_offset += bytes;
+		mm->cull_generation = r_pool.generation;
+		mm->cull_offset = r_pool.used;
+		r_pool.used = required;
 	}
 	r_source.offset = mm->cull_offset / 16;
 	r_source.stride = mm->stride_cache / 4;

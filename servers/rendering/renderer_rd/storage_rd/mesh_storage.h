@@ -230,9 +230,8 @@ private:
 		bool cull_instances = false;
 		float cull_card_limit = 0.0f;
 		float cull_margin = 0.0f;
-		RID cull_copy;
+		uint64_t cull_generation = 0;
 		uint32_t cull_offset = 0;
-		uint32_t cull_generation = 0;
 		bool motion_vectors_enabled = false;
 		uint32_t motion_vectors_current_offset = 0;
 		uint32_t motion_vectors_previous_offset = 0;
@@ -262,6 +261,7 @@ private:
 
 	mutable RID_Owner<MultiMesh, true> multimesh_owner;
 	uint32_t cull_multimesh_count = 0;
+	uint64_t last_cull_generation = 0;
 
 	MultiMesh *multimesh_dirty_list = nullptr;
 
@@ -677,6 +677,13 @@ public:
 
 	virtual void multimesh_set_instance_culling(RID p_multimesh, bool p_enabled, float p_margin, float p_card_limit) override;
 	_FORCE_INLINE_ bool has_cull_multimeshes() const { return cull_multimesh_count != 0; }
+	struct InstanceCullPool {
+		static constexpr uint32_t MAX_BYTES = 4 * 1024 * 1024;
+		RID buffer;
+		uint32_t capacity = 0;
+		uint32_t used = 0;
+		uint64_t generation = 0;
+	};
 	struct InstanceCullSource {
 		uint32_t offset;
 		uint32_t stride;
@@ -684,7 +691,7 @@ public:
 		float card_limit;
 		float margin;
 	};
-	bool multimesh_prepare_cull_source(RID p_multimesh, RID p_pool, uint32_t p_generation, uint32_t p_capacity, uint32_t &r_offset, InstanceCullSource &r_source);
+	bool multimesh_prepare_cull_source(RID p_multimesh, InstanceCullPool &r_pool, InstanceCullSource &r_source);
 	virtual void _multimesh_set_visible_instances(RID p_multimesh, int p_visible) override;
 	virtual int _multimesh_get_visible_instances(RID p_multimesh) const override;
 

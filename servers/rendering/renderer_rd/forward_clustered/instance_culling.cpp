@@ -81,12 +81,12 @@ void RenderForwardClustered::_queue_instance_culling(const RenderDataRD *p_rende
 		}
 	}
 	RendererRD::MeshStorage *meshes = RendererRD::MeshStorage::get_singleton();
-	constexpr uint32_t source_limit = 4 * 1024 * 1024;
 	constexpr uint32_t max_vectors = (64 * 1024 * 1024) / 16;
-	if (c.jobs.is_empty() && instance_cull.source_used > source_limit * 3 / 4) {
+	auto &pool = instance_cull.sources;
+	if (c.jobs.is_empty() && pool.used > pool.MAX_BYTES * 3 / 4) {
 		// Reclaim slots left by streamed-out pages before assigning any jobs in this batch.
-		instance_cull.source_used = 0;
-		instance_cull.generation++;
+		pool.used = 0;
+		pool.generation = 0;
 	}
 	InstanceCullView params = {};
 	params.first_job = c.jobs.size();
@@ -115,12 +115,8 @@ void RenderForwardClustered::_queue_instance_culling(const RenderDataRD *p_rende
 		if (meshes->mesh_surface_get_index_array(geometry, lod).is_null()) {
 			continue;
 		}
-		if (instance_cull.sources.is_null()) {
-			instance_cull.sources = rd->storage_buffer_create(source_limit);
-			ERR_FAIL_COND(instance_cull.sources.is_null());
-		}
 		if (source_owner != owner) {
-			if (!meshes->multimesh_prepare_cull_source(owner->data->base, instance_cull.sources, instance_cull.generation, source_limit, instance_cull.source_used, source)) {
+			if (!meshes->multimesh_prepare_cull_source(owner->data->base, pool, source)) {
 				continue;
 			}
 			source_owner = owner;
@@ -200,14 +196,20 @@ void RenderForwardClustered::_dispatch_instance_culling(InstanceCullBatch &c, bo
 		const uint32_t draws_per_job = instance_cull.use_lod ? 5 : 1;
 		c.commands = rd->storage_buffer_create(c.input_capacity * draws_per_job * 20, {}, RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT);
 		c.output = rd->storage_buffer_create(c.output_capacity * 16);
-		Vector<RD::Uniform> uniforms;
-		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0, c.output));
-		c.transforms = rd->uniform_set_create(uniforms, scene_shader.default_shader_rd, TRANSFORMS_UNIFORM_SET);
-		uniforms.write[0] = RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0, c.inputs);
-		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, instance_cull.sources));
-		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, c.output));
-		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, c.commands));
-		c.compute_set = rd->uniform_set_create(uniforms, instance_cull.shader.version_get_shader(instance_cull.version, 0), 0);
+		const RD::Uniform transform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0, c.output);
+		c.transforms = rd->uniform_set_create(VectorView(&transform, 1), scene_shader.default_shader_rd, TRANSFORMS_UNIFORM_SET);
+		c.compute_set = RID();
+	}
+	// Growing the shared source buffer invalidates the compute sets of both batches.
+	if (c.compute_set.is_null() || c.bound_sources != instance_cull.sources.buffer) {
+		c.bound_sources = instance_cull.sources.buffer;
+		const RD::Uniform uniforms[] = {
+			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0, c.inputs),
+			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, c.bound_sources),
+			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, c.output),
+			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, c.commands),
+		};
+		c.compute_set = rd->uniform_set_create(VectorView(uniforms, 4), instance_cull.shader.version_get_shader(instance_cull.version, 0), 0);
 	}
 	if (c.compute_set.is_null() || c.transforms.is_null() || rd->buffer_update(c.inputs, 0, c.jobs.size() * sizeof(InstanceCullJob), c.jobs.ptr()) != OK) {
 		c.jobs.clear();
@@ -229,6 +231,7 @@ void RenderForwardClustered::_dispatch_instance_culling(InstanceCullBatch &c, bo
 	rd->compute_list_end();
 	rd->draw_command_end_label();
 	if (instance_cull.trace && (++c.frames % 120) == 0) {
+		print_line(vformat("INSTANCE_SOURCES used=%d capacity=%d", instance_cull.sources.used, instance_cull.sources.capacity));
 		int64_t indices = 0;
 		int64_t instances = 0;
 		for (const InstanceCullJob &job : c.jobs) {
@@ -240,14 +243,13 @@ void RenderForwardClustered::_dispatch_instance_culling(InstanceCullBatch &c, bo
 }
 
 void RenderForwardClustered::_free_instance_cull_buffers() {
-	for (RID buffer : { instance_cull.sources, instance_cull.camera.inputs, instance_cull.camera.commands, instance_cull.camera.output,
+	for (RID buffer : { instance_cull.sources.buffer, instance_cull.camera.inputs, instance_cull.camera.commands, instance_cull.camera.output,
 				 instance_cull.shadows.inputs, instance_cull.shadows.commands, instance_cull.shadows.output }) {
 		if (buffer.is_valid()) {
 			RD::get_singleton()->free_rid(buffer);
 		}
 	}
-	instance_cull.sources = RID();
-	instance_cull.source_used = 0;
+	instance_cull.sources = RendererRD::MeshStorage::InstanceCullPool();
 	instance_cull.camera = InstanceCullBatch();
 	instance_cull.shadows = InstanceCullBatch();
 	instance_cull.shadow_jobs.reset();

@@ -405,7 +405,7 @@ void RenderForwardClustered::update() {
 	if (shadow_layers_last_frame && shadow_layers_last_frame + 1 < RSG::rasterizer->get_frame_number()) {
 		_free_shadow_layers();
 	}
-	if (instance_cull.sources.is_valid() && !RendererRD::MeshStorage::get_singleton()->has_cull_multimeshes()) {
+	if (instance_cull.sources.buffer.is_valid() && !RendererRD::MeshStorage::get_singleton()->has_cull_multimeshes()) {
 		_free_instance_cull_buffers();
 	}
 	_update_global_pipeline_data_requirements_from_project();
@@ -672,7 +672,7 @@ void RenderForwardClustered::_render_list_template(RenderingDevice::DrawListID p
 			const uint64_t input_mask = same_variant ? prev_input_mask : shader->get_vertex_input_mask(pipeline_key.version, pipeline_key.color_pass_flags, pipeline_key.ubershader);
 			pipeline_key.vertex_format_id = -1;
 			if (mesh_instance.is_valid()) {
-				mesh_storage->mesh_instance_surface_get_vertex_arrays_and_format(mesh_instance, surf->surface_index, input_mask, pipeline_motion_vectors, emulate_point_size, vertex_array_rd, pipeline_key.vertex_format_id);
+				mesh_storage->mesh_instance_surface_get_vertex_arrays_and_format(mesh_instance, surf->sort.surface_index, input_mask, pipeline_motion_vectors, emulate_point_size, vertex_array_rd, pipeline_key.vertex_format_id);
 			} else if (same_variant && mesh_surface == prev_static_surface) {
 				// The shader variant fixes the input mask, motion vectors and point-size emulation.
 				vertex_array_rd = prev_vertex_array_rd;
@@ -797,7 +797,7 @@ void RenderForwardClustered::_render_list_template(RenderingDevice::DrawListID p
 					RD::get_singleton()->draw_list_draw_indirect(draw_list, true, batch.commands, (job->first_command + level) * 20, 1, 0);
 				}
 			} else if (indirect) {
-				RD::get_singleton()->draw_list_draw_indirect(draw_list, index_array_rd.is_valid(), mesh_storage->_multimesh_get_command_buffer_rd_rid(surf->owner->data->base), surf->surface_index * sizeof(uint32_t) * mesh_storage->INDIRECT_MULTIMESH_COMMAND_STRIDE, 1, 0);
+				RD::get_singleton()->draw_list_draw_indirect(draw_list, index_array_rd.is_valid(), mesh_storage->_multimesh_get_command_buffer_rd_rid(surf->owner->data->base), surf->sort.surface_index * sizeof(uint32_t) * mesh_storage->INDIRECT_MULTIMESH_COMMAND_STRIDE, 1, 0);
 			} else if (p_params->hiz_indirect_buffer.is_valid() && hiz_slot != UINT32_MAX) {
 				RD::get_singleton()->draw_list_draw_indirect(draw_list, index_array_rd.is_valid(), p_params->hiz_indirect_buffer, hiz_slot * 20u, 1, 0);
 			} else {
@@ -5315,7 +5315,6 @@ void RenderForwardClustered::_geometry_instance_add_surface_with_material(Geomet
 	sdcache->material_uniform_set = p_material->uniform_set;
 	sdcache->surface = mesh_storage->mesh_get_surface(p_mesh, p_surface);
 	sdcache->primitive = mesh_storage->mesh_surface_get_primitive(sdcache->surface);
-	sdcache->surface_index = p_surface;
 
 	if (ginstance->data->dirty_dependencies) {
 		RSG::utilities->base_update_dependency(p_mesh, &ginstance->data->dependency_tracker);
@@ -5362,13 +5361,7 @@ void RenderForwardClustered::_geometry_instance_add_surface_with_material(Geomet
 	}
 
 #if PRELOAD_PIPELINES_ON_SURFACE_CACHE_CONSTRUCTION
-	if (!sdcache->compilation_dirty_element.in_list()) {
-		geometry_surface_compilation_dirty_list.add(&sdcache->compilation_dirty_element);
-	}
-
-	if (!sdcache->compilation_all_element.in_list()) {
-		geometry_surface_compilation_all_list.add(&sdcache->compilation_all_element);
-	}
+	geometry_surface_compilation_dirty_list.add(&sdcache->compilation_element);
 #endif
 }
 
@@ -5938,28 +5931,18 @@ void RenderForwardClustered::_update_dirty_geometry_instances() {
 
 void RenderForwardClustered::_update_dirty_geometry_pipelines() {
 	if (global_pipeline_data_required.key != global_pipeline_data_compiled.key) {
-		// Go through the entire list of surfaces and compile pipelines for everything again.
-		for (GeometryInstanceSurfaceDataCache &surface_cache : geometry_surface_compilation_all_list) {
+		// New surfaces will use the updated settings in the loop below.
+		for (GeometryInstanceSurfaceDataCache &surface_cache : geometry_surface_compiled_list) {
 			_mesh_generate_all_pipelines_for_surface_cache(&surface_cache, global_pipeline_data_required);
-
-			if (surface_cache.compilation_dirty_element.in_list()) {
-				// Remove any elements from the dirty list as they don't need to be processed again.
-				geometry_surface_compilation_dirty_list.remove(&surface_cache.compilation_dirty_element);
-			}
 		}
 
 		global_pipeline_data_compiled.key = global_pipeline_data_required.key;
-	} else {
-		// Compile pipelines only for the dirty list.
-		if (!geometry_surface_compilation_dirty_list.first()) {
-			return;
-		}
+	}
 
-		while (geometry_surface_compilation_dirty_list.first() != nullptr) {
-			GeometryInstanceSurfaceDataCache *surface_cache = geometry_surface_compilation_dirty_list.first()->self();
-			_mesh_generate_all_pipelines_for_surface_cache(surface_cache, global_pipeline_data_compiled);
-			surface_cache->compilation_dirty_element.remove_from_list();
-		}
+	while (SelfList<GeometryInstanceSurfaceDataCache> *element = geometry_surface_compilation_dirty_list.first()) {
+		_mesh_generate_all_pipelines_for_surface_cache(element->self(), global_pipeline_data_compiled);
+		geometry_surface_compilation_dirty_list.remove(element);
+		geometry_surface_compiled_list.add(element);
 	}
 }
 

@@ -44,6 +44,7 @@
 #include "servers/rendering/renderer_rd/shaders/forward_clustered/hiz_downsample.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/forward_clustered/instance_cull.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/forward_clustered/integrate_dfg.glsl.gen.h"
+#include "servers/rendering/renderer_rd/storage_rd/mesh_storage.h"
 
 #ifdef METAL_ENABLED
 #include "servers/rendering/renderer_rd/effects/metal_fx.h"
@@ -303,6 +304,7 @@ private:
 		RID commands;
 		RID transforms;
 		RID compute_set;
+		RID bound_sources;
 		uint32_t input_capacity = 0;
 		uint32_t output_capacity = 0;
 		LocalVector<InstanceCullJob> jobs;
@@ -327,9 +329,7 @@ private:
 		InstanceCullShaderRD shader;
 		RID version;
 		RID pipeline;
-		RID sources;
-		uint32_t source_used = 0;
-		uint32_t generation = 0;
+		RendererRD::MeshStorage::InstanceCullPool sources;
 		InstanceCullBatch camera;
 		InstanceCullBatch shadows;
 		LocalVector<uint32_t> shadow_jobs;
@@ -713,13 +713,15 @@ private:
 			};
 		} sort;
 
+		static_assert(RSE::MAX_MESH_SURFACES <= 256, "The surface index must fit in the sort key.");
 		RSE::PrimitiveType primitive = RSE::PRIMITIVE_MAX;
 		uint32_t flags = 0;
-		uint32_t surface_index = 0;
 		uint32_t instance_cull_job = UINT32_MAX;
 		bool uses_lightmap_specular = false;
-		uint32_t color_pass_inclusion_mask = 0;
+		uint8_t color_pass_inclusion_mask = 0;
 
+		GeometryInstanceForwardClustered *owner = nullptr;
+		GeometryInstanceSurfaceDataCache *next = nullptr;
 		void *surface = nullptr;
 		RID material_uniform_set;
 		SceneShaderForwardClustered::ShaderData *shader = nullptr;
@@ -730,13 +732,8 @@ private:
 		RID material_uniform_set_shadow;
 		SceneShaderForwardClustered::ShaderData *shader_shadow = nullptr;
 
-		GeometryInstanceSurfaceDataCache *next = nullptr;
-		GeometryInstanceForwardClustered *owner = nullptr;
-		SelfList<GeometryInstanceSurfaceDataCache> compilation_dirty_element;
-		SelfList<GeometryInstanceSurfaceDataCache> compilation_all_element;
-
-		GeometryInstanceSurfaceDataCache() :
-				compilation_dirty_element(this), compilation_all_element(this) {}
+		// Each surface is either awaiting its initial pipelines or eligible for recompilation.
+		SelfList<GeometryInstanceSurfaceDataCache> compilation_element{ this };
 	};
 
 	class GeometryInstanceForwardClustered : public RenderGeometryInstanceBase {
@@ -799,7 +796,7 @@ private:
 
 	SelfList<GeometryInstanceForwardClustered>::List geometry_instance_dirty_list;
 	SelfList<GeometryInstanceSurfaceDataCache>::List geometry_surface_compilation_dirty_list;
-	SelfList<GeometryInstanceSurfaceDataCache>::List geometry_surface_compilation_all_list;
+	SelfList<GeometryInstanceSurfaceDataCache>::List geometry_surface_compiled_list;
 
 	PagedAllocator<GeometryInstanceForwardClustered> geometry_instance_alloc;
 	PagedAllocator<GeometryInstanceSurfaceDataCache> geometry_instance_surface_alloc;
