@@ -78,7 +78,7 @@ class RenderForwardClustered : public RendererSceneRenderRD {
 		MAX_VOXEL_GI_INSTANCESS = 8,
 		MAX_LIGHTMAPS = 8,
 		MAX_VOXEL_GI_INSTANCESS_PER_INSTANCE = 2,
-		INSTANCE_DATA_BUFFER_MIN_SIZE = 4096
+		INSTANCE_DATA_BUFFER_MIN_SIZE = 1024
 	};
 
 	enum RenderListType {
