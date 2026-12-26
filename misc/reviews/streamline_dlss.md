@@ -1,0 +1,132 @@
+# Streamline and DLSS review
+
+Code review of the two latest commits on `world-infra-4.8-stable`, 2026-12-26:
+
+- `fd5d8418d1`: add NVIDIA Streamline and DLSS Super Resolution.
+- `d21f84087f`: limit the Vulkan device markers to the main device and add the Ultra Quality clamp.
+
+This document records findings and changes no code. The review was done by reading the code. The engine was not built
+or run, so the failures below are derived from the source and not reproduced. Vendored files were not reviewed.
+
+## 1. The DLSS output is declared to the render graph as read-only
+
+`servers/rendering/renderer_rd/effects/dlss.cpp:295`
+
+Every callback resource, including the output, is declared `CALLBACK_RESOURCE_USAGE_TEXTURE_SAMPLE`. The render graph
+records no write, so the tonemapper gets no dependency on the DLSS pass.
+
+**How it fails:** with glow and auto exposure off and no GPU timestamps, nothing else orders the passes. Tonemapping may
+run before or alongside DLSS and show the previous frame's image or a partly written one.
+
+**Fix:** declare the output as `CALLBACK_RESOURCE_USAGE_STORAGE_IMAGE_READ_WRITE`, as `metal_fx.cpp` does for its
+destination, and tag it for Streamline with the matching layout.
+
+## 2. Screen copies use a wrong-sized texture until the upscaler is ready
+
+`servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h:319`
+
+`has_upscaled_texture()` now also needs `upscaler_ready`. The screen texture copy in `renderer_scene_render_rd.cpp` uses
+it to choose a dedicated internal-size texture. While it is false, the copy goes to the output-sized blur texture.
+
+**How it fails:** use FSR2 or DLSS below 100% scale with a screen-reading material in view. On the first FSR2 frame,
+during the DLSS warmup, or while the DLSS mode is off, the image fills only a corner of the copy and the material samples
+the wrong area.
+
+**Fix:** keep the plain existence check for the copy decision, and test readiness separately in post-processing.
+
+## 3. DLSS auto exposure is disabled with no exposure supplied
+
+`servers/rendering/renderer_rd/effects/dlss.cpp:389`
+
+A valid `p_params.exposure` sets `useAutoExposure` to false, but the exposure texture is never tagged for Streamline.
+Only color, output, depth and velocity are.
+
+**How it fails:** a camera uses auto exposure together with DLSS. DLSS is told that the application supplies exposure and
+receives none, which can cause ghosting or unstable brightness.
+
+**Fix:** tag the texture as `kBufferTypeExposure` and add it to the callback resources, or leave DLSS auto exposure on.
+
+## 4. The Streamline DLL is loaded by bare name (security)
+
+`drivers/streamline/streamline_context.cpp:74` and `drivers/vulkan/rendering_context_driver_vulkan.cpp:914`
+
+`sl.interposer.dll` is loaded by name alone, and no signature check was found. Its Vulkan entry points are then used for
+the whole renderer.
+
+**How it fails:** the DLL is missing beside the executable, and a file with that name sits in another folder that Windows
+searches. That file is loaded and runs with the user's rights.
+
+**Fix:** load it by absolute path from beside the executable and verify its signature first.
+
+## 5. A failed DLSS evaluation still counts as ready
+
+`servers/rendering/renderer_rd/effects/dlss.cpp:599`
+
+`is_ready()` checks only the mode and the warmup delay. Failures of `slDLSSSetOptions`, `slSetTag` or
+`slEvaluateFeature` log an error and return, and post-processing still uses the upscaled texture.
+
+**How it fails:** `slEvaluateFeature` returns an error. The output is never written but is still shown, so the screen has a
+stale or unfilled image.
+
+**Fix:** record the failure in the context and make `is_ready()` return false, so that the internal image is used.
+
+## 6. Unsupported DLSS leaves a jittering image
+
+`servers/rendering/renderer_viewport.cpp:1042`
+
+`dlss_enabled` is true for every Forward+ viewport, whatever Streamline reports. The viewport keeps the DLSS mode, turns
+TAA off and jitters the camera, although nothing resolves the jitter.
+
+**How it fails:** select DLSS at 0.67 scale on an AMD GPU, on Linux, or without the Streamline DLLs. The low-resolution
+image is stretched to the window and shimmers.
+
+**Fix:** take availability from `streamline_capabilities.dlss_available`, check it for the DLSS mode specifically, and
+fall back when it is false.
+
+## 7. DLSS reads `fsr_sharpness` the wrong way round
+
+`servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp:2925`
+
+The property is documented as 0.0 for the sharpest image and 2.0 for the least sharp. FSR2 passes `1 - value / 2`, but
+DLSS passes `value / 2` to the NIS sharpener.
+
+**How it fails:** a project sets 2.0 for no sharpening with FSR2, then switches to DLSS. NIS runs at full strength.
+
+**Fix:** use the same inversion as FSR2, or give DLSS its own property. Callers that pass 0.0 to turn DLSS sharpening off
+must change at the same time.
+
+## 8. Sharpening treats the linear HDR image as SDR
+
+`servers/rendering/renderer_rd/effects/dlss.cpp:564`
+
+NIS runs on the upscaled scene color before tonemapping but is given `NISHDR::eNone`. `sl_nis.h` offers `eLinear`.
+
+**How it fails:** with the default `fsr_sharpness` of 0.2, NIS is active. Lamps, sky and highlights far above 1.0 can get
+wrong contrast or halos.
+
+**Fix:** use `eLinear` and check the result on bright highlights.
+
+## 9. Frame generation stays on after leaving DLSS mode
+
+`servers/rendering/renderer_rd/effects/dlss.cpp:503`
+
+The code that stops frame generation for a viewport runs inside the DLSS callback, which no longer runs once the scaling
+mode changes. The only other stop is a swap chain resize.
+
+**How it fails:** turn on `frame_generation` with DLSS, then switch the viewport to FSR2 or bilinear. Frame generation
+stays active without new constants or buffers. This driver's own status report says that missing constants produce
+magenta frames.
+
+**Fix:** disable it when the DLSS context is destroyed and when the scaling mode or `frame_generation` changes.
+
+## 10. In stereo, only the last eye is upscaled
+
+`servers/rendering/renderer_rd/effects/dlss.cpp:229`
+
+`upscale()` is called once per view with the same context, and each call overwrites `last_parameters`. The callbacks run
+later, so both use the last view's textures.
+
+**How it fails:** render an XR viewport with DLSS. The second eye is evaluated twice, and the first eye's output is never
+written although it is shown.
+
+**Fix:** keep one context, with its own Streamline viewport, per view.
