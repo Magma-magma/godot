@@ -361,7 +361,6 @@ RID RenderingDevice::blas_create(Span<AccelerationStructureGeometry> p_geometrie
 	rdd_geometries.resize(p_geometries.size());
 
 	Vector<RDG::ResourceTracker *> draw_trackers;
-	HashSet<RID> untracked_buffers;
 
 	for (uint64_t i = 0; i < p_geometries.size(); i++) {
 		const AccelerationStructureGeometry &rd_geometry = p_geometries[i];
@@ -389,8 +388,6 @@ RID RenderingDevice::blas_create(Span<AccelerationStructureGeometry> p_geometrie
 
 		if (vertex_buffer->draw_tracker != nullptr) {
 			draw_trackers.push_back(vertex_buffer->draw_tracker);
-		} else {
-			untracked_buffers.insert(rd_geometry.vertex_buffer);
 		}
 
 		_check_transfer_worker_buffer(vertex_buffer);
@@ -411,8 +408,6 @@ RID RenderingDevice::blas_create(Span<AccelerationStructureGeometry> p_geometrie
 
 			if (index_buffer->draw_tracker != nullptr) {
 				draw_trackers.push_back(index_buffer->draw_tracker);
-			} else {
-				untracked_buffers.insert(rd_geometry.index_buffer);
 			}
 
 			_check_transfer_worker_buffer(index_buffer);
@@ -430,7 +425,6 @@ RID RenderingDevice::blas_create(Span<AccelerationStructureGeometry> p_geometrie
 	acceleration_structure.draw_tracker->usage = RDG::RESOURCE_USAGE_ACCELERATION_STRUCTURE_READ_WRITE;
 
 	acceleration_structure.draw_trackers = std::move(draw_trackers);
-	acceleration_structure.untracked_buffers = std::move(untracked_buffers);
 
 	RID id = acceleration_structure_owner.make_rid(acceleration_structure);
 #ifdef DEV_ENABLED
@@ -4095,13 +4089,10 @@ RID RenderingDevice::vertex_array_create(uint32_t p_vertex_count, VertexFormatID
 
 		if (buffer->draw_tracker != nullptr) {
 			vertex_array.draw_trackers.push_back(buffer->draw_tracker);
-		} else {
-			vertex_array.untracked_buffers.push_back(buf);
 		}
 
 		if (buffer->transfer_worker_index >= 0) {
-			vertex_array.transfer_worker_indices.push_back(buffer->transfer_worker_index);
-			vertex_array.transfer_worker_operations.push_back(buffer->transfer_worker_operation);
+			vertex_array.pending_transfers.push_back({ uint32_t(buffer->transfer_worker_index), buffer->transfer_worker_operation });
 		}
 	}
 
@@ -4502,7 +4493,7 @@ RID RenderingDevice::uniform_set_create(const VectorView<RD::Uniform> &p_uniform
 	LocalVector<UniformSet::AttachableTexture> attachable_textures;
 	Vector<RDG::ResourceTracker *> draw_trackers;
 	Vector<RDG::ResourceUsage> draw_trackers_usage;
-	HashMap<RID, RDG::ResourceUsage> untracked_usage;
+	AHashMap<RID, RDG::ResourceUsage> untracked_usage(4);
 	LocalVector<UniformSet::SharedTexture> shared_textures_to_update;
 	LocalVector<RID> pending_clear_textures;
 	Vector<RID> acceleration_structures;
@@ -4915,7 +4906,7 @@ RID RenderingDevice::uniform_set_create(const VectorView<RD::Uniform> &p_uniform
 	uniform_set.attachable_textures = std::move(attachable_textures);
 	uniform_set.draw_trackers = std::move(draw_trackers);
 	uniform_set.draw_trackers_usage = std::move(draw_trackers_usage);
-	uniform_set.untracked_usage = std::move(untracked_usage);
+	uniform_set.untracked_usage.swap(untracked_usage);
 	uniform_set.shared_textures_to_update = std::move(shared_textures_to_update);
 	uniform_set.pending_clear_textures = std::move(pending_clear_textures);
 	uniform_set.acceleration_structures = std::move(acceleration_structures);
@@ -7235,13 +7226,11 @@ void RenderingDevice::_check_transfer_worker_texture(Texture *p_texture) {
 }
 
 void RenderingDevice::_check_transfer_worker_vertex_array(VertexArray *p_vertex_array) {
-	if (!p_vertex_array->transfer_worker_indices.is_empty()) {
-		for (int i = 0; i < p_vertex_array->transfer_worker_indices.size(); i++) {
-			_check_transfer_worker_operation(p_vertex_array->transfer_worker_indices[i], p_vertex_array->transfer_worker_operations[i]);
+	if (!p_vertex_array->pending_transfers.is_empty()) {
+		for (const VertexArray::PendingTransfer &transfer : p_vertex_array->pending_transfers) {
+			_check_transfer_worker_operation(transfer.worker_index, transfer.operation);
 		}
-
-		p_vertex_array->transfer_worker_indices.clear();
-		p_vertex_array->transfer_worker_operations.clear();
+		p_vertex_array->pending_transfers.clear();
 	}
 }
 
@@ -7404,16 +7393,14 @@ bool RenderingDevice::_buffer_make_mutable(Buffer *p_buffer, RID p_buffer_id) {
 	}
 }
 
-bool RenderingDevice::_vertex_array_make_mutable(VertexArray *p_vertex_array, RID p_resource_id, RDG::ResourceTracker *p_resource_tracker) {
-	if (!p_vertex_array->untracked_buffers.has(p_resource_id)) {
-		// Vertex array thinks the buffer is already tracked or does not use it.
+bool RenderingDevice::_track_buffer_dependency(Vector<RDG::ResourceTracker *> &r_trackers, RDG::ResourceTracker *p_resource_tracker) {
+	// Only vertex and index buffers can be dependencies of a vertex array or BLAS.
+	// The dependency map already identifies the users of this newly mutable buffer.
+	if (r_trackers.has(p_resource_tracker)) {
 		return false;
-	} else {
-		// Vertex array is aware of the buffer but it isn't being tracked.
-		p_vertex_array->draw_trackers.push_back(p_resource_tracker);
-		p_vertex_array->untracked_buffers.erase(p_resource_id);
-		return true;
 	}
+	r_trackers.push_back(p_resource_tracker);
+	return true;
 }
 
 bool RenderingDevice::_index_array_make_mutable(IndexArray *p_index_array, RDG::ResourceTracker *p_resource_tracker) {
@@ -7428,7 +7415,7 @@ bool RenderingDevice::_index_array_make_mutable(IndexArray *p_index_array, RDG::
 }
 
 bool RenderingDevice::_uniform_set_make_mutable(UniformSet *p_uniform_set, RID p_resource_id, RDG::ResourceTracker *p_resource_tracker) {
-	HashMap<RID, RDG::ResourceUsage>::Iterator E = p_uniform_set->untracked_usage.find(p_resource_id);
+	auto E = p_uniform_set->untracked_usage.find(p_resource_id);
 	if (!E) {
 		// Uniform set thinks the resource is already tracked or does not use it.
 		return false;
@@ -7437,18 +7424,9 @@ bool RenderingDevice::_uniform_set_make_mutable(UniformSet *p_uniform_set, RID p
 		p_uniform_set->draw_trackers.push_back(p_resource_tracker);
 		p_uniform_set->draw_trackers_usage.push_back(E->value);
 		p_uniform_set->untracked_usage.remove(E);
-		return true;
-	}
-}
-
-bool RenderingDevice::_acceleration_structure_make_mutable(AccelerationStructure *p_acceleration_structure, RID p_resource_id, RDG::ResourceTracker *p_resource_tracker) {
-	if (!p_acceleration_structure->untracked_buffers.has(p_resource_id)) {
-		// Acceleration structure thinks the buffer is already tracked or does not use it.
-		return false;
-	} else {
-		// Acceleration structure is aware of the buffer but it isn't being tracked.
-		p_acceleration_structure->draw_trackers.push_back(p_resource_tracker);
-		p_acceleration_structure->untracked_buffers.erase(p_resource_id);
+		if (p_uniform_set->untracked_usage.is_empty()) {
+			p_uniform_set->untracked_usage.reset();
+		}
 		return true;
 	}
 }
@@ -7459,7 +7437,7 @@ bool RenderingDevice::_dependency_make_mutable(RID p_id, RID p_resource_id, RDG:
 		return _texture_make_mutable(texture, p_id);
 	} else if (vertex_array_owner.owns(p_id)) {
 		VertexArray *vertex_array = vertex_array_owner.get_or_null(p_id);
-		return _vertex_array_make_mutable(vertex_array, p_resource_id, p_resource_tracker);
+		return _track_buffer_dependency(vertex_array->draw_trackers, p_resource_tracker);
 	} else if (index_array_owner.owns(p_id)) {
 		IndexArray *index_array = index_array_owner.get_or_null(p_id);
 		return _index_array_make_mutable(index_array, p_resource_tracker);
@@ -7468,7 +7446,7 @@ bool RenderingDevice::_dependency_make_mutable(RID p_id, RID p_resource_id, RDG:
 		return _uniform_set_make_mutable(uniform_set, p_resource_id, p_resource_tracker);
 	} else if (acceleration_structure_owner.owns(p_id)) {
 		AccelerationStructure *acceleration_structure = acceleration_structure_owner.get_or_null(p_id);
-		return _acceleration_structure_make_mutable(acceleration_structure, p_resource_id, p_resource_tracker);
+		return _track_buffer_dependency(acceleration_structure->draw_trackers, p_resource_tracker);
 	} else {
 		DEV_ASSERT(false && "Unknown resource type to make mutable.");
 		return false;
@@ -7725,7 +7703,7 @@ void RenderingDevice::texture_replace_rid(RID p_old_texture, RID p_new_texture) 
 		us->attachable_textures = std::move(new_us->attachable_textures);
 		us->draw_trackers = std::move(new_us->draw_trackers);
 		us->draw_trackers_usage = std::move(new_us->draw_trackers_usage);
-		us->untracked_usage = std::move(new_us->untracked_usage);
+		us->untracked_usage.swap(new_us->untracked_usage);
 		us->shared_textures_to_update = std::move(new_us->shared_textures_to_update);
 		us->pending_clear_textures = std::move(new_us->pending_clear_textures);
 		us->acceleration_structures = std::move(new_us->acceleration_structures);

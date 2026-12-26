@@ -33,6 +33,7 @@
 #include "core/object/worker_thread_pool.h"
 #include "core/os/condition_variable.h"
 #include "core/os/thread_safe.h"
+#include "core/templates/a_hash_map.h"
 #include "core/templates/fixed_vector.h"
 #include "core/templates/local_vector.h"
 #include "core/templates/rb_map.h"
@@ -849,9 +850,11 @@ private:
 		Vector<RDD::BufferID> buffers; // Not owned, just referenced.
 		Vector<RDG::ResourceTracker *> draw_trackers; // Not owned, just referenced.
 		Vector<uint64_t> offsets;
-		Vector<int32_t> transfer_worker_indices;
-		Vector<uint64_t> transfer_worker_operations;
-		Vector<RID> untracked_buffers;
+		struct PendingTransfer {
+			uint32_t worker_index;
+			uint64_t operation;
+		};
+		Vector<PendingTransfer> pending_transfers;
 	};
 
 	RID_Owner<VertexArray, true> vertex_array_owner;
@@ -1187,7 +1190,7 @@ private:
 		LocalVector<AttachableTexture> attachable_textures; // Used for validation.
 		LocalVector<SharedTexture> shared_textures_to_update;
 		LocalVector<RID> pending_clear_textures;
-		HashMap<RID, RDG::ResourceUsage> untracked_usage;
+		AHashMap<RID, RDG::ResourceUsage> untracked_usage;
 		Vector<RID> acceleration_structures; // Used for validation.
 		InvalidationCallback invalidated_callback = nullptr;
 		void *invalidated_callback_userdata = nullptr;
@@ -1366,7 +1369,6 @@ private:
 
 		// --- Bottom Level ---
 		Vector<RDG::ResourceTracker *> draw_trackers;
-		HashSet<RID> untracked_buffers;
 
 		// --- Top Level ---
 		uint32_t max_instance_count = 0;
@@ -1745,10 +1747,9 @@ private:
 
 	bool _texture_make_mutable(Texture *p_texture, RID p_texture_id);
 	bool _buffer_make_mutable(Buffer *p_buffer, RID p_buffer_id);
-	bool _vertex_array_make_mutable(VertexArray *p_vertex_array, RID p_resource_id, RDG::ResourceTracker *p_resource_tracker);
+	bool _track_buffer_dependency(Vector<RDG::ResourceTracker *> &r_trackers, RDG::ResourceTracker *p_resource_tracker);
 	bool _index_array_make_mutable(IndexArray *p_index_array, RDG::ResourceTracker *p_resource_tracker);
 	bool _uniform_set_make_mutable(UniformSet *p_uniform_set, RID p_resource_id, RDG::ResourceTracker *p_resource_tracker);
-	bool _acceleration_structure_make_mutable(AccelerationStructure *p_acceleration_structure, RID p_resource_id, RDG::ResourceTracker *p_resource_tracker);
 	bool _dependency_make_mutable(RID p_id, RID p_resource_id, RDG::ResourceTracker *p_resource_tracker);
 	bool _dependencies_make_mutable_recursive(RID p_id, RDG::ResourceTracker *p_resource_tracker);
 	bool _dependencies_make_mutable(RID p_id, RDG::ResourceTracker *p_resource_tracker);

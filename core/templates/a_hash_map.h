@@ -262,6 +262,13 @@ public:
 		return _size == 0;
 	}
 
+	void swap(AHashMap &p_other) {
+		SWAP(_elements, p_other._elements);
+		SWAP(_metadata, p_other._metadata);
+		SWAP(_capacity_mask, p_other._capacity_mask);
+		SWAP(_size, p_other._size);
+	}
+
 	void clear() {
 		if (_elements == nullptr || _size == 0) {
 			return;

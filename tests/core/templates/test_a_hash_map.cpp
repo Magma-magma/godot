@@ -311,4 +311,24 @@ TEST_CASE("[AHashMap] Array methods") {
 	CHECK(map.get_index(1) == -1);
 }
 
+TEST_CASE("[AHashMap] Swap keeps the allocation and lookup metadata together") {
+	AHashMap<int, int> compact(4);
+	AHashMap<int, int> other;
+	compact[1] = 42;
+	int *original = compact.getptr(1);
+	compact.swap(other);
+	CHECK(compact.is_empty());
+	CHECK(other.getptr(1) == original);
+	CHECK(other.get_capacity() == 4);
+	for (int i = 2; i < 100; ++i) {
+		compact[i] = i;
+	}
+	compact.swap(other);
+	CHECK(compact.getptr(1) == original);
+	CHECK(compact.erase(1));
+	for (int i = 2; i < 100; ++i) {
+		CHECK(other.get(i) == i);
+	}
+}
+
 } // namespace TestAHashMap
