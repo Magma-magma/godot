@@ -185,10 +185,9 @@ private:
 
 	struct Buffer {
 		RDD::BufferID driver_id;
-		uint32_t size = 0;
 		BitField<RDD::BufferUsageBits> usage = {};
-		RDD::MemoryAllocationType alloc_type = {};
 		RDG::ResourceTracker *draw_tracker = nullptr;
+		uint32_t size = 0;
 		int32_t transfer_worker_index = -1;
 		uint64_t transfer_worker_operation = 0;
 	};
@@ -196,7 +195,7 @@ private:
 	RDD::MemoryAllocationType _get_buffer_alloc_type(bool p_has_initial_data, Thread::ID p_thread_id) const;
 
 	Buffer *_get_buffer_from_owner(RID p_buffer);
-	Error _buffer_initialize(Buffer *p_buffer, Span<uint8_t> p_data, uint32_t p_required_align = 32);
+	Error _buffer_initialize(Buffer *p_buffer, Span<uint8_t> p_data, RDD::MemoryAllocationType p_alloc_type, uint32_t p_required_align = 32);
 
 	void update_perf_report();
 	// Flag for batching descriptor sets.
@@ -347,11 +346,11 @@ public:
 	struct Texture {
 		struct SharedFallback {
 			uint32_t revision = 1;
+			bool raw_reinterpretation = false;
 			RDD::TextureID texture;
 			RDG::ResourceTracker *texture_tracker = nullptr;
 			RDD::BufferID buffer;
 			RDG::ResourceTracker *buffer_tracker = nullptr;
-			bool raw_reinterpretation = false;
 		};
 
 		RDD::TextureID driver_id;
@@ -377,10 +376,10 @@ public:
 		bool is_subsampled = false;
 		bool has_initial_data = false;
 		bool pending_clear = false;
+		bool bound = false; // Bound to framebuffer.
 
 		BitField<RDD::TextureAspectBits> read_aspect_flags = {};
 		BitField<RDD::TextureAspectBits> barrier_aspect_flags = {};
-		bool bound = false; // Bound to framebuffer.
 		RID owner;
 
 		RDG::ResourceTracker *draw_tracker = nullptr;
@@ -852,7 +851,6 @@ private:
 	RID_Owner<IndexBuffer, true> index_buffer_owner;
 
 	struct IndexArray {
-		uint32_t max_index = 0; // Remember the maximum index here too, for validation.
 		RDD::BufferID driver_id; // Not owned, inherited from index buffer.
 		RDG::ResourceTracker *draw_tracker = nullptr; // Not owned, inherited from index buffer.
 		uint32_t offset = 0;
@@ -1158,8 +1156,6 @@ private:
 	struct UniformSet {
 		uint32_t format = 0;
 		uint32_t dynamic_buffer_count = 0;
-		RID shader_id;
-		uint32_t shader_set = 0;
 		RDD::UniformSetID driver_id;
 		struct AttachableTexture {
 			uint32_t bind = 0;
@@ -1171,18 +1167,20 @@ private:
 			RID texture;
 		};
 
-		LocalVector<AttachableTexture> attachable_textures; // Used for validation.
 		Vector<RDG::ResourceTracker *> draw_trackers;
 		Vector<RDG::ResourceUsage> draw_trackers_usage;
-		HashMap<RID, RDG::ResourceUsage> untracked_usage;
+		LocalVector<AttachableTexture> attachable_textures; // Used for validation.
 		LocalVector<SharedTexture> shared_textures_to_update;
 		LocalVector<RID> pending_clear_textures;
+		HashMap<RID, RDG::ResourceUsage> untracked_usage;
 		Vector<RID> acceleration_structures; // Used for validation.
 		InvalidationCallback invalidated_callback = nullptr;
 		void *invalidated_callback_userdata = nullptr;
 
 		// Stored for uniform set re-creation during texture replacement.
 		LocalVector<Uniform> bound_uniforms;
+		RID shader_id;
+		uint32_t shader_set = 0;
 		bool is_linear_pool = false;
 	};
 
@@ -1229,7 +1227,6 @@ private:
 		struct Validation {
 			FramebufferFormatID framebuffer_format;
 			uint32_t render_pass = 0;
-			uint32_t dynamic_state = 0;
 			VertexFormatID vertex_format;
 			bool uses_restart_indices = false;
 			uint32_t primitive_minimum = 0;
@@ -1487,21 +1484,14 @@ private:
 #ifdef DEBUG_ENABLED
 		struct Validation {
 			// Actual render pass values.
-			uint32_t dynamic_state = 0;
 			VertexFormatID vertex_format = INVALID_ID;
 			uint32_t vertex_array_size = 0;
 			uint32_t vertex_max_instances_allowed = 0xFFFFFFFF;
 			bool index_buffer_uses_restart_indices = false;
 			uint32_t index_array_count = 0;
-			uint32_t index_array_max_index = 0;
-			Vector<uint32_t> set_formats;
-			Vector<bool> set_bound;
-			Vector<RID> set_rids;
 			// Last pipeline set values.
 			bool pipeline_active = false;
-			uint32_t pipeline_dynamic_state = 0;
 			VertexFormatID pipeline_vertex_format = INVALID_ID;
-			RID pipeline_shader;
 			bool pipeline_uses_restart_indices = false;
 			uint32_t pipeline_primitive_divisor = 0;
 			uint32_t pipeline_primitive_minimum = 0;
@@ -1625,14 +1615,8 @@ private:
 
 #ifdef DEBUG_ENABLED
 		struct Validation {
-			bool active = true; // Means command buffer was not closed, so you can keep adding things.
-			Vector<uint32_t> set_formats;
-			Vector<bool> set_bound;
-			Vector<RID> set_rids;
 			// Last pipeline set values.
 			bool pipeline_active = false;
-			RID pipeline_shader;
-			uint32_t invalid_set_from = 0;
 			uint32_t pipeline_push_constant_size = 0;
 			bool pipeline_push_constant_supplied = false;
 		} validation;
@@ -1667,13 +1651,8 @@ private:
 
 #ifdef DEBUG_ENABLED
 		struct Validation {
-			Vector<uint32_t> set_formats;
-			Vector<bool> set_bound;
-			Vector<RID> set_rids;
 			// Last pipeline set values.
 			bool pipeline_active = false;
-			RID pipeline_shader;
-			uint32_t invalid_set_from = 0;
 			uint32_t pipeline_push_constant_size = 0;
 			bool pipeline_push_constant_supplied = false;
 		} validation;

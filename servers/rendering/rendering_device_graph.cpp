@@ -2113,13 +2113,12 @@ void RenderingDeviceGraph::add_raytracing_list_usage(ResourceTracker *p_tracker,
 		raytracing_instruction_list.command_trackers.push_back(p_tracker);
 		raytracing_instruction_list.command_tracker_usages.push_back(p_usage);
 		p_tracker->raytracing_list_index = raytracing_instruction_list.index;
-		p_tracker->raytracing_list_usage = p_usage;
-	}
 #ifdef DEV_ENABLED
-	else if (p_tracker->raytracing_list_usage != p_usage) {
+		p_tracker->raytracing_list_usage = p_usage;
+	} else if (p_tracker->raytracing_list_usage != p_usage) {
 		ERR_FAIL_MSG(vformat("Tracker can't have more than one type of usage in the same raytracing list. Raytracing list usage is %d and the requested usage is %d.", p_tracker->raytracing_list_usage, p_usage));
-	}
 #endif
+	}
 }
 
 void RenderingDeviceGraph::add_raytracing_list_usages(VectorView<ResourceTracker *> p_trackers, VectorView<ResourceUsage> p_usages) {
@@ -2216,13 +2215,12 @@ void RenderingDeviceGraph::add_compute_list_usage(ResourceTracker *p_tracker, Re
 		compute_instruction_list.command_trackers.push_back(p_tracker);
 		compute_instruction_list.command_tracker_usages.push_back(p_usage);
 		p_tracker->compute_list_index = compute_instruction_list.index;
-		p_tracker->compute_list_usage = p_usage;
-	}
 #ifdef DEV_ENABLED
-	else if (p_tracker->compute_list_usage != p_usage) {
+		p_tracker->compute_list_usage = p_usage;
+	} else if (p_tracker->compute_list_usage != p_usage) {
 		ERR_FAIL_MSG(vformat("Tracker can't have more than one type of usage in the same compute list. Compute list usage is %s and the requested usage is %s.", _usage_to_string(p_tracker->compute_list_usage), _usage_to_string(p_usage)));
-	}
 #endif
+	}
 }
 
 void RenderingDeviceGraph::add_compute_list_usages(VectorView<ResourceTracker *> p_trackers, VectorView<ResourceUsage> p_usages) {
@@ -2425,13 +2423,12 @@ void RenderingDeviceGraph::add_draw_list_usage(ResourceTracker *p_tracker, Resou
 		draw_instruction_list.command_trackers.push_back(p_tracker);
 		draw_instruction_list.command_tracker_usages.push_back(p_usage);
 		p_tracker->draw_list_index = draw_instruction_list.index;
-		p_tracker->draw_list_usage = p_usage;
-	}
 #ifdef DEV_ENABLED
-	else if (p_tracker->draw_list_usage != p_usage) {
+		p_tracker->draw_list_usage = p_usage;
+	} else if (p_tracker->draw_list_usage != p_usage) {
 		ERR_FAIL_MSG(vformat("Tracker can't have more than one type of usage in the same draw list. Draw list usage is %s and the requested usage is %s.", _usage_to_string(p_tracker->draw_list_usage), _usage_to_string(p_usage)));
-	}
 #endif
+	}
 }
 
 void RenderingDeviceGraph::add_draw_list_usages(VectorView<ResourceTracker *> p_trackers, VectorView<ResourceUsage> p_usages) {

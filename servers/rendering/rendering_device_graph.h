@@ -152,7 +152,7 @@ public:
 		RDD::BufferTextureCopyRegion region;
 	};
 
-	enum ResourceUsage {
+	enum ResourceUsage : uint8_t {
 		RESOURCE_USAGE_NONE,
 		RESOURCE_USAGE_COPY_FROM,
 		RESOURCE_USAGE_COPY_TO,
@@ -181,7 +181,7 @@ public:
 	};
 
 	struct ResourceTracker {
-		uint32_t reference_count = 0;
+		// Keep the indices reset on first access in a new frame together.
 		int64_t command_frame = -1;
 		int32_t command_index = -1;
 		uint32_t usage_index = UINT32_MAX;
@@ -191,11 +191,12 @@ public:
 		int32_t read_slice_command_list_index = -1;
 		int32_t write_command_or_list_index = -1;
 		int32_t draw_list_index = -1;
-		ResourceUsage draw_list_usage = RESOURCE_USAGE_NONE;
 		int32_t compute_list_index = -1;
 		int32_t raytracing_list_index = -1;
-		ResourceUsage compute_list_usage = RESOURCE_USAGE_NONE;
-		ResourceUsage raytracing_list_usage = RESOURCE_USAGE_NONE;
+		int32_t texture_slice_command_index = -1;
+		bool write_command_list_enabled = false;
+		bool in_parent_dirty_list = false;
+		bool is_discardable = false;
 		ResourceUsage usage = RESOURCE_USAGE_NONE;
 		BitField<RDD::BarrierAccessBits> usage_access = {};
 		RDD::BufferID buffer_driver_id;
@@ -204,14 +205,16 @@ public:
 		RDD::TextureSubresourceRange texture_subresources;
 		Size2i texture_size;
 		uint32_t texture_usage = 0;
-		int32_t texture_slice_command_index = -1;
+		uint32_t reference_count = 0;
 		ResourceTracker *parent = nullptr;
 		ResourceTracker *dirty_shared_list = nullptr;
 		ResourceTracker *next_shared = nullptr;
 		Rect2i texture_slice_or_dirty_rect;
-		bool in_parent_dirty_list = false;
-		bool write_command_list_enabled = false;
-		bool is_discardable = false;
+#ifdef DEV_ENABLED
+		ResourceUsage draw_list_usage = RESOURCE_USAGE_NONE;
+		ResourceUsage compute_list_usage = RESOURCE_USAGE_NONE;
+		ResourceUsage raytracing_list_usage = RESOURCE_USAGE_NONE;
+#endif
 
 		_FORCE_INLINE_ void reset_if_outdated(int64_t new_command_frame) {
 			if (new_command_frame != command_frame) {

@@ -915,8 +915,8 @@ RenderingDevice::Buffer *RenderingDevice::_get_buffer_from_owner(RID p_buffer) {
 	return buffer;
 }
 
-Error RenderingDevice::_buffer_initialize(Buffer *p_buffer, Span<uint8_t> p_data, uint32_t p_required_align) {
-	if (p_buffer->alloc_type == RDD::MEMORY_ALLOCATION_TYPE_GPU_MAPPABLE) {
+Error RenderingDevice::_buffer_initialize(Buffer *p_buffer, Span<uint8_t> p_data, RDD::MemoryAllocationType p_alloc_type, uint32_t p_required_align) {
+	if (p_alloc_type == RDD::MEMORY_ALLOCATION_TYPE_GPU_MAPPABLE) {
 		// Copy directly to the buffer if available.
 		uint8_t *data_ptr = driver->buffer_map(p_buffer->driver_id);
 		ERR_FAIL_NULL_V(data_ptr, ERR_CANT_CREATE);
@@ -1540,9 +1540,8 @@ RID RenderingDevice::storage_buffer_create(uint32_t p_size_bytes, Span<uint8_t> 
 		buffer.usage.set_flag(RDD::BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT);
 	}
 
-	buffer.alloc_type = _get_buffer_alloc_type(!p_data.is_empty(), Thread::get_caller_id());
-
-	buffer.driver_id = driver->buffer_create(buffer.size, buffer.usage, buffer.alloc_type, frames_drawn);
+	const RDD::MemoryAllocationType alloc_type = _get_buffer_alloc_type(!p_data.is_empty(), Thread::get_caller_id());
+	buffer.driver_id = driver->buffer_create(buffer.size, buffer.usage, alloc_type, frames_drawn);
 	ERR_FAIL_COND_V(!buffer.driver_id, RID());
 
 	// Storage buffers are assumed to be mutable.
@@ -1550,7 +1549,7 @@ RID RenderingDevice::storage_buffer_create(uint32_t p_size_bytes, Span<uint8_t> 
 	buffer.draw_tracker->buffer_driver_id = buffer.driver_id;
 
 	if (p_data.size()) {
-		_buffer_initialize(&buffer, p_data);
+		_buffer_initialize(&buffer, p_data, alloc_type);
 	}
 
 	buffer_memory.add(buffer.size);
@@ -1588,7 +1587,7 @@ RID RenderingDevice::texture_buffer_create(uint32_t p_size_elements, DataFormat 
 	}
 
 	if (p_data.size()) {
-		_buffer_initialize(&texture_buffer, p_data);
+		_buffer_initialize(&texture_buffer, p_data, RDD::MEMORY_ALLOCATION_TYPE_GPU);
 	}
 
 	buffer_memory.add(size_bytes);
@@ -3931,9 +3930,8 @@ RID RenderingDevice::vertex_buffer_create(uint32_t p_size_bytes, Span<uint8_t> p
 		buffer.usage.set_flag(RDD::BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT);
 	}
 
-	buffer.alloc_type = _get_buffer_alloc_type(!p_data.is_empty(), Thread::get_caller_id());
-
-	buffer.driver_id = driver->buffer_create(buffer.size, buffer.usage, buffer.alloc_type, frames_drawn);
+	const RDD::MemoryAllocationType alloc_type = _get_buffer_alloc_type(!p_data.is_empty(), Thread::get_caller_id());
+	buffer.driver_id = driver->buffer_create(buffer.size, buffer.usage, alloc_type, frames_drawn);
 	ERR_FAIL_COND_V(!buffer.driver_id, RID());
 
 	// Vertex buffers are assumed to be immutable unless they don't have initial data or they've been marked for storage explicitly.
@@ -3943,7 +3941,7 @@ RID RenderingDevice::vertex_buffer_create(uint32_t p_size_bytes, Span<uint8_t> p
 	}
 
 	if (p_data.size()) {
-		_buffer_initialize(&buffer, p_data);
+		_buffer_initialize(&buffer, p_data, alloc_type);
 	}
 
 	buffer_memory.add(buffer.size);
@@ -4155,9 +4153,8 @@ RID RenderingDevice::index_buffer_create(uint32_t p_index_count, IndexBufferForm
 		index_buffer.usage.set_flag(RDD::BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT);
 	}
 
-	index_buffer.alloc_type = _get_buffer_alloc_type(!p_data.is_empty(), Thread::get_caller_id());
-
-	index_buffer.driver_id = driver->buffer_create(index_buffer.size, index_buffer.usage, index_buffer.alloc_type, frames_drawn);
+	const RDD::MemoryAllocationType alloc_type = _get_buffer_alloc_type(!p_data.is_empty(), Thread::get_caller_id());
+	index_buffer.driver_id = driver->buffer_create(index_buffer.size, index_buffer.usage, alloc_type, frames_drawn);
 	ERR_FAIL_COND_V(!index_buffer.driver_id, RID());
 
 	// Index buffers are assumed to be immutable unless they don't have initial data.
@@ -4167,7 +4164,7 @@ RID RenderingDevice::index_buffer_create(uint32_t p_index_count, IndexBufferForm
 	}
 
 	if (p_data.size()) {
-		_buffer_initialize(&index_buffer, p_data);
+		_buffer_initialize(&index_buffer, p_data, alloc_type);
 	}
 
 	buffer_memory.add(index_buffer.size);
@@ -4190,7 +4187,6 @@ RID RenderingDevice::index_array_create(RID p_index_buffer, uint32_t p_index_off
 	ERR_FAIL_COND_V(p_index_offset + p_index_count > index_buffer->index_count, RID());
 
 	IndexArray index_array;
-	index_array.max_index = index_buffer->max_index;
 	index_array.driver_id = index_buffer->driver_id;
 	index_array.draw_tracker = index_buffer->draw_tracker;
 	index_array.offset = p_index_offset;
@@ -4421,9 +4417,8 @@ RID RenderingDevice::uniform_buffer_create(uint32_t p_size_bytes, Span<uint8_t> 
 		buffer.usage.clear_flag(RDD::BUFFER_USAGE_TRANSFER_TO_BIT);
 	}
 
-	buffer.alloc_type = _get_buffer_alloc_type(!p_data.is_empty(), Thread::get_caller_id());
-
-	buffer.driver_id = driver->buffer_create(buffer.size, buffer.usage, buffer.alloc_type, frames_drawn);
+	const RDD::MemoryAllocationType alloc_type = _get_buffer_alloc_type(!p_data.is_empty(), Thread::get_caller_id());
+	buffer.driver_id = driver->buffer_create(buffer.size, buffer.usage, alloc_type, frames_drawn);
 	ERR_FAIL_COND_V(!buffer.driver_id, RID());
 
 	// Uniform buffers are assumed to be immutable unless they don't have initial data.
@@ -4433,7 +4428,7 @@ RID RenderingDevice::uniform_buffer_create(uint32_t p_size_bytes, Span<uint8_t> 
 	}
 
 	if (p_data.size()) {
-		_buffer_initialize(&buffer, p_data);
+		_buffer_initialize(&buffer, p_data, alloc_type);
 	}
 
 	buffer_memory.add(buffer.size);
@@ -5116,7 +5111,6 @@ RID RenderingDevice::render_pipeline_create(RID p_shader, FramebufferFormatID p_
 	pipeline.stage_bits = shader->stage_bits;
 
 #ifdef DEBUG_ENABLED
-	pipeline.validation.dynamic_state = p_dynamic_state_flags;
 	pipeline.validation.framebuffer_format = p_framebuffer_format;
 	pipeline.validation.render_pass = p_for_render_pass;
 	pipeline.validation.vertex_format = p_vertex_format;
@@ -5271,7 +5265,7 @@ Error RenderingDevice::_raytracing_pipeline_create_sbt_buffer(RDD::RaytracingPip
 		ERR_FAIL_V(ERR_CANT_CREATE);
 	}
 
-	Error err = _buffer_initialize(&r_sbt_buffer, sbt_data);
+	Error err = _buffer_initialize(&r_sbt_buffer, sbt_data, RDD::MEMORY_ALLOCATION_TYPE_GPU);
 	if (unlikely(err != OK)) {
 		driver->buffer_free(r_sbt_buffer.driver_id);
 		ERR_FAIL_V(err);
@@ -5906,7 +5900,6 @@ void RenderingDevice::draw_list_bind_render_pipeline(DrawListID p_list, RID p_re
 #ifdef DEBUG_ENABLED
 	// Update render pass pipeline info.
 	draw_list.validation.pipeline_active = true;
-	draw_list.validation.pipeline_dynamic_state = pipeline->validation.dynamic_state;
 	draw_list.validation.pipeline_vertex_format = pipeline->validation.vertex_format;
 	draw_list.validation.pipeline_uses_restart_indices = pipeline->validation.uses_restart_indices;
 	draw_list.validation.pipeline_primitive_divisor = pipeline->validation.primitive_divisor;
@@ -6108,9 +6101,6 @@ void RenderingDevice::draw_list_bind_index_array(DrawListID p_list, RID p_index_
 	_check_transfer_worker_index_array(index_array);
 
 	draw_list.state.index_array = p_index_array;
-#ifdef DEBUG_ENABLED
-	draw_list.validation.index_array_max_index = index_array->max_index;
-#endif
 	draw_list.validation.index_array_count = index_array->indices;
 
 	const uint64_t offset_bytes = index_array->offset * (index_array->format == INDEX_BUFFER_FORMAT_UINT16 ? sizeof(uint16_t) : sizeof(uint32_t));
