@@ -39,6 +39,7 @@
 #include <io.h>
 #include <share.h> // _SH_DENYNO
 #include <shlwapi.h>
+#include <bcrypt.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <tchar.h>
@@ -352,6 +353,45 @@ uint64_t FileAccessWindows::get_buffer(uint8_t *p_dst, uint64_t p_length) const 
 
 Error FileAccessWindows::get_error() const {
 	return last_error;
+}
+
+String FileAccess::get_sha256(const String &p_file) {
+	// Keep packed and virtual resources on their own readers. Only the streaming
+	// digest uses the system provider, which can select a hardware implementation.
+	Ref<FileAccess> file = FileAccess::open(p_file, READ);
+	if (file.is_null()) {
+		return String();
+	}
+	BCRYPT_HASH_HANDLE hash = nullptr;
+	if (!BCRYPT_SUCCESS(BCryptCreateHash(BCRYPT_SHA256_ALG_HANDLE, &hash, nullptr, 0, nullptr, 0, 0))) {
+		return String();
+	}
+
+	uint8_t buffer[32768];
+	bool valid = true;
+	while (true) {
+		const uint64_t count = file->get_buffer(buffer, sizeof(buffer));
+		const Error err = file->get_error();
+		if (count > sizeof(buffer) || (err != OK && err != ERR_FILE_EOF)) {
+			valid = false;
+			break;
+		}
+		if (count == 0) {
+			break;
+		}
+		if (!BCRYPT_SUCCESS(BCryptHashData(hash, buffer, ULONG(count), 0))) {
+			valid = false;
+			break;
+		}
+		if (err == ERR_FILE_EOF) {
+			break;
+		}
+	}
+
+	uint8_t digest[32];
+	valid = valid && BCRYPT_SUCCESS(BCryptFinishHash(hash, digest, sizeof(digest), 0));
+	BCryptDestroyHash(hash);
+	return valid ? String::hex_encode_buffer(digest, sizeof(digest)) : String();
 }
 
 Error FileAccessWindows::resize(int64_t p_length) {

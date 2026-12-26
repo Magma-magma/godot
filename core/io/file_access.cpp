@@ -985,6 +985,8 @@ String FileAccess::get_multiple_md5(const Vector<String> &p_file) {
 	return String::md5(hash);
 }
 
+// Windows streams the same FileAccess inputs through CNG in file_access_windows.cpp.
+#ifndef WINDOWS_ENABLED
 String FileAccess::get_sha256(const String &p_file) {
 	Ref<FileAccess> f = FileAccess::open(p_file, READ);
 	if (f.is_null()) {
@@ -1011,6 +1013,7 @@ String FileAccess::get_sha256(const String &p_file) {
 
 	return String::hex_encode_buffer(hash, 32);
 }
+#endif
 
 void FileAccess::_bind_methods() {
 	ClassDB::bind_static_method("FileAccess", D_METHOD("open", "path", "flags"), &FileAccess::_open);
