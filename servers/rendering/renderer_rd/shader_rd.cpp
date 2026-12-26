@@ -235,22 +235,10 @@ RID ShaderRD::version_create(bool p_embedded) {
 	//initialize() was never called
 	ERR_FAIL_COND_V(group_to_variant_map.is_empty(), RID());
 
-	Version version;
-	version.dirty = true;
-	version.valid = false;
-	version.initialize_needed = true;
-	version.embedded = p_embedded;
-	version.variants.clear();
-	version.variant_data.clear();
-
-	version.mutex = memnew(Mutex);
-	RID rid = version_owner.make_rid(version);
-	{
-		MutexLock lock(versions_mutex);
-		version_mutexes.insert(rid, version.mutex);
-	}
+	RID rid = version_owner.make_rid();
 
 	if (p_embedded) {
+		version_owner.get_or_null(rid)->embedded = true;
 		MutexLock lock(shader_versions_embedded_set_mutex);
 		shader_versions_embedded_set.insert({ this, rid });
 	}
@@ -259,7 +247,8 @@ RID ShaderRD::version_create(bool p_embedded) {
 }
 
 void ShaderRD::_initialize_version(Version *p_version) {
-	_clear_version(p_version);
+	_compile_ensure_finished(p_version);
+	_free_version_variants(p_version);
 
 	p_version->valid = false;
 	p_version->dirty = false;
@@ -270,20 +259,14 @@ void ShaderRD::_initialize_version(Version *p_version) {
 	p_version->group_loaded_from_cache.resize_initialized(group_enabled.size());
 }
 
-void ShaderRD::_clear_version(Version *p_version) {
-	_compile_ensure_finished(p_version);
-
-	// Clear versions if they exist.
-	if (!p_version->variants.is_empty()) {
-		for (int i = 0; i < variant_defines.size(); i++) {
-			if (p_version->variants[i].is_valid()) {
-				RD::get_singleton()->free_rid(p_version->variants[i]);
-			}
+void ShaderRD::_free_version_variants(Version *p_version) {
+	for (RID variant : p_version->variants) {
+		if (variant.is_valid()) {
+			RD::get_singleton()->free_rid(variant);
 		}
-
-		p_version->variants.clear();
-		p_version->variant_data.clear();
 	}
+	p_version->variants.clear();
+	p_version->variant_data.clear();
 }
 
 void ShaderRD::_build_variant_code(StringBuilder &builder, uint32_t p_variant, const Version *p_version, const StageTemplate &p_template) {
@@ -451,7 +434,7 @@ RenderingServerTypes::ShaderNativeSourceCode ShaderRD::version_get_native_source
 	RenderingServerTypes::ShaderNativeSourceCode source_code;
 	ERR_FAIL_NULL_V(version, source_code);
 
-	MutexLock lock(*version->mutex);
+	MutexLock lock(version->mutex);
 
 	source_code.versions.resize(variant_defines.size());
 
@@ -774,32 +757,33 @@ void ShaderRD::_compile_version_end(Version *p_version, int p_group) {
 	}
 
 	if (!all_valid) {
-		// Clear versions if they exist.
-		for (int i = 0; i < variant_defines.size(); i++) {
-			if (!variants_enabled[i] || !group_enabled[variant_defines[i].group]) {
-				continue; // Disabled.
-			}
-			if (!p_version->variants[i].is_null()) {
-				RD::get_singleton()->free_rid(p_version->variants[i]);
+		// Other groups may still be writing into the same version's arrays.
+		for (WorkerThreadPool::GroupID task : p_version->group_compilation_tasks) {
+			if (task != 0) {
+				WorkerThreadPool::get_singleton()->wait_for_group_task_completion(task);
 			}
 		}
-
-		p_version->variants.clear();
-		p_version->variant_data.clear();
+		p_version->group_compilation_tasks.fill(0);
+		p_version->valid = false;
+		_free_version_variants(p_version);
 		return;
 	}
 #if ENABLE_SHADER_CACHE
-	else if (shader_cache_user_dir_valid && !p_version->group_loaded_from_cache[p_group]) {
+	if (shader_cache_user_dir_valid && !p_version->group_loaded_from_cache[p_group]) {
 		_save_to_cache(p_version, p_group);
 	}
 #endif
 
+	// The cache writer is synchronous. Other groups still own their bytecode.
+	for (int variant_id : group_to_variant_map[p_group]) {
+		p_version->variant_data.write[variant_id].clear();
+	}
 	p_version->valid = true;
 }
 
 void ShaderRD::_compile_ensure_finished(Version *p_version) {
 	// Wait for compilation of existing groups if necessary.
-	for (int i = 0; i < group_enabled.size(); i++) {
+	for (int i = 0; i < p_version->group_compilation_tasks.size(); i++) {
 		_compile_version_end(p_version, i);
 	}
 }
@@ -835,7 +819,7 @@ void ShaderRD::version_set_code(RID p_version, const HashMap<String, String> &p_
 	Version *version = version_owner.get_or_null(p_version);
 	ERR_FAIL_NULL(version);
 
-	MutexLock lock(*version->mutex);
+	MutexLock lock(version->mutex);
 
 	_compile_ensure_finished(version);
 
@@ -852,7 +836,7 @@ void ShaderRD::version_set_compute_code(RID p_version, const HashMap<String, Str
 	Version *version = version_owner.get_or_null(p_version);
 	ERR_FAIL_NULL(version);
 
-	MutexLock lock(*version->mutex);
+	MutexLock lock(version->mutex);
 
 	_compile_ensure_finished(version);
 
@@ -868,6 +852,7 @@ void ShaderRD::version_set_raytracing_code(RID p_version, const HashMap<String, 
 	Version *version = version_owner.get_or_null(p_version);
 	ERR_FAIL_NULL(version);
 
+	MutexLock lock(version->mutex);
 	version->raygen_globals = p_raygen_globals.utf8();
 	version->any_hit_globals = p_any_hit_globals.utf8();
 	version->closest_hit_globals = p_closest_hit_globals.utf8();
@@ -882,7 +867,7 @@ bool ShaderRD::version_is_valid(RID p_version) {
 	Version *version = version_owner.get_or_null(p_version);
 	ERR_FAIL_NULL_V(version, false);
 
-	MutexLock lock(*version->mutex);
+	MutexLock lock(version->mutex);
 
 	if (version->dirty) {
 		_initialize_version(version);
@@ -902,22 +887,18 @@ bool ShaderRD::version_is_valid(RID p_version) {
 
 bool ShaderRD::version_free(RID p_version) {
 	if (version_owner.owns(p_version)) {
-		{
-			MutexLock lock(versions_mutex);
-			version_mutexes.erase(p_version);
-		}
-
 		Version *version = version_owner.get_or_null(p_version);
 		if (version->embedded) {
 			MutexLock lock(shader_versions_embedded_set_mutex);
 			shader_versions_embedded_set.erase({ this, p_version });
 		}
 
-		version->mutex->lock();
-		_clear_version(version);
+		{
+			MutexLock lock(version->mutex);
+			_compile_ensure_finished(version);
+			_free_version_variants(version);
+		}
 		version_owner.free(p_version);
-		version->mutex->unlock();
-		memdelete(version->mutex);
 	} else {
 		return false;
 	}
@@ -957,9 +938,11 @@ void ShaderRD::enable_group(int p_group) {
 	// Compile all versions again to include the new group.
 	for (const RID &version_rid : version_owner.get_owned_list()) {
 		Version *version = version_owner.get_or_null(version_rid);
-		version->mutex->lock();
-		_compile_version_start(version, p_group);
-		version->mutex->unlock();
+		MutexLock lock(version->mutex);
+		// New or dirty versions start all enabled groups together on first use.
+		if (!version->dirty && !version->variants.is_empty()) {
+			_compile_version_start(version, p_group);
+		}
 	}
 }
 

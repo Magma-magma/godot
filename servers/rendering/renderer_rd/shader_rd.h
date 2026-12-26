@@ -69,7 +69,7 @@ private:
 	Vector<uint64_t> dynamic_buffers;
 
 	struct Version {
-		Mutex *mutex = nullptr;
+		Mutex mutex;
 		CharString uniforms;
 		CharString vertex_globals;
 		CharString compute_globals;
@@ -87,10 +87,10 @@ private:
 		Vector<Vector<uint8_t>> variant_data;
 		Vector<RID> variants;
 
-		bool valid;
-		bool dirty;
-		bool initialize_needed;
-		bool embedded;
+		bool valid = false;
+		bool dirty = true;
+		bool initialize_needed = true;
+		bool embedded = false;
 	};
 
 	struct CompileData {
@@ -102,15 +102,13 @@ private:
 	void _compile_variant(uint32_t p_variant, CompileData p_data);
 
 	void _initialize_version(Version *p_version);
-	void _clear_version(Version *p_version);
+	void _free_version_variants(Version *p_version);
 	void _compile_version_start(Version *p_version, int p_group);
 	void _compile_version_end(Version *p_version, int p_group);
 	void _compile_ensure_finished(Version *p_version);
 	void _allocate_placeholders(Version *p_version, int p_group);
 
 	RID_Owner<Version, true> version_owner;
-	Mutex versions_mutex;
-	HashMap<RID, Mutex *> version_mutexes;
 
 	struct StageTemplate {
 		struct Chunk {
@@ -206,7 +204,7 @@ public:
 		Version *version = version_owner.get_or_null(p_version);
 		ERR_FAIL_NULL_V(version, RID());
 
-		MutexLock lock(*version->mutex);
+		MutexLock lock(version->mutex);
 
 		if (version->dirty) {
 			_initialize_version(version);
