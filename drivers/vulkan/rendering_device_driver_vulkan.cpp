@@ -4549,16 +4549,41 @@ static VkShaderStageFlagBits RD_STAGE_TO_VK_SHADER_STAGE_BITS[RDD::SHADER_STAGE_
 	VK_SHADER_STAGE_INTERSECTION_BIT_KHR,
 };
 
+static bool _decode_vulkan_stage(const RenderingShaderContainer::Shader &p_shader, PackedByteArray &r_spirv, PackedByteArray &r_scratch) {
+	const PackedByteArray *input = &p_shader.code_compressed_bytes;
+	if (p_shader.code_decompressed_size > 0) {
+		r_scratch.resize(p_shader.code_decompressed_size);
+		if (!RenderingShaderContainer::decompress_code(input->ptr(), input->size(), p_shader.code_compression_flags, r_scratch.ptrw(), r_scratch.size())) {
+			return false;
+		}
+		input = &r_scratch;
+	}
+
+	if (p_shader.code_compression_flags & RenderingShaderContainerVulkan::COMPRESSION_FLAG_SMOLV) {
+		r_spirv.resize(smolv::GetDecodedBufferSize(input->ptr(), input->size()));
+		return !r_spirv.is_empty() && smolv::Decode(input->ptr(), input->size(), r_spirv.ptrw(), r_spirv.size());
+	}
+	r_spirv = *input;
+	return !r_spirv.is_empty();
+}
+
 void RenderingDeviceDriverVulkan::ShaderSpecialization::prepare() {
 	// Several pipeline workers can specialize the same shader at once.
 	// Only the first request parses the modules. Later optimizations read immutable stages.
 	MutexLock lock(mutex);
-	if (spirv.is_empty()) {
+	if (pending.is_empty()) {
 		return;
 	}
 
-	stages.reserve(spirv.size());
-	for (const PackedByteArray &code : spirv) {
+	PackedByteArray code;
+	PackedByteArray scratch;
+	stages.reserve(pending.size());
+	for (const RenderingShaderContainer::Shader &stage : pending) {
+		if (!_decode_vulkan_stage(stage, code, scratch)) {
+			ERR_PRINT("Failed to decode shader for specialization. Using the original Vulkan module.");
+			stages.push_back(respv::Shader());
+			continue;
+		}
 		respv::Shader parsed(code.ptr(), code.size(), true);
 		// Inlining owns its words. An empty stage uses the Vulkan specialization path.
 		parsed.extSpirvWords = nullptr;
@@ -4571,7 +4596,7 @@ void RenderingDeviceDriverVulkan::ShaderSpecialization::prepare() {
 		// Compact the parser's temporary vectors to their used lengths.
 		stages.push_back(parsed);
 	}
-	spirv.reset();
+	pending.clear();
 }
 
 RDD::ShaderID RenderingDeviceDriverVulkan::shader_create_from_container(const Ref<RenderingShaderContainer> &p_shader_container, const Vector<ImmutableSampler> &p_immutable_samplers) {
@@ -4687,39 +4712,11 @@ RDD::ShaderID RenderingDeviceDriverVulkan::shader_create_from_container(const Re
 	shader_info.spirv_stage_bytes.reserve(stage_count);
 #endif
 
-	TightLocalVector<PackedByteArray> specialization_code;
-	if (defer_respv) {
-		specialization_code.reserve(stage_count);
-	}
-
 	for (int i = 0; i < stage_count; i++) {
 		const RenderingShaderContainer::Shader &shader = p_shader_container->shaders[i];
-		bool requires_decompression = (shader.code_decompressed_size > 0);
-		if (requires_decompression) {
-			decompressed_code.resize(shader.code_decompressed_size);
-			bool decompressed = p_shader_container->decompress_code(shader.code_compressed_bytes.ptr(), shader.code_compressed_bytes.size(), shader.code_compression_flags, decompressed_code.ptrw(), decompressed_code.size());
-			if (!decompressed) {
-				error_text = vformat("Failed to decompress code on shader stage %s.", String(SHADER_STAGE_NAMES[shader_refl.stages_vector[i]]));
-				break;
-			}
-		}
-
-		const uint8_t *smolv_input = requires_decompression ? decompressed_code.ptr() : shader.code_compressed_bytes.ptr();
-		uint32_t smolv_input_size = requires_decompression ? decompressed_code.size() : shader.code_compressed_bytes.size();
-		if (shader.code_compression_flags & RenderingShaderContainerVulkan::COMPRESSION_FLAG_SMOLV) {
-			decoded_spirv.resize(smolv::GetDecodedBufferSize(smolv_input, smolv_input_size));
-			if (decoded_spirv.is_empty()) {
-				error_text = vformat("Malformed smolv input on shader stage %s.", String(SHADER_STAGE_NAMES[shader_refl.stages_vector[i]]));
-				break;
-			}
-
-			if (!smolv::Decode(smolv_input, smolv_input_size, decoded_spirv.ptrw(), decoded_spirv.size())) {
-				error_text = vformat("Malformed smolv input on shader stage %s.", String(SHADER_STAGE_NAMES[shader_refl.stages_vector[i]]));
-				break;
-			}
-		} else {
-			decoded_spirv.resize(smolv_input_size);
-			memcpy(decoded_spirv.ptrw(), smolv_input, decoded_spirv.size());
+		if (!_decode_vulkan_stage(shader, decoded_spirv, decompressed_code)) {
+			error_text = vformat("Failed to decode SPIR-V for shader stage %s.", String(SHADER_STAGE_NAMES[shader_refl.stages_vector[i]]));
+			break;
 		}
 
 #if RECORD_PIPELINE_STATISTICS
@@ -4773,9 +4770,6 @@ RDD::ShaderID RenderingDeviceDriverVulkan::shader_create_from_container(const Re
 		create_info.module = vk_module;
 		create_info.pName = "main";
 		shader_info.vk_stages_create_info.push_back(create_info);
-		if (defer_respv) {
-			specialization_code.push_back(std::move(decoded_spirv));
-		}
 	}
 
 	// Descriptor sets.
@@ -4853,7 +4847,8 @@ RDD::ShaderID RenderingDeviceDriverVulkan::shader_create_from_container(const Re
 	*shader_info_ptr = std::move(shader_info);
 	if (defer_respv) {
 		shader_info_ptr->specialization = memnew(ShaderSpecialization);
-		shader_info_ptr->specialization->spirv = std::move(specialization_code);
+		// Share just the encoded stages. The full container and reflection can now be released.
+		shader_info_ptr->specialization->pending = p_shader_container->shaders;
 	}
 	return ShaderID(shader_info_ptr);
 }

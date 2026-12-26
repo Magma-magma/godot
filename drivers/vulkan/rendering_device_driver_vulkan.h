@@ -489,7 +489,7 @@ public:
 private:
 	struct ShaderSpecialization {
 		BinaryMutex mutex;
-		TightLocalVector<PackedByteArray> spirv;
+		Vector<RenderingShaderContainer::Shader> pending;
 		TightLocalVector<respv::Shader> stages;
 
 		void prepare();
