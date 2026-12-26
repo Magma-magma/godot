@@ -97,7 +97,8 @@ void RenderSceneBuffersRD::update_sizes(NamedTexture &p_named_texture) {
 }
 
 void RenderSceneBuffersRD::free_named_texture(NamedTexture &p_named_texture) {
-	if (p_named_texture.texture.is_valid()) {
+	// Named views and slices share their source's context. RD frees them with the source.
+	if (!p_named_texture.is_view && p_named_texture.texture.is_valid()) {
 		RD::get_singleton()->free_rid(p_named_texture.texture);
 	}
 	p_named_texture.texture = RID();
@@ -375,6 +376,7 @@ RID RenderSceneBuffersRD::create_texture_view(const StringName &p_context, const
 
 	view_texture.format = named_texture->format;
 	view_texture.is_unique = named_texture->is_unique;
+	view_texture.is_view = true;
 	view_texture.sizes = named_texture->sizes;
 
 	view_texture.texture = RD::get_singleton()->texture_create_shared(p_view, named_texture->texture);
