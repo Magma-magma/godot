@@ -8946,19 +8946,20 @@ Vector<uint8_t> RenderingDevice::_load_pipeline_cache() {
 void RenderingDevice::update_pipeline_cache(bool p_closing) {
 	ERR_FAIL_COND(!pipeline_cache_enabled);
 
-	_THREAD_SAFE_METHOD_
-
-	{
-		bool still_saving = pipeline_cache_save_task != WorkerThreadPool::INVALID_TASK_ID && !WorkerThreadPool::get_singleton()->is_task_completed(pipeline_cache_save_task);
-		if (still_saving) {
-			if (p_closing) {
-				WorkerThreadPool::get_singleton()->wait_for_task_completion(pipeline_cache_save_task);
-				pipeline_cache_save_task = WorkerThreadPool::INVALID_TASK_ID;
-			} else {
-				// We can't save until the currently running save is done. We'll retry next time; worst case, we'll save when exiting.
-				return;
-			}
+	MutexLock lock(_thread_safe_);
+	if (pipeline_cache_save_task != WorkerThreadPool::INVALID_TASK_ID) {
+		WorkerThreadPool *pool = WorkerThreadPool::get_singleton();
+		if (p_closing) {
+			// finalize() has stopped pipeline creation. The writer takes this lock to serialize.
+			lock.temp_unlock();
+			pool->wait_for_task_completion(pipeline_cache_save_task);
+			lock.temp_relock();
+		} else if (pool->is_task_completed(pipeline_cache_save_task)) {
+			pool->wait_for_task_completion(pipeline_cache_save_task);
+		} else {
+			return;
 		}
+		pipeline_cache_save_task = WorkerThreadPool::INVALID_TASK_ID;
 	}
 
 	{

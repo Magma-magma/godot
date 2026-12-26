@@ -597,12 +597,12 @@ private:
 		uint32_t driver_version = 0;
 		uint8_t uuid[VK_UUID_SIZE] = {};
 		uint8_t driver_abi = 0;
+		uint8_t padding[3] = {};
 	};
 
 	struct PipelineCache {
-		String file_path;
+		PipelineCacheHeader header;
 		size_t current_size = 0;
-		Vector<uint8_t> buffer; // Header then data.
 		VkPipelineCache vk_cache = VK_NULL_HANDLE;
 	};
 
