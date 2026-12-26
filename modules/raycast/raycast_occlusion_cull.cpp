@@ -595,6 +595,10 @@ void RaycastOcclusionCull::_init_embree() {
 #endif
 
 	String settings = vformat("threads=%d", MAX(1, OS::get_singleton()->get_processor_count() - 2));
+#ifdef WINDOWS_ENABLED
+	// Embree pins by system index, which can put threads outside the launcher's CPU mask.
+	settings += ",set_affinity=0";
+#endif
 	ebr_device = rtcNewDevice(settings.utf8().ptr());
 }
 
