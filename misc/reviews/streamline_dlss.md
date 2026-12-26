@@ -180,17 +180,19 @@ visible effect has been established.
 **Fix:** return before the first image access when either coordinate is outside `params.resolution`, as
 `taa_resolve.glsl` does.
 
-## 14. Lossy renderer optimizations are on by default
+## 14. The lossy optimization policy is duplicated, and one automatic preset is overridden
 
-`servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp:58` and
-`servers/rendering/renderer_rd/renderer_scene_render_rd.cpp:1182`
+`servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp:58`,
+`servers/rendering/renderer_rd/renderer_scene_render_rd.cpp:1182` and
+`servers/rendering/renderer_rd/effects/dlss.cpp:400`
 
-Both helpers return true when their environment variables are missing, so every project gets the lossy depth prepass, shadow and
-filter shortcuts. This code predates the two reviewed commits. Separately, `dlss.cpp:400` selects preset K for the
-Ultra Quality mode when the preset is automatic, while the other modes use the SDK default.
+Two helpers repeat the same environment policy: a per-feature variable wins, then the shared lossy variable, and the
+optimizations are on when neither is set. The owner confirmed that this default is intentional in this fork. The helpers
+predate the two reviewed commits.
 
-**How it fails:** a project runs on this engine without setting the variables. It gets reduced material and shadow quality
-that it never asked for.
+Separately, an automatic DLSS preset selects K for the Ultra Quality mode, while every other mode uses the SDK default.
 
-**Fix:** make the lossy options opt-in and let each project choose its policy. Use the SDK default for every automatic
-preset.
+**How it fails:** a later change to one helper leaves the other behind, and the same variables then mean different things
+for shadows and depth. For the preset, a project that asks for the SDK default gets K in Ultra Quality mode.
+
+**Fix:** share one helper and keep the current precedence and default. Use the SDK default for every automatic preset.
