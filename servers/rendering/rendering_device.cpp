@@ -7136,10 +7136,9 @@ RenderingDevice::TransferWorker *RenderingDevice::_acquire_transfer_worker(uint3
 	}
 
 	uint32_t alignment_offset = _get_alignment_offset(transfer_worker->staging_buffer_size_in_use, p_required_align);
-	transfer_worker->max_transfer_size = MAX(transfer_worker->max_transfer_size, p_transfer_size);
 
 	uint32_t required_size = transfer_worker->staging_buffer_size_in_use + p_transfer_size + alignment_offset;
-	if (required_size > transfer_worker->staging_buffer_size_allocated) {
+	if (required_size > transfer_worker->staging_buffer_size_allocated || transfer_worker->staging_buffer_target != 0) {
 		// If there's not enough bytes to use on the staging buffer, we submit everything pending from the worker and wait for the work to be finished.
 		if (transfer_worker->recording) {
 			_end_transfer_worker(transfer_worker);
@@ -7152,10 +7151,13 @@ RenderingDevice::TransferWorker *RenderingDevice::_acquire_transfer_worker(uint3
 
 		alignment_offset = 0;
 
-		// If the staging buffer can't fit the transfer, we recreate the buffer.
-		const uint32_t expected_buffer_size_minimum = 16 * 1024;
-		uint32_t expected_buffer_size = MAX(transfer_worker->max_transfer_size, expected_buffer_size_minimum);
-		if (expected_buffer_size > transfer_worker->staging_buffer_size_allocated) {
+		// Apply a requested shrink only after the usual fence wait. A returning
+		// large upload may already need the original capacity again.
+		const uint32_t target = transfer_worker->staging_buffer_target;
+		transfer_worker->staging_buffer_target = 0;
+		const uint32_t expected_buffer_size = MAX(MAX(p_transfer_size, 16u * 1024), target);
+		if (expected_buffer_size > transfer_worker->staging_buffer_size_allocated ||
+				(target != 0 && expected_buffer_size <= transfer_worker->staging_buffer_size_allocated / 2)) {
 			if (transfer_worker->staging_buffer.id != 0) {
 				driver->buffer_free(transfer_worker->staging_buffer);
 			}
@@ -7215,6 +7217,7 @@ void RenderingDevice::_submit_transfer_worker(TransferWorker *p_transfer_worker,
 
 	driver->command_queue_execute_and_present(transfer_queue, {}, p_transfer_worker->command_buffer, signal, p_transfer_worker->command_fence, {});
 	p_transfer_worker->submitted = true;
+	p_transfer_worker->staging_buffer_peak = MAX(p_transfer_worker->staging_buffer_peak, p_transfer_worker->staging_buffer_size_in_use);
 
 	{
 		MutexLock lock(p_transfer_worker->operations_mutex);
@@ -7341,12 +7344,44 @@ void RenderingDevice::_wait_for_transfer_workers() {
 	}
 }
 
+void RenderingDevice::_trim_transfer_worker_buffers() {
+	if (!transfer_worker_pool_mutex.try_lock()) {
+		return;
+	}
+
+	constexpr uint32_t reserve = 2 * 1024 * 1024;
+	for (uint32_t index : transfer_worker_pool_available_list) {
+		TransferWorker *worker = transfer_worker_pool[index];
+		MutexLock worker_lock(worker->thread_mutex);
+		const uint32_t peak = worker->staging_buffer_peak;
+		worker->staging_buffer_peak = 0;
+		if (worker->recording || worker->staging_buffer_size_allocated <= reserve || peak > worker->staging_buffer_size_allocated / 4) {
+			continue;
+		}
+
+		worker->staging_buffer_target = MAX(reserve, peak * 2);
+		if (peak == 0) {
+			// No submissions during the entire window. Retire the previous
+			// fence before releasing storage that may never be acquired again.
+			if (worker->submitted) {
+				_wait_for_transfer_worker(worker);
+			}
+			driver->buffer_free(worker->staging_buffer);
+			worker->staging_buffer = RDD::BufferID();
+			worker->staging_buffer_size_allocated = 0;
+		}
+	}
+	transfer_worker_pool_mutex.unlock();
+}
+
 void RenderingDevice::_free_transfer_workers() {
 	MutexLock transfer_worker_lock(transfer_worker_pool_mutex);
 	for (uint32_t i = 0; i < transfer_worker_pool_size; i++) {
 		TransferWorker *worker = transfer_worker_pool[i];
 		driver->fence_free(worker->command_fence);
-		driver->buffer_free(worker->staging_buffer);
+		if (worker->staging_buffer) {
+			driver->buffer_free(worker->staging_buffer);
+		}
 		driver->command_pool_free(worker->command_pool);
 		memdelete(worker);
 	}
@@ -8204,6 +8239,9 @@ void RenderingDevice::_begin_frame(bool p_presented) {
 
 	if ((frames_drawn % 128) == 0) {
 		_trim_upload_staging_blocks();
+	}
+	if ((frames_drawn % 512) == 0) {
+		_trim_transfer_worker_buffers();
 	}
 
 	if (frames[frame].timestamp_count) {

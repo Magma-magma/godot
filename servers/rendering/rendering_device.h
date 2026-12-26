@@ -1701,7 +1701,8 @@ private:
 	struct TransferWorker {
 		uint32_t index = 0;
 		RDD::BufferID staging_buffer;
-		uint32_t max_transfer_size = 0;
+		uint32_t staging_buffer_peak = 0;
+		uint32_t staging_buffer_target = 0;
 		uint32_t staging_buffer_size_in_use = 0;
 		uint32_t staging_buffer_size_allocated = 0;
 		RDD::CommandBufferID command_buffer;
@@ -1742,6 +1743,7 @@ private:
 	void _submit_transfer_workers(RDD::CommandBufferID p_draw_command_buffer = RDD::CommandBufferID());
 	void _submit_transfer_barriers(RDD::CommandBufferID p_draw_command_buffer);
 	void _wait_for_transfer_workers();
+	void _trim_transfer_worker_buffers();
 	void _free_transfer_workers();
 
 	/***********************/
