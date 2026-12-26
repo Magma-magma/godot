@@ -11,8 +11,8 @@
 // Prefer to not unroll loops on the ubershader to reduce code size as much as possible.
 #define SPEC_CONSTANT_LOOP_ANNOTATION [[dont_unroll]]
 #else
-// Don't make an explicit hint on specialized shaders.
-#define SPEC_CONSTANT_LOOP_ANNOTATION
+// Prevent drivers from unrolling spec-constant shadow filter loops into excessive VGPR pressure.
+#define SPEC_CONSTANT_LOOP_ANNOTATION [[dont_unroll]]
 #endif
 
 half D_GGX(half NoH, half roughness, hvec3 n, hvec3 h) {
@@ -487,6 +487,11 @@ void light_process_omni(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 	vec3 light_rel_vec = omni_lights.data[idx].position - vertex;
 	float light_length = length(light_rel_vec);
 	half omni_attenuation = get_omni_attenuation(light_length, omni_lights.data[idx].inv_radius, omni_lights.data[idx].attenuation);
+#if !defined(LIGHT_TRANSMITTANCE_USED) && !defined(LIGHT_RIM_USED)
+	if (omni_attenuation <= HALF_FLT_MIN) {
+		return;
+	}
+#endif
 
 	// Compute size.
 	half size = half(0.0);
@@ -495,6 +500,18 @@ void light_process_omni(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 		size = half(1.0) / sqrt(half(1.0) + t * t);
 		size = max(half(1.0) - size, half(0.0));
 	}
+
+#if !defined(LIGHT_BACKLIGHT_USED) && !defined(LIGHT_TRANSMITTANCE_USED) && !defined(LIGHT_RIM_USED) && !defined(LIGHT_CLEARCOAT_USED) && !defined(DIFFUSE_LAMBERT_WRAP) && !defined(DIFFUSE_TOON) && !defined(USE_SHADOW_TO_OPACITY)
+#if defined(LIGHT_CODE_USED)
+	if (dot(vec3(normal), light_rel_vec) <= 0.0) {
+		return;
+	}
+#else
+	if (dot(vec3(normal), light_rel_vec) <= -float(size) * light_length) {
+		return;
+	}
+#endif
+#endif
 
 	half shadow = half(1.0);
 #ifndef SHADOWS_DISABLED
@@ -626,6 +643,11 @@ void light_process_omni(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 			shadow = mix(half(1.0), sample_omni_pcf_shadow(shadow_atlas, omni_lights.data[idx].soft_shadow_scale / shadow_sample.z, pos, uv_rect, flip_offset, depth, taa_frame_count), half(omni_lights.data[idx].shadow_opacity));
 		}
 	}
+#if !defined(LIGHT_TRANSMITTANCE_USED) && !defined(LIGHT_RIM_USED) && !defined(USE_SHADOW_TO_OPACITY)
+	if (shadow <= HALF_FLT_MIN) {
+		return;
+	}
+#endif
 #endif
 
 	vec3 color = omni_lights.data[idx].color;
@@ -797,6 +819,11 @@ void light_process_spot(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 	// This conversion to a highp float is crucial to prevent light leaking due to precision errors.
 	float spot_rim = max(1e-4, (1.0 - scos) / (1.0 - cone_angle));
 	spot_attenuation *= half(1.0 - pow(spot_rim, spot_lights.data[idx].cone_attenuation));
+#if !defined(LIGHT_TRANSMITTANCE_USED) && !defined(LIGHT_RIM_USED)
+	if (spot_attenuation <= HALF_FLT_MIN) {
+		return;
+	}
+#endif
 
 	// Compute size.
 	half size = half(0.0);
@@ -805,6 +832,18 @@ void light_process_spot(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 		size = half(1.0) / sqrt(half(1.0) + t * t);
 		size = max(half(1.0) - size, half(0.0));
 	}
+
+#if !defined(LIGHT_BACKLIGHT_USED) && !defined(LIGHT_TRANSMITTANCE_USED) && !defined(LIGHT_RIM_USED) && !defined(LIGHT_CLEARCOAT_USED) && !defined(DIFFUSE_LAMBERT_WRAP) && !defined(DIFFUSE_TOON) && !defined(USE_SHADOW_TO_OPACITY)
+#if defined(LIGHT_CODE_USED)
+	if (dot(vec3(normal), vec3(light_rel_vec_norm)) <= 0.0) {
+		return;
+	}
+#else
+	if (dot(vec3(normal), vec3(light_rel_vec_norm)) <= -float(size)) {
+		return;
+	}
+#endif
+#endif
 
 	half shadow = half(1.0);
 #ifndef SHADOWS_DISABLED
@@ -880,6 +919,11 @@ void light_process_spot(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 			shadow = mix(half(1.0), sample_pcf_shadow(shadow_atlas, spot_lights.data[idx].soft_shadow_scale * scene_data_block.data.shadow_atlas_pixel_size, shadow_uv, taa_frame_count), half(spot_lights.data[idx].shadow_opacity));
 		}
 	}
+#if !defined(LIGHT_TRANSMITTANCE_USED) && !defined(LIGHT_RIM_USED) && !defined(USE_SHADOW_TO_OPACITY)
+	if (shadow <= HALF_FLT_MIN) {
+		return;
+	}
+#endif
 #endif // SHADOWS_DISABLED
 
 	vec3 color = spot_lights.data[idx].color;
@@ -1003,6 +1047,16 @@ void light_process_area(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 	half light_length = max(half(0.0), dist);
 	half light_attenuation_raw = saturateHalf(get_omni_attenuation(light_length, area_lights.data[idx].inv_radius, area_lights.data[idx].attenuation));
 	half light_attenuation_ltc = saturateHalf(light_attenuation_raw * light_length * light_length); // solid angle already decreases by inverse square, so attenuation power is 2.0 by default -> subtract 2.0
+#if !defined(LIGHT_TRANSMITTANCE_USED) && !defined(LIGHT_RIM_USED)
+	if (light_attenuation_raw <= HALF_FLT_MIN && light_attenuation_ltc <= HALF_FLT_MIN) {
+		return;
+	}
+#endif
+#if !defined(LIGHT_BACKLIGHT_USED) && !defined(LIGHT_TRANSMITTANCE_USED) && !defined(LIGHT_RIM_USED) && !defined(LIGHT_CLEARCOAT_USED) && !defined(DIFFUSE_LAMBERT_WRAP) && !defined(DIFFUSE_TOON) && !defined(USE_SHADOW_TO_OPACITY)
+	if (dot(vec3(normal), area_lights.data[idx].position - vertex) + abs(dot(vec3(normal), vec3(area_width))) * 0.5 + abs(dot(vec3(normal), vec3(area_height))) * 0.5 <= 0.0) {
+		return;
+	}
+#endif
 	half shadow = half(1.0);
 
 #ifndef SHADOWS_DISABLED
@@ -1124,6 +1178,11 @@ void light_process_area(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 #endif
 	light_attenuation_ltc = light_attenuation_ltc * shadow;
 	half light_attenuation = light_attenuation_raw * shadow;
+#if !defined(LIGHT_TRANSMITTANCE_USED) && !defined(LIGHT_RIM_USED) && !defined(USE_SHADOW_TO_OPACITY)
+	if (light_attenuation <= HALF_FLT_MIN && light_attenuation_ltc <= HALF_FLT_MIN) {
+		return;
+	}
+#endif
 	hvec3 color = hvec3(area_lights.data[idx].color);
 	float max_mipmap = area_lights.data[idx].cone_angle;
 

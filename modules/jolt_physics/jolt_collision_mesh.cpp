@@ -2,6 +2,7 @@
 
 #ifdef WINDOWS_ENABLED
 #include "jolt_physics_server_3d.h"
+#include "jolt_project_settings.h"
 #include "shapes/jolt_shape_3d.h"
 
 #include "core/crypto/crypto_core.h"
@@ -16,6 +17,15 @@
 namespace {
 constexpr int MAX_BYTES = 128 * 1024;
 constexpr int CACHE_BYTES = 6 * 1024 * 1024;
+constexpr int SETTINGS_BYTES = 9;
+
+// Include the mesh builder settings in the pinned bytes. Older untagged blobs
+// must be baked again, even when both processes use the same engine binary.
+void encode_mesh_settings(uint8_t *p_header) {
+	encode_uint32(0x314d4957, p_header); // WIM1
+	p_header[4] = JoltProjectSettings::enable_ray_cast_face_index;
+	encode_float(JoltProjectSettings::active_edge_threshold_cos, p_header + 5);
+}
 
 struct Writer final : JPH::StreamOut {
 	PackedByteArray data;
@@ -44,7 +54,8 @@ struct Reader final : JPH::StreamIn {
 	const uint8_t *src;
 	size_t left;
 	bool failed = false;
-	explicit Reader(const PackedByteArray &p_blob) : src(p_blob.ptr()), left(p_blob.size()) {}
+	explicit Reader(const PackedByteArray &p_blob) :
+			src(p_blob.ptr() + SETTINGS_BYTES), left(p_blob.size() - SETTINGS_BYTES) {}
 	void ReadBytes(void *p_dst, size_t p_size) override {
 		if (p_size > left) {
 			failed = true;
@@ -91,12 +102,20 @@ PackedByteArray JoltCollisionTrace::bake_mesh(RID p_rid) {
 	if (!shape || !shape->ref_counts_by_owner.is_empty() || OS::get_singleton()->get_environment("WI_MESH_CONVERTER") != "1") {
 		return {};
 	}
+	const Dictionary data = shape->get_data();
+	const PackedVector3Array faces = data["faces"];
+	if (faces.is_empty() || faces.size() > 3840 || faces.size() % 3) {
+		return {};
+	}
 	JPH::ShapeRefC built = shape->try_build();
 	if (built == nullptr || built->GetSubType() != JPH::EShapeSubType::Mesh) {
 		return {};
 	}
 	Writer out;
 	out.copy = true;
+	uint8_t settings[SETTINGS_BYTES];
+	encode_mesh_settings(settings);
+	out.WriteBytes(settings, sizeof(settings));
 	built->SaveBinaryState(out);
 	return out.failed ? PackedByteArray() : out.data;
 }
@@ -139,8 +158,14 @@ int JoltCollisionTrace::prepare_mesh(RID p_rid, int64_t p_key, const PackedByteA
 	if (!p_blob.is_empty()) {
 		// Only the private, locked Converter catalog supplies the face+state pin. Check
 		// the exact type, user-data and byte count before Jolt allocates the packed tree.
-		if (p_blob.size() <= 13 || p_blob[0] != uint8_t(JPH::EShapeSubType::Mesh) ||
-				decode_uint64(p_blob.ptr() + 1) != 0 || decode_uint32(p_blob.ptr() + 9) != uint32_t(p_blob.size() - 13)) {
+		uint8_t settings[SETTINGS_BYTES];
+		encode_mesh_settings(settings);
+		if (p_blob.size() <= SETTINGS_BYTES + 13 || memcmp(settings, p_blob.ptr(), SETTINGS_BYTES) != 0) {
+			return -1;
+		}
+		const uint8_t *state = p_blob.ptr() + SETTINGS_BYTES;
+		if (state[0] != uint8_t(JPH::EShapeSubType::Mesh) ||
+				decode_uint64(state + 1) != 0 || decode_uint32(state + 9) != uint32_t(p_blob.size() - SETTINGS_BYTES - 13)) {
 			return -1;
 		}
 		Reader input(p_blob);
