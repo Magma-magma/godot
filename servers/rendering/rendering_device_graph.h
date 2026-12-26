@@ -124,7 +124,7 @@ public:
 		};
 
 		Type type = TYPE_NONE;
-		int32_t adjacent_command_list_index = -1;
+		uint32_t dependency_level = 0;
 		RDD::MemoryAccessBarrier memory_barrier;
 		int32_t normalization_barrier_index = -1;
 		int normalization_barrier_count = 0;
