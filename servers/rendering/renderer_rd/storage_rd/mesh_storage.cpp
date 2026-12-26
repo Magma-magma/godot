@@ -620,98 +620,23 @@ void MeshStorage::_mesh_try_add_auto_shadow_surface(Mesh *p_mesh, const Renderin
 		return;
 	}
 
-	// Copy contiguous position stream; zero word 3 of compressed R16G16B16A16_UNORM (packed octahedral normal X)
-	// so hard-edge seams weld cleanly while preserving bit-exact quantized (x, y, z) coordinates.
-	LocalVector<uint8_t> clean_pos;
-	clean_pos.resize(size_t(n) * pos_stride);
-	memset(clean_pos.ptr(), 0, clean_pos.size());
+	// Weld directly from the source. The fourth compressed word belongs to
+	// the normal, and the float position comparator treats both zeros alike.
 	const uint8_t *vsrc = p_surface.vertex_data.ptr();
-	if (compressed) {
-		for (uint32_t i = 0; i < n; i++) {
-			memcpy(clean_pos.ptr() + size_t(i) * 8u, vsrc + size_t(i) * 8u, 6u);
-		}
-	} else {
-		for (uint32_t i = 0; i < n; i++) {
-			float xyz[3];
-			memcpy(xyz, vsrc + size_t(i) * 12u, 12u);
-			for (int c = 0; c < 3; c++) {
-				if (xyz[c] == 0.0f) {
-					xyz[c] = 0.0f;
-				}
-			}
-			memcpy(clean_pos.ptr() + size_t(i) * 12u, xyz, 12u);
-		}
-	}
-
 	LocalVector<unsigned int> pos_remap;
 	pos_remap.resize(n);
-	const size_t unique_verts = meshopt_generateVertexRemap(pos_remap.ptr(), nullptr, n, clean_pos.ptr(), n, pos_stride);
+	size_t unique_verts;
+	if (compressed) {
+		const meshopt_Stream xyz = { vsrc, 6u, pos_stride };
+		unique_verts = meshopt_generateVertexRemapMulti(pos_remap.ptr(), nullptr, n, n, &xyz, 1);
+	} else {
+		unique_verts = meshopt_generateVertexRemapCustom(pos_remap.ptr(), nullptr, n, reinterpret_cast<const float *>(vsrc), n, pos_stride, nullptr, nullptr);
+	}
 	if (unique_verts < 3 || unique_verts > INT32_MAX) {
 		_mesh_free_auto_shadow_mesh(p_mesh);
 		p_mesh->auto_shadow_disabled = true;
 		return;
 	}
-
-	Vector<uint8_t> out_vdata;
-	out_vdata.resize(unique_verts * pos_stride);
-	meshopt_remapVertexBuffer(out_vdata.ptrw(), clean_pos.ptr(), n, pos_stride, pos_remap.ptr());
-
-	const size_t in_width = (n <= 65536) ? 2u : 4u;
-	auto read_indices = [&](const Vector<uint8_t> &p_src, LocalVector<uint32_t> &r_dst) -> bool {
-		if (p_src.is_empty() || (size_t(p_src.size()) % in_width) != 0) {
-			return false;
-		}
-		const size_t cnt = size_t(p_src.size()) / in_width;
-		if (cnt == 0 || (cnt % 3) != 0) {
-			return false;
-		}
-		r_dst.resize(cnt);
-		const uint8_t *p = p_src.ptr();
-		if (in_width == 2u) {
-			for (size_t i = 0; i < cnt; i++) {
-				uint16_t v = 0;
-				memcpy(&v, p + i * 2u, 2u);
-				if (v >= n) {
-					return false;
-				}
-				r_dst[i] = v;
-			}
-		} else {
-			for (size_t i = 0; i < cnt; i++) {
-				uint32_t v = 0;
-				memcpy(&v, p + i * 4u, 4u);
-				if (v >= n) {
-					return false;
-				}
-				r_dst[i] = v;
-			}
-		}
-		return true;
-	};
-
-	auto pack_indices = [&](const LocalVector<uint32_t> &p_src) -> Vector<uint8_t> {
-		const size_t out_width = (unique_verts <= 65536) ? 2u : 4u;
-		Vector<uint8_t> out;
-		out.resize(p_src.size() * out_width);
-		uint8_t *dst = out.ptrw();
-		if (out_width == 2u) {
-			for (uint32_t i = 0; i < p_src.size(); i++) {
-				uint16_t v = uint16_t(p_src[i]);
-				memcpy(dst + size_t(i) * 2u, &v, 2u);
-			}
-		} else {
-			memcpy(dst, p_src.ptr(), size_t(p_src.size()) * 4u);
-		}
-		return out;
-	};
-
-	LocalVector<uint32_t> lod0_idx;
-	if (!read_indices(p_surface.index_data, lod0_idx) || lod0_idx.size() != idx_count) {
-		_mesh_free_auto_shadow_mesh(p_mesh);
-		p_mesh->auto_shadow_disabled = true;
-		return;
-	}
-	meshopt_remapIndexBuffer(lod0_idx.ptr(), lod0_idx.ptr(), lod0_idx.size(), pos_remap.ptr());
 
 	RenderingServerTypes::SurfaceData shadow_sd;
 	shadow_sd.primitive = RSE::PRIMITIVE_TRIANGLES;
@@ -720,21 +645,73 @@ void MeshStorage::_mesh_try_add_auto_shadow_surface(Mesh *p_mesh, const Renderin
 	shadow_sd.vertex_count = uint32_t(unique_verts);
 	shadow_sd.index_count = idx_count;
 	shadow_sd.aabb = p_surface.aabb;
-	shadow_sd.vertex_data = out_vdata;
-	shadow_sd.index_data = pack_indices(lod0_idx);
+	shadow_sd.vertex_data.resize(unique_verts * pos_stride);
+	uint8_t *positions = shadow_sd.vertex_data.ptrw();
+	const unsigned int *remap = pos_remap.ptr();
+	if (compressed) {
+		for (uint32_t i = 0; i < n; i++) {
+			uint8_t *dst = positions + size_t(remap[i]) * 8u;
+			memcpy(dst, vsrc + size_t(i) * 8u, 6u);
+			dst[6] = dst[7] = 0;
+		}
+	} else {
+		for (uint32_t i = 0; i < n; i++) {
+			float xyz[3];
+			memcpy(xyz, vsrc + size_t(i) * 12u, sizeof(xyz));
+			for (float &axis : xyz) {
+				if (axis == 0.0f) {
+					axis = 0.0f;
+				}
+			}
+			memcpy(positions + size_t(remap[i]) * 12u, xyz, sizeof(xyz));
+		}
+	}
+
+	// Validate, remap and pack in one pass. A 32-bit source can shrink to
+	// 16-bit indices after welding. Each LOD uses the same vertex mapping.
+	auto remap_indices = [&](const Vector<uint8_t> &p_src, Vector<uint8_t> &r_dst) {
+		auto convert = [&](auto p_in, auto p_out) {
+			using In = decltype(p_in);
+			using Out = decltype(p_out);
+			if (p_src.is_empty() || size_t(p_src.size()) % (3 * sizeof(In)) != 0) {
+				return false;
+			}
+			const size_t count = size_t(p_src.size()) / sizeof(In);
+			r_dst.resize(count * sizeof(Out));
+			const uint8_t *src = p_src.ptr();
+			uint8_t *dst = r_dst.ptrw();
+			for (size_t i = 0; i < count; i++) {
+				In index;
+				memcpy(&index, src + i * sizeof(In), sizeof(In));
+				if (index >= n) {
+					return false;
+				}
+				const Out mapped = Out(remap[index]);
+				memcpy(dst + i * sizeof(Out), &mapped, sizeof(Out));
+			}
+			return true;
+		};
+		if (n <= 65536) {
+			return convert(uint16_t(), uint16_t());
+		}
+		return unique_verts <= 65536 ? convert(uint32_t(), uint16_t()) : convert(uint32_t(), uint32_t());
+	};
+	const size_t index_width = n <= 65536 ? 2u : 4u;
+	if (size_t(p_surface.index_data.size()) != size_t(idx_count) * index_width || !remap_indices(p_surface.index_data, shadow_sd.index_data)) {
+		_mesh_free_auto_shadow_mesh(p_mesh);
+		p_mesh->auto_shadow_disabled = true;
+		return;
+	}
 
 	if (!p_surface.lods.is_empty()) {
 		shadow_sd.lods.resize(p_surface.lods.size());
-		LocalVector<uint32_t> lod_idx;
 		for (int j = 0; j < p_surface.lods.size(); j++) {
-			if (!read_indices(p_surface.lods[j].index_data, lod_idx)) {
+			if (!remap_indices(p_surface.lods[j].index_data, shadow_sd.lods.write[j].index_data)) {
 				_mesh_free_auto_shadow_mesh(p_mesh);
 				p_mesh->auto_shadow_disabled = true;
 				return;
 			}
-			meshopt_remapIndexBuffer(lod_idx.ptr(), lod_idx.ptr(), lod_idx.size(), pos_remap.ptr());
 			shadow_sd.lods.write[j].edge_length = p_surface.lods[j].edge_length;
-			shadow_sd.lods.write[j].index_data = pack_indices(lod_idx);
 		}
 	}
 
