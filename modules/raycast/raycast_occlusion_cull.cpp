@@ -36,58 +36,28 @@
 #include "core/object/worker_thread_pool.h"
 #include "core/os/os.h"
 
+#include <cstring>
+
 #ifdef __SSE2__
 #include <pmmintrin.h>
 #endif
 
 RaycastOcclusionCull *RaycastOcclusionCull::raycast_singleton = nullptr;
 
-void RaycastOcclusionCull::RaycastHZBuffer::clear() {
-	HZBuffer::clear();
-
-	if (camera_rays_unaligned_buffer) {
-		memfree(camera_rays_unaligned_buffer);
-		camera_rays_unaligned_buffer = nullptr;
-		camera_rays = nullptr;
-	}
-	camera_ray_masks.clear();
-	camera_rays_tile_count = 0;
-	tile_grid_size = Size2i();
-}
-
-void RaycastOcclusionCull::RaycastHZBuffer::resize(const Size2i &p_size) {
-	if (p_size == Size2i()) {
-		clear();
+void RaycastOcclusionCull::RaycastHZBuffer::raycast(RTCScene p_scene, const Transform3D &p_cam_transform, const Vector3 &p_near_bottom_left, const Vector2 &p_near_extents, real_t p_z_far, bool p_cam_orthogonal) {
+	debug_tex_range = p_z_far * 1.05f;
+	if (!p_scene) {
+		// Embree commits the first scene asynchronously. Until it is ready all rays miss.
+		for (int i = 0; i < sizes[0].width * sizes[0].height; i++) {
+			mips[0][i] = debug_tex_range;
+		}
 		return;
 	}
 
-	if (!sizes.is_empty() && p_size == sizes[0]) {
-		return; // Size didn't change
-	}
-
-	HZBuffer::resize(p_size);
-
-	tile_grid_size = Size2i(Math::ceil(p_size.x / (float)TILE_SIZE), Math::ceil(p_size.y / (float)TILE_SIZE));
-	camera_rays_tile_count = tile_grid_size.x * tile_grid_size.y;
-
-	if (camera_rays_unaligned_buffer) {
-		memfree(camera_rays_unaligned_buffer);
-	}
-
-	const int alignment = 64; // Embree requires ray packets to be 64-aligned
-	camera_rays_unaligned_buffer = (uint8_t *)memalloc(camera_rays_tile_count * sizeof(CameraRayTile) + alignment);
-	camera_rays = (CameraRayTile *)(camera_rays_unaligned_buffer + alignment - (((uint64_t)camera_rays_unaligned_buffer) % alignment));
-
-	camera_ray_masks.resize(camera_rays_tile_count * TILE_RAYS);
-	memset(camera_ray_masks.ptr(), ~0, camera_rays_tile_count * TILE_RAYS * sizeof(uint32_t));
-}
-
-void RaycastOcclusionCull::RaycastHZBuffer::update_camera_rays(const Transform3D &p_cam_transform, const Vector3 &p_near_bottom_left, const Vector2 &p_near_extents, real_t p_z_far, bool p_cam_orthogonal) {
 	CameraRayThreadData td;
-	td.thread_count = WorkerThreadPool::get_singleton()->get_thread_count();
-
+	td.scene = p_scene;
 	td.z_near = -p_near_bottom_left.z;
-	td.z_far = p_z_far * 1.05f;
+	td.z_far = debug_tex_range;
 	td.camera_pos = p_cam_transform.origin;
 	td.camera_dir = -p_cam_transform.basis.get_column(2);
 	td.camera_orthogonal = p_cam_orthogonal;
@@ -96,96 +66,98 @@ void RaycastOcclusionCull::RaycastHZBuffer::update_camera_rays(const Transform3D
 	td.pixel_corner = p_cam_transform.xform(p_near_bottom_left);
 	Vector3 top_corner_world = p_cam_transform.xform(p_near_bottom_left + Vector3(0, p_near_extents.y, 0));
 	Vector3 right_corner_world = p_cam_transform.xform(p_near_bottom_left + Vector3(p_near_extents.x, 0, 0));
-
 	td.pixel_u_interp = right_corner_world - td.pixel_corner;
 	td.pixel_v_interp = top_corner_world - td.pixel_corner;
 
-	debug_tex_range = td.z_far;
-
-	WorkerThreadPool::GroupID group_task = WorkerThreadPool::get_singleton()->add_template_group_task(this, &RaycastHZBuffer::_camera_rays_threaded, &td, td.thread_count, -1, true, SNAME("RaycastOcclusionCullUpdateCamera"));
-	WorkerThreadPool::get_singleton()->wait_for_group_task_completion(group_task);
+	WorkerThreadPool *pool = WorkerThreadPool::get_singleton();
+	const int rows = Math::division_round_up(sizes[0].height, TILE_SIZE);
+	// Limit the number of queued jobs on small buffers. Workers take another
+	// group of four scanlines whenever they finish their current group.
+	constexpr int rays_per_task = 2048;
+	const int jobs = Math::division_round_up(sizes[0].width * sizes[0].height, rays_per_task);
+	const int tasks = MIN(rows, MIN(jobs, MAX(1, pool->get_thread_count())));
+	if (tasks == 1) {
+		for (int i = 0; i < rows; i++) {
+			_raycast_row(i, &td);
+		}
+		return;
+	}
+	WorkerThreadPool::GroupID group = pool->add_template_group_task(this, &RaycastHZBuffer::_raycast_row, &td, rows, tasks, true, SNAME("RaycastOcclusionCullRaycast"));
+	pool->wait_for_group_task_completion(group);
 }
 
-void RaycastOcclusionCull::RaycastHZBuffer::_camera_rays_threaded(uint32_t p_thread, const CameraRayThreadData *p_data) {
-	uint32_t total_tiles = camera_rays_tile_count;
-	uint32_t total_threads = p_data->thread_count;
-	uint32_t from = p_thread * total_tiles / total_threads;
-	uint32_t to = (p_thread + 1 == total_threads) ? total_tiles : ((p_thread + 1) * total_tiles / total_threads);
-	_generate_camera_rays(p_data, from, to);
-}
+void RaycastOcclusionCull::RaycastHZBuffer::_raycast_row(uint32_t p_row, const CameraRayThreadData *p_data) {
+	// One worker owns these four scanlines from ray generation through depth output.
+	const int width = sizes[0].width;
+	const int height = sizes[0].height;
+	const int top = p_row * TILE_SIZE;
+	const int rows = MIN(TILE_SIZE, height - top);
+	float *depth = mips[0] + top * width;
+	Vector3 row_offset[TILE_SIZE];
+	for (int y = 0; y < TILE_SIZE; y++) {
+		const float v = (float(top + y) + 0.5f) / height;
+		row_offset[y] = v * p_data->pixel_v_interp;
+	}
 
-void RaycastOcclusionCull::RaycastHZBuffer::_generate_camera_rays(const CameraRayThreadData *p_data, int p_from, int p_to) {
-	const Size2i &buffer_size = sizes[0];
-
-	for (int i = p_from; i < p_to; i++) {
-		CameraRayTile &tile = camera_rays[i];
-		int tile_x = (i % tile_grid_size.x) * TILE_SIZE;
-		int tile_y = (i / tile_grid_size.x) * TILE_SIZE;
-
-		for (int j = 0; j < TILE_RAYS; j++) {
-			int x = tile_x + j % TILE_SIZE;
-			int y = tile_y + j / TILE_SIZE;
-
-			float u = (float(x) + 0.5f) / buffer_size.x;
-			float v = (float(y) + 0.5f) / buffer_size.y;
-			Vector3 pixel_pos = p_data->pixel_corner + u * p_data->pixel_u_interp + v * p_data->pixel_v_interp;
-
+	alignas(64) int masks[TILE_RAYS];
+	alignas(64) RTCRayHit16 tile = {};
+	for (int j = 0; j < TILE_RAYS; j++) {
+		masks[j] = -1;
+		tile.ray.mask[j] = ~0U;
+		if (p_data->camera_orthogonal) {
+			tile.ray.dir_x[j] = p_data->camera_dir.x;
+			tile.ray.dir_y[j] = p_data->camera_dir.y;
+			tile.ray.dir_z[j] = p_data->camera_dir.z;
 			tile.ray.tnear[j] = p_data->z_near;
+		} else {
+			tile.ray.org_x[j] = p_data->camera_pos.x;
+			tile.ray.org_y[j] = p_data->camera_pos.y;
+			tile.ray.org_z[j] = p_data->camera_pos.z;
+		}
+	}
 
-			Vector3 dir;
-			if (p_data->camera_orthogonal) {
-				dir = p_data->camera_dir;
-				tile.ray.org_x[j] = pixel_pos.x - dir.x * p_data->z_near;
-				tile.ray.org_y[j] = pixel_pos.y - dir.y * p_data->z_near;
-				tile.ray.org_z[j] = pixel_pos.z - dir.z * p_data->z_near;
-			} else {
-				dir = (pixel_pos - p_data->camera_pos).normalized();
-				tile.ray.org_x[j] = p_data->camera_pos.x;
-				tile.ray.org_y[j] = p_data->camera_pos.y;
-				tile.ray.org_z[j] = p_data->camera_pos.z;
-				tile.ray.tnear[j] /= dir.dot(p_data->camera_dir);
+	for (int left = 0; left < width; left += TILE_SIZE) {
+		Vector3 column[TILE_SIZE];
+		for (int x = 0; x < TILE_SIZE; x++) {
+			const float u = (float(left + x) + 0.5f) / width;
+			column[x] = p_data->pixel_corner + u * p_data->pixel_u_interp;
+		}
+
+		if (p_data->camera_orthogonal) {
+			const Vector3 near_offset = p_data->camera_dir * p_data->z_near;
+			for (int j = 0; j < TILE_RAYS; j++) {
+				const Vector3 origin = column[j % TILE_SIZE] + row_offset[j / TILE_SIZE] - near_offset;
+				tile.ray.org_x[j] = origin.x;
+				tile.ray.org_y[j] = origin.y;
+				tile.ray.org_z[j] = origin.z;
 			}
-
-			tile.ray.dir_x[j] = dir.x;
-			tile.ray.dir_y[j] = dir.y;
-			tile.ray.dir_z[j] = dir.z;
-
+		} else {
+			for (int j = 0; j < TILE_RAYS; j++) {
+				const Vector3 pixel_pos = column[j % TILE_SIZE] + row_offset[j / TILE_SIZE];
+				const Vector3 dir = (pixel_pos - p_data->camera_pos).normalized();
+				tile.ray.dir_x[j] = dir.x;
+				tile.ray.dir_y[j] = dir.y;
+				tile.ray.dir_z[j] = dir.z;
+				tile.ray.tnear[j] = p_data->z_near / dir.dot(p_data->camera_dir);
+			}
+		}
+		for (int j = 0; j < TILE_RAYS; j++) {
 			tile.ray.tfar[j] = p_data->z_far;
-			tile.ray.time[j] = 0.0f;
-
-			tile.ray.flags[j] = 0;
-			tile.ray.mask[j] = ~0U;
 			tile.hit.geomID[j] = RTC_INVALID_GEOMETRY_ID;
 		}
-	}
-}
 
-void RaycastOcclusionCull::RaycastHZBuffer::sort_rays(const Vector3 &p_camera_dir, bool p_orthogonal) {
-	ERR_FAIL_COND(is_empty());
+		RTCRayQueryContext context;
+		rtcInitRayQueryContext(&context);
+		RTCIntersectArguments args;
+		rtcInitIntersectArguments(&args);
+		args.flags = RTC_RAY_QUERY_FLAG_COHERENT;
+		args.context = &context;
+		rtcIntersect16(masks, p_data->scene, &tile, &args);
 
-	Size2i buffer_size = sizes[0];
-	for (int i = 0; i < tile_grid_size.y; i++) {
-		for (int j = 0; j < tile_grid_size.x; j++) {
-			for (int tile_i = 0; tile_i < TILE_SIZE; tile_i++) {
-				for (int tile_j = 0; tile_j < TILE_SIZE; tile_j++) {
-					int x = j * TILE_SIZE + tile_j;
-					int y = i * TILE_SIZE + tile_i;
-					if (x >= buffer_size.x || y >= buffer_size.y) {
-						continue;
-					}
-					int k = tile_i * TILE_SIZE + tile_j;
-					int tile_index = i * tile_grid_size.x + j;
-
-					mips[0][y * buffer_size.x + x] = camera_rays[tile_index].ray.tfar[k];
-				}
-			}
+		const int columns = MIN(TILE_SIZE, width - left);
+		for (int y = 0; y < rows; y++) {
+			memcpy(depth + y * width + left, tile.ray.tfar + y * TILE_SIZE, columns * sizeof(float));
 		}
-	}
-}
-
-RaycastOcclusionCull::RaycastHZBuffer::~RaycastHZBuffer() {
-	if (camera_rays_unaligned_buffer) {
-		memfree(camera_rays_unaligned_buffer);
 	}
 }
 
@@ -477,34 +449,6 @@ void RaycastOcclusionCull::Scenario::update() {
 	commit_thread->start(&Scenario::_commit_scene, this);
 }
 
-void RaycastOcclusionCull::Scenario::_raycast(uint32_t p_idx, const RaycastThreadData *p_raycast_data) const {
-	RTCRayQueryContext context;
-	rtcInitRayQueryContext(&context);
-	RTCIntersectArguments args;
-	rtcInitIntersectArguments(&args);
-	args.flags = RTC_RAY_QUERY_FLAG_COHERENT;
-	args.context = &context;
-	rtcIntersect16((const int *)&p_raycast_data->masks[p_idx * TILE_RAYS], ebr_scene[current_scene_idx], &p_raycast_data->rays[p_idx], &args);
-}
-
-void RaycastOcclusionCull::Scenario::raycast(CameraRayTile *r_rays, const uint32_t *p_valid_masks, uint32_t p_tile_count) const {
-	ERR_FAIL_NULL(singleton);
-	if (raycast_singleton->ebr_device == nullptr) {
-		return; // Embree is initialized on demand when there is some scenario with occluders in it.
-	}
-
-	if (ebr_scene[current_scene_idx] == nullptr) {
-		return;
-	}
-
-	RaycastThreadData td;
-	td.rays = r_rays;
-	td.masks = p_valid_masks;
-
-	WorkerThreadPool::GroupID group_task = WorkerThreadPool::get_singleton()->add_template_group_task(this, &Scenario::_raycast, &td, p_tile_count, -1, true, SNAME("RaycastOcclusionCullRaycast"));
-	WorkerThreadPool::get_singleton()->wait_for_group_task_completion(group_task);
-}
-
 ////////////////////////////////////////////////////////
 
 void RaycastOcclusionCull::add_buffer(RID p_buffer) {
@@ -513,7 +457,9 @@ void RaycastOcclusionCull::add_buffer(RID p_buffer) {
 }
 
 void RaycastOcclusionCull::remove_buffer(RID p_buffer) {
-	ERR_FAIL_COND(!buffers.has(p_buffer));
+	RaycastHZBuffer *buffer = buffers.getptr(p_buffer);
+	ERR_FAIL_NULL(buffer);
+	buffer->clear();
 	buffers.erase(p_buffer);
 }
 
@@ -612,10 +558,7 @@ void RaycastOcclusionCull::buffer_update(RID p_buffer, const Transform3D &p_cam_
 	bottom_left += _get_jitter(vp_rect, buffer.get_occlusion_buffer_size());
 	Vector3 near_bottom_left = Vector3(bottom_left.x, bottom_left.y, -p_cam_projection.get_z_near());
 
-	buffer.update_camera_rays(p_cam_transform, near_bottom_left, vp_rect.get_size(), p_cam_projection.get_z_far(), p_cam_orthogonal);
-
-	scenario.raycast(buffer.camera_rays, buffer.camera_ray_masks.ptr(), buffer.camera_rays_tile_count);
-	buffer.sort_rays(-p_cam_transform.basis.get_column(2), p_cam_orthogonal);
+	buffer.raycast(scenario.ebr_scene[scenario.current_scene_idx], p_cam_transform, near_bottom_left, vp_rect.get_size(), p_cam_projection.get_z_far(), p_cam_orthogonal);
 	buffer.update_mips();
 }
 
