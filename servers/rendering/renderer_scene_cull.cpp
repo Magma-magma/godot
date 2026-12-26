@@ -3820,7 +3820,9 @@ bool RendererSceneCull::_render_reflection_probe_step(Instance *p_instance, int 
 		return true;
 	}
 
-	if (p_step == 0) {
+	const bool amortize_faces = RSG::light_storage->reflection_probe_get_update_mode(p_instance->base) == RSE::REFLECTION_PROBE_UPDATE_ONCE;
+	const bool render_faces_step = amortize_faces ? (p_step < 6) : (p_step == 0);
+	if (render_faces_step) {
 		static const Vector3 view_normals[6] = {
 			Vector3(+1, 0, 0),
 			Vector3(-1, 0, 0),
@@ -3847,12 +3849,14 @@ bool RendererSceneCull::_render_reflection_probe_step(Instance *p_instance, int 
 		RID shadow_atlas = use_shadows ? scenario->reflection_probe_shadow_atlas : RID();
 		RID environment = scenario->environment.is_valid() ? scenario->environment : scenario->fallback_environment;
 		Ref<RenderSceneBuffers> render_buffers = RSG::light_storage->reflection_probe_atlas_get_render_buffers(scenario->reflection_atlas);
-		for (uint32_t face = 0; face < 6; face++) {
-			// Compute distance from origin offset to the actual view distance limit.
-			Vector3 edge = view_normals[face] * probe_size / 2;
-			float distance = Math::abs(view_normals[face].dot(edge) - view_normals[face].dot(origin_offset));
+		for (uint32_t f = 0; f < 6; f++) {
+			Vector3 edge = view_normals[f] * probe_size / 2;
+			float distance = Math::abs(view_normals[f].dot(edge) - view_normals[f].dot(origin_offset));
 			max_distance = MAX(max_distance, distance);
-
+		}
+		const uint32_t face_begin = amortize_faces ? uint32_t(p_step) : 0u;
+		const uint32_t face_end = amortize_faces ? uint32_t(p_step + 1) : 6u;
+		for (uint32_t face = face_begin; face < face_end; face++) {
 			// Render cubemap side.
 			Projection cm;
 			cm.set_perspective(90, 1, 0.01, max_distance);
@@ -3868,7 +3872,9 @@ bool RendererSceneCull::_render_reflection_probe_step(Instance *p_instance, int 
 			_render_scene(&camera_data, render_buffers, environment, RID(), RID(), RSG::light_storage->reflection_probe_get_cull_mask(p_instance->base), p_instance->scenario->self, RID(), shadow_atlas, reflection_probe->instance, face, mesh_lod_threshold, use_shadows);
 		}
 
-		RSG::light_storage->reflection_probe_instance_end_render(reflection_probe->instance, scenario->reflection_atlas);
+		if (!amortize_faces || p_step == 5) {
+			RSG::light_storage->reflection_probe_instance_end_render(reflection_probe->instance, scenario->reflection_atlas);
+		}
 	} else {
 		// Do roughness postprocess step until it believes it's done.
 		RENDER_TIMESTAMP("Post-Process ReflectionProbe, Step " + itos(p_step));
