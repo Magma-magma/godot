@@ -47,42 +47,37 @@ private:
 	CreationFunction creation_function = nullptr;
 	Mutex *compilations_mutex = nullptr;
 	uint32_t *compilations = nullptr;
-	AHashMap<uint32_t, RID> hash_map;
-	LocalVector<Pair<uint32_t, RID>> compiled_queue;
-	Mutex compiled_queue_mutex;
-	// Keep the hash after claiming its task so another thread cannot submit it twice.
-	AHashMap<uint32_t, WorkerThreadPool::TaskID> compilation_tasks;
+	// Only the render thread writes the live map. Submissions check it under
+	// local_mutex, so a published key can retire from the pending map.
+	AHashMap<Key, RID> hash_map;
+	LocalVector<Pair<Key, RID>> compiled_queue;
+	AHashMap<Key, WorkerThreadPool::TaskID> compilation_tasks;
 	Mutex local_mutex;
 
 	bool _add_new_pipelines_to_map() {
-		thread_local LocalVector<uint32_t> hashes_added;
-		hashes_added.clear();
-
-		{
-			MutexLock lock(compiled_queue_mutex);
-			if (compiled_queue.is_empty()) {
-				return false;
-			}
-			for (const Pair<uint32_t, RID> &pair : compiled_queue) {
-				hash_map[pair.first] = pair.second;
-				hashes_added.push_back(pair.first);
-			}
-
-			compiled_queue.clear();
+		MutexLock lock(local_mutex);
+		if (compiled_queue.is_empty()) {
+			return false;
 		}
 
-		{
-			MutexLock local_lock(local_mutex);
-			WorkerThreadPool *pool = WorkerThreadPool::get_singleton();
-			for (uint32_t hash : hashes_added) {
-				// A worker can publish before it has returned from the callback. Only
-				// reclaim completed tasks here. Shader teardown waits for the rest.
-				WorkerThreadPool::TaskID &task = compilation_tasks.get(hash);
-				if (task != WorkerThreadPool::INVALID_TASK_ID && pool->is_task_completed(task)) {
-					pool->wait_for_task_completion(task);
-					task = WorkerThreadPool::INVALID_TASK_ID;
+		WorkerThreadPool *pool = WorkerThreadPool::get_singleton();
+		for (const Pair<Key, RID> &pair : compiled_queue) {
+			hash_map[pair.first] = pair.second;
+			WorkerThreadPool::TaskID task = compilation_tasks.get(pair.first);
+			if (task != WorkerThreadPool::INVALID_TASK_ID) {
+				// The worker may still be returning from the callback. Shader teardown
+				// waits for those tasks without blocking a draw on their completion.
+				if (!pool->is_task_completed(task)) {
+					continue;
 				}
+				pool->wait_for_task_completion(task);
 			}
+			compilation_tasks.erase(pair.first);
+		}
+		compiled_queue.clear();
+		if (compilation_tasks.is_empty() && compilation_tasks.get_capacity() > compilation_tasks.INITIAL_CAPACITY) {
+			compilation_tasks.reset();
+			compiled_queue.reset();
 		}
 
 		return true;
@@ -93,7 +88,7 @@ private:
 		tasks_to_wait.clear();
 		{
 			MutexLock local_lock(local_mutex);
-			for (KeyValue<uint32_t, WorkerThreadPool::TaskID> &entry : compilation_tasks) {
+			for (KeyValue<Key, WorkerThreadPool::TaskID> &entry : compilation_tasks) {
 				if (entry.value != WorkerThreadPool::INVALID_TASK_ID) {
 					tasks_to_wait.push_back(entry.value);
 					entry.value = WorkerThreadPool::INVALID_TASK_ID;
@@ -107,18 +102,17 @@ private:
 	}
 
 public:
-	void add_compiled_pipeline(uint32_t p_hash, RID p_pipeline) {
-		compiled_queue_mutex.lock();
-		compiled_queue.push_back({ p_hash, p_pipeline });
-		compiled_queue_mutex.unlock();
+	void add_compiled_pipeline(const Key &p_key, RID p_pipeline) {
+		MutexLock lock(local_mutex);
+		compiled_queue.push_back({ p_key, p_pipeline });
 	}
 
 	// Start compilation of a pipeline ahead of time in the background. Returns true if the compilation was started, false if it wasn't required. Source is only used for collecting statistics.
-	void compile_pipeline(const Key &p_key, uint32_t p_key_hash, RSE::PipelineSource p_source, bool p_high_priority) {
+	void compile_pipeline(const Key &p_key, RSE::PipelineSource p_source, bool p_high_priority) {
 		DEV_ASSERT((creation_object != nullptr) && (creation_function != nullptr) && "Creation object and function was not set before attempting to compile a pipeline.");
 
 		MutexLock local_lock(local_mutex);
-		if (compilation_tasks.has(p_key_hash)) {
+		if (hash_map.has(p_key) || compilation_tasks.has(p_key)) {
 			// Check if the pipeline was already submitted.
 			return;
 		}
@@ -148,20 +142,20 @@ public:
 				break;
 		}
 
-		print_line("HASH:", p_key_hash, "SOURCE:", source_name);
+		print_line("HASH:", p_key.hash(), "SOURCE:", source_name);
 #endif
 
 		// Queue a background compilation task.
 		WorkerThreadPool::TaskID task_id = WorkerThreadPool::get_singleton()->add_template_task(creation_object, creation_function, p_key, p_high_priority, "PipelineCompilation");
-		compilation_tasks.insert(p_key_hash, task_id);
+		compilation_tasks.insert(p_key, task_id);
 	}
 
-	void wait_for_pipeline(uint32_t p_key_hash) {
+	void wait_for_pipeline(const Key &p_key) {
 		WorkerThreadPool::TaskID task_id_to_wait = WorkerThreadPool::INVALID_TASK_ID;
 
 		{
 			MutexLock local_lock(local_mutex);
-			if (WorkerThreadPool::TaskID *task = compilation_tasks.getptr(p_key_hash)) {
+			if (WorkerThreadPool::TaskID *task = compilation_tasks.getptr(p_key)) {
 				task_id_to_wait = *task;
 				*task = WorkerThreadPool::INVALID_TASK_ID;
 			}
@@ -173,28 +167,29 @@ public:
 	}
 
 	// Retrieve a pipeline. It'll return an empty pipeline if it's not available yet, but it'll be guaranteed to succeed if 'wait for compilation' is true and stall as necessary. Source is just an optional number to aid debugging.
-	RID get_pipeline(const Key &p_key, uint32_t p_key_hash, bool p_wait_for_compilation, RSE::PipelineSource p_source) {
-		if (const RID *pipeline = hash_map.getptr(p_key_hash)) {
+	RID get_pipeline(const Key &p_key, bool p_wait_for_compilation, RSE::PipelineSource p_source) {
+		if (const RID *pipeline = hash_map.getptr(p_key)) {
 			return *pipeline;
 		}
 		if (_add_new_pipelines_to_map()) {
-			if (const RID *pipeline = hash_map.getptr(p_key_hash)) {
+			if (const RID *pipeline = hash_map.getptr(p_key)) {
 				return *pipeline;
 			}
 		}
 
-		compile_pipeline(p_key, p_key_hash, p_source, p_wait_for_compilation);
+		compile_pipeline(p_key, p_source, p_wait_for_compilation);
 		if (!p_wait_for_compilation) {
 			return RID();
 		}
 
-		wait_for_pipeline(p_key_hash);
+		wait_for_pipeline(p_key);
 		_add_new_pipelines_to_map();
-		if (const RID *pipeline = hash_map.getptr(p_key_hash)) {
+		if (const RID *pipeline = hash_map.getptr(p_key)) {
 			return *pipeline;
 		}
 		// Retain a failed entry to avoid repeatedly attempting the same compilation.
-		hash_map[p_key_hash] = RID();
+		MutexLock lock(local_mutex);
+		hash_map[p_key] = RID();
 		return RID();
 	}
 
@@ -203,7 +198,7 @@ public:
 		_wait_for_all_pipelines();
 		_add_new_pipelines_to_map();
 
-		for (const KeyValue<uint32_t, RID> &entry : hash_map) {
+		for (const KeyValue<Key, RID> &entry : hash_map) {
 			if (entry.value.is_valid()) {
 				RD::get_singleton()->free_rid(entry.value);
 			}
