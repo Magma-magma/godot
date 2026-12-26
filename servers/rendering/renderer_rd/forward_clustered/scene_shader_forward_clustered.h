@@ -150,6 +150,7 @@ public:
 				uint32_t plain_area_lights : 1;
 				uint32_t rough_area_lights : 1;
 				uint32_t compact_area_lights : 1;
+				uint32_t area_quadrature : 1;
 			};
 		};
 

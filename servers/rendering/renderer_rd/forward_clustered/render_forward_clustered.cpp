@@ -3154,9 +3154,10 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		}
 		base_specialization.filter_faint_lights = opt_filter_faint_lights;
 		if (base_specialization.cluster_has_area_light) {
-			base_specialization.plain_area_lights = (opt_plain_area_lights || opt_compact_area_lights) && !light_storage->has_area_projector();
+			base_specialization.plain_area_lights = (opt_plain_area_lights || opt_compact_area_lights || opt_area_quadrature) && !light_storage->has_area_projector();
 			base_specialization.rough_area_lights = opt_rough_area_lights;
 			base_specialization.compact_area_lights = opt_compact_area_lights && base_specialization.plain_area_lights;
+			base_specialization.area_quadrature = opt_area_quadrature && base_specialization.plain_area_lights;
 		}
 	}
 	base_specialization.use_volumetric_fog = p_render_data->environment.is_valid() && environment_get_volumetric_fog_enabled(p_render_data->environment);
@@ -6222,6 +6223,7 @@ RenderForwardClustered::RenderForwardClustered() {
 	opt_plain_area_lights = _is_p3b_opt_enabled("HAKUREI_RENDER_OPT_AREA_PLAIN", false);
 	opt_rough_area_lights = _is_p3b_opt_enabled("HAKUREI_RENDER_OPT_AREA_ROUGH", false);
 	opt_compact_area_lights = _is_p3b_opt_enabled("HAKUREI_RENDER_OPT_AREA_COMPACT", false);
+	opt_area_quadrature = _is_p3b_opt_enabled("HAKUREI_RENDER_OPT_AREA_QUADRATURE", false);
 	opt_shadow_lod_bias = _is_render_opt_enabled("HAKUREI_RENDER_OPT_SHADOW_LOD");
 	opt_shadow_far_cache = _is_render_opt_enabled("HAKUREI_RENDER_OPT_SHADOW_CACHE");
 	opt_early_z_alpha_color = _is_p3a_opt_enabled("HAKUREI_RENDER_OPT_EARLY_Z_ALPHA");
