@@ -1596,19 +1596,8 @@ namespace respv {
             }
             case SpvOpVariable:
                 if ((callStack.back().functionId < UINT32_MAX) && !callStack.back().functionInlined) {
-                    // As soon as we find a variable local to the function, reserve the space to insert all
-                    // inlined function variables that we encounter.
-                    if (dstInlinedVariableWordIndex == UINT32_MAX) {
-                        FunctionDefinitionIterator functionIt = std::lower_bound(functionDefinitions.begin(), functionDefinitions.end(), callStack.back().functionId);
-                        if (functionIt == functionDefinitions.end()) {
-                            fprintf(stderr, "Unable to find function %d.\n", callStack.back().functionId);
-                            return false;
-                        }
-
-                        dstInlinedVariableWordIndex = dstWordIndex;
-                        dstWordIndex += functionIt->inlinedVariableWordCount;
-                        dstInlinedVariableWordIndexMax = dstWordIndex;
-                    }
+                    // Local variable space is reserved immediately after the function's entry OpLabel.
+                    assert(dstInlinedVariableWordIndex != UINT32_MAX);
                 }
                 else {
                     // Copy the variables into the entry point function's variables.
@@ -1717,6 +1706,19 @@ namespace respv {
                 uint32_t &copyWordIndex = copyWordsToVariables ? dstInlinedVariableWordIndex : dstWordIndex;
                 copyInstruction(callWordIndex, callStack.back().functionInlined, copyWordIndex, copyDecorationIndex);
                 copyDecorations(copyDecorationIndex, dstInlinedDecorationWordIndex);
+                if ((opCode == SpvOpLabel) && (callStack.back().functionId < UINT32_MAX) && !callStack.back().functionInlined && (dstInlinedVariableWordIndex == UINT32_MAX)) {
+                    // Reserve space immediately after the entry OpLabel so inlined callees' local
+                    // OpVariables are placed validly even when the caller has no local OpVariables.
+                    FunctionDefinitionIterator functionIt = std::lower_bound(functionDefinitions.begin(), functionDefinitions.end(), callStack.back().functionId);
+                    if (functionIt == functionDefinitions.end()) {
+                        fprintf(stderr, "Unable to find function %d.\n", callStack.back().functionId);
+                        return false;
+                    }
+
+                    dstInlinedVariableWordIndex = dstWordIndex;
+                    dstWordIndex += functionIt->inlinedVariableWordCount;
+                    dstInlinedVariableWordIndexMax = dstWordIndex;
+                }
             }
 
             if (!callStack.empty()) {

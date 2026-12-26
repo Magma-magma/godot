@@ -575,10 +575,10 @@ uint64_t SceneShaderForwardClustered::ShaderData::get_vertex_input_mask(Pipeline
 	return input_mask;
 }
 
-bool SceneShaderForwardClustered::ShaderData::is_valid() const {
+bool SceneShaderForwardClustered::ShaderData::is_valid(bool p_allow_refresh) const {
 	if (version.is_valid()) {
 		ERR_FAIL_NULL_V(SceneShaderForwardClustered::singleton, false);
-		return SceneShaderForwardClustered::singleton->shader.version_is_valid(version);
+		return SceneShaderForwardClustered::singleton->shader.version_is_valid(version, p_allow_refresh);
 	} else {
 		return false;
 	}

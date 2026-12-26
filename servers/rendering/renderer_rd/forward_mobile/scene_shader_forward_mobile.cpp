@@ -504,10 +504,10 @@ uint64_t SceneShaderForwardMobile::ShaderData::get_vertex_input_mask(ShaderVersi
 	return input_mask;
 }
 
-bool SceneShaderForwardMobile::ShaderData::is_valid() const {
+bool SceneShaderForwardMobile::ShaderData::is_valid(bool p_allow_refresh) const {
 	if (version.is_valid()) {
 		ERR_FAIL_NULL_V(SceneShaderForwardMobile::singleton, false);
-		return SceneShaderForwardMobile::singleton->shader.version_is_valid(version);
+		return SceneShaderForwardMobile::singleton->shader.version_is_valid(version, p_allow_refresh);
 	} else {
 		return false;
 	}

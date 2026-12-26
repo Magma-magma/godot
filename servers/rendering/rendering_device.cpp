@@ -312,25 +312,74 @@ RID RenderingDevice::shader_create_from_spirv(const Vector<ShaderStageSPIRVData>
 /**** ACCELERATION STRUCTURE ****/
 /********************************/
 
-Error RenderingDevice::_acceleration_structure_scratch_buffer_create(AccelerationStructure *p_acceleration_structure) {
-	uint64_t scratch_size = driver->acceleration_structure_get_scratch_size_bytes(p_acceleration_structure->driver_id);
-
-	if (p_acceleration_structure->scratch_buffer) {
-		uint64_t scratch_buffer_size = driver->buffer_get_allocation_size(p_acceleration_structure->scratch_buffer);
-		if (scratch_buffer_size < scratch_size) {
-			frames[frame].buffers_to_dispose_of.push_back({ p_acceleration_structure->scratch_buffer, scratch_buffer_size });
-			p_acceleration_structure->scratch_buffer = RDD::BufferID();
-		}
+Error RenderingDevice::_acceleration_structure_scratch_reallocate(uint64_t p_size) {
+	AccelerationStructureScratch &scratch = acceleration_structure_scratch;
+	if (scratch.draw_tracker != nullptr) {
+		RDG::resource_tracker_free(scratch.draw_tracker);
+		scratch.draw_tracker = nullptr;
+	}
+	if (scratch.buffer) {
+		frames[frame].buffers_to_dispose_of.push_back({ scratch.buffer, scratch.size });
+		scratch.buffer = RDD::BufferID();
+		scratch.size = 0;
 	}
 
-	if (!p_acceleration_structure->scratch_buffer) {
-		p_acceleration_structure->scratch_buffer = driver->buffer_create(scratch_size, RDD::BUFFER_USAGE_STORAGE_BIT | RDD::BUFFER_USAGE_DEVICE_ADDRESS_BIT, RDD::MEMORY_ALLOCATION_TYPE_GPU, frames_drawn);
-		ERR_FAIL_COND_V(!p_acceleration_structure->scratch_buffer, ERR_CANT_CREATE);
+	scratch.buffer = driver->buffer_create(p_size, RDD::BUFFER_USAGE_STORAGE_BIT | RDD::BUFFER_USAGE_DEVICE_ADDRESS_BIT, RDD::MEMORY_ALLOCATION_TYPE_GPU, frames_drawn);
+	ERR_FAIL_COND_V(!scratch.buffer, ERR_CANT_CREATE);
 
-		buffer_memory.add(scratch_size);
+	scratch.draw_tracker = RDG::resource_tracker_create();
+	scratch.draw_tracker->buffer_driver_id = scratch.buffer;
+	scratch.draw_tracker->usage = RDG::RESOURCE_USAGE_ACCELERATION_STRUCTURE_READ_WRITE;
+	scratch.draw_tracker->usage_access = RDD::BARRIER_ACCESS_ACCELERATION_STRUCTURE_READ_BIT | RDD::BARRIER_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT;
+	scratch.size = p_size;
+	scratch.sizer.record_resize(OS::get_singleton()->get_ticks_msec());
+
+	buffer_memory.add(p_size);
+
+	return OK;
+}
+
+Error RenderingDevice::_acceleration_structure_scratch_prepare(AccelerationStructure *p_acceleration_structure) {
+	uint64_t scratch_size = driver->acceleration_structure_get_scratch_size_bytes(p_acceleration_structure->driver_id);
+	if (scratch_size == 0) {
+		return OK;
+	}
+
+	AccelerationStructureScratch &scratch = acceleration_structure_scratch;
+	scratch.frame_peak = MAX(scratch.frame_peak, scratch_size);
+
+	if (!scratch.buffer || scratch.size < scratch_size) {
+		constexpr uint64_t INITIAL_SIZE = 1024 * 1024;
+		uint64_t new_size = MAX(scratch.size, INITIAL_SIZE);
+		while (new_size < scratch_size) {
+			if (new_size > UINT64_MAX / 2) {
+				new_size = scratch_size;
+				break;
+			}
+			new_size *= 2;
+		}
+		return _acceleration_structure_scratch_reallocate(new_size);
 	}
 
 	return OK;
+}
+
+void RenderingDevice::_acceleration_structure_scratch_trim() {
+	AccelerationStructureScratch &scratch = acceleration_structure_scratch;
+	const uint64_t now_msec = OS::get_singleton()->get_ticks_msec();
+	if (scratch.frame_peak > 0) {
+		scratch.sizer.record_peak(scratch.frame_peak, now_msec);
+		scratch.frame_peak = 0;
+	}
+	if (!scratch.buffer) {
+		return;
+	}
+
+	constexpr uint64_t TRACKED_SCRATCH_MIN_SIZE = 4 * 1024 * 1024;
+	const uint64_t shrink_size = scratch.sizer.get_shrink_size(scratch.size, now_msec, TRACKED_SCRATCH_MIN_SIZE);
+	if (shrink_size > 0) {
+		_acceleration_structure_scratch_reallocate(shrink_size);
+	}
 }
 
 void RenderingDevice::_blas_remove_tlas_dependencies(AccelerationStructure *p_blas, RID p_blas_id) {
@@ -505,10 +554,10 @@ Error RenderingDevice::blas_build(RID p_blas) {
 	AccelerationStructure *blas = acceleration_structure_owner.get_or_null(p_blas);
 	ERR_FAIL_NULL_V_MSG(blas, ERR_INVALID_PARAMETER, "BLAS argument is not valid.");
 
-	Error err = _acceleration_structure_scratch_buffer_create(blas);
+	Error err = _acceleration_structure_scratch_prepare(blas);
 	ERR_FAIL_COND_V(err != OK, err);
 
-	draw_graph.add_blas_build(blas->driver_id, blas->scratch_buffer, blas->draw_tracker, blas->draw_trackers);
+	draw_graph.add_blas_build(blas->driver_id, acceleration_structure_scratch.buffer, acceleration_structure_scratch.draw_tracker, blas->draw_tracker, blas->draw_trackers);
 
 	blas->invalidated = false;
 	_blas_remove_tlas_dependencies(blas, p_blas);
@@ -527,7 +576,7 @@ Error RenderingDevice::tlas_build(RID p_tlas, Span<AccelerationStructureInstance
 	ERR_FAIL_NULL_V_MSG(tlas, ERR_INVALID_PARAMETER, "TLAS argument is not valid.");
 	ERR_FAIL_COND_V_MSG(p_instances.size() > tlas->max_instance_count, ERR_INVALID_PARAMETER, "Exceeded the maximum amount of instances allowed in the TLAS.");
 
-	Error err = _acceleration_structure_scratch_buffer_create(tlas);
+	Error err = _acceleration_structure_scratch_prepare(tlas);
 	ERR_FAIL_COND_V(err != OK, err);
 
 	uint32_t instance_size = driver->api_trait_get(RDD::API_TRAIT_ACCELERATION_STRUCTURE_INSTANCE_SIZE);
@@ -614,7 +663,7 @@ Error RenderingDevice::tlas_build(RID p_tlas, Span<AccelerationStructureInstance
 		driver->acceleration_structure_instance_write(instance_buffer.data_ptr + instance_buffer_offset + (instance_size * i), rdd_instance);
 	}
 
-	draw_graph.add_tlas_build(tlas->driver_id, tlas->scratch_buffer, instance_buffer.driver_id, instance_buffer_offset, p_instances.size(), tlas->draw_tracker, draw_trackers);
+	draw_graph.add_tlas_build(tlas->driver_id, acceleration_structure_scratch.buffer, acceleration_structure_scratch.draw_tracker, instance_buffer.driver_id, instance_buffer_offset, p_instances.size(), tlas->draw_tracker, draw_trackers);
 
 	tlas->invalidated = false;
 
@@ -1494,7 +1543,8 @@ Error RenderingDevice::buffer_get_data_async(RID p_buffer, const Callable &p_cal
 	while (to_submit > 0) {
 		RETURN_IF_ERROR(_staging_buffer_allocate(download_staging_buffers, MIN(to_submit, download_staging_buffers.block_size), required_align, block_write_offset, block_write_amount, required_action));
 
-		const bool flush_frames = (get_data_request.frame_local_count > 0) && required_action == STAGING_REQUIRED_ACTION_FLUSH_AND_STALL_ALL;
+		const bool flush_all = required_action == STAGING_REQUIRED_ACTION_FLUSH_AND_STALL_ALL;
+		const bool flush_frames = get_data_request.frame_local_count > 0 && flush_all;
 		if (flush_frames) {
 			if (_buffer_make_mutable(buffer, p_buffer)) {
 				// The buffer must be mutable to be used as a copy source.
@@ -1505,13 +1555,23 @@ Error RenderingDevice::buffer_get_data_async(RID p_buffer, const Callable &p_cal
 				uint32_t local_index = get_data_request.frame_local_index + i;
 				draw_graph.add_buffer_get_data(buffer->driver_id, buffer->draw_tracker, frames[frame].download_buffer_staging_buffers[local_index], frames[frame].download_buffer_copy_regions[local_index]);
 			}
+
+			// The staging memory is about to be used again: the wait below reads out what it holds of this buffer.
+			BufferGetDataRequest part = get_data_request;
+			part.callback = Callable();
+			frames[frame].download_buffer_get_data_requests.push_back(part);
 		}
 
 		_staging_buffer_execute_required_action(download_staging_buffers, required_action);
 
 		if (flush_frames) {
+			get_data_request.landed = download_landed;
+			get_data_request.landed_size = submit_from;
+			download_landed = Vector<uint8_t>();
 			get_data_request.frame_local_count = 0;
-			get_data_request.frame_local_index = frames[frame].download_buffer_copy_regions.size();
+		}
+		if (flush_all) {
+			get_data_request.frame_local_index = frames[frame].download_buffer_copy_regions.size(); // The wait emptied them.
 		}
 
 		RDD::BufferCopyRegion region;
@@ -2313,10 +2373,10 @@ Error RenderingDevice::_texture_initialize(RID p_texture, uint32_t p_layer, cons
 					}
 				}
 
-				uint32_t pitch = get_compressed_image_format_pixels_shifted(texture->format, width * pixel_size * block_w);
+				uint32_t pitch = get_compressed_image_format_pixels_shifted(texture->format, width * pixel_size * block_h);
 				uint32_t pitch_step = driver->api_trait_get(RDD::API_TRAIT_TEXTURE_DATA_ROW_PITCH_STEP);
 				pitch = STEPIFY(pitch, pitch_step);
-				uint32_t to_allocate = get_compressed_image_format_pixels_shifted(texture->format, pitch * height);
+				uint32_t to_allocate = pitch * (height / block_h);
 
 				if (copy_pass) {
 					const uint8_t *read_ptr_mipmap_layer = read_ptr_mipmap + (tight_mip_size / depth) * z;
@@ -2448,10 +2508,10 @@ Error RenderingDevice::texture_update(RID p_texture, uint32_t p_layer, const Vec
 					uint32_t region_logic_w = MIN(region_size, logic_width - x);
 					uint32_t region_logic_h = MIN(region_size, logic_height - y);
 
-					uint32_t region_pitch = get_compressed_image_format_pixels_shifted(texture->format, region_w * pixel_size * block_w);
+					uint32_t region_pitch = get_compressed_image_format_pixels_shifted(texture->format, region_w * pixel_size * block_h);
 					uint32_t pitch_step = driver->api_trait_get(RDD::API_TRAIT_TEXTURE_DATA_ROW_PITCH_STEP);
 					region_pitch = STEPIFY(region_pitch, pitch_step);
-					uint32_t to_allocate = region_pitch * region_h;
+					uint32_t to_allocate = region_pitch * (region_h / block_h);
 					uint32_t alloc_offset = 0, alloc_size = 0;
 					StagingRequiredAction required_action;
 					Error err = _staging_buffer_allocate(upload_staging_buffers, to_allocate, required_align, alloc_offset, alloc_size, required_action, false);
@@ -2963,26 +3023,36 @@ Error RenderingDevice::texture_get_data_async(RID p_texture, uint32_t p_layer, c
 
 					uint32_t region_logic_w = MIN(region_size, logic_w - x);
 					uint32_t region_logic_h = MIN(region_size, logic_h - y);
-					uint32_t region_pitch = get_compressed_image_format_pixels_shifted(tex->format, region_w * pixel_size * block_w);
+					uint32_t region_pitch = get_compressed_image_format_pixels_shifted(tex->format, region_w * pixel_size * block_h);
 					region_pitch = STEPIFY(region_pitch, pitch_step);
 
-					uint32_t to_allocate = region_pitch * region_h;
+					uint32_t to_allocate = region_pitch * (region_h / block_h);
 					Error err = _staging_buffer_allocate(download_staging_buffers, to_allocate, required_align, block_write_offset, block_write_amount, required_action, false);
 					ERR_FAIL_COND_V(err, ERR_CANT_CREATE);
 
-					const bool flush_frames = (get_data_request.frame_local_count > 0) && required_action == STAGING_REQUIRED_ACTION_FLUSH_AND_STALL_ALL;
+					const bool flush_all = required_action == STAGING_REQUIRED_ACTION_FLUSH_AND_STALL_ALL;
+					const bool flush_frames = get_data_request.frame_local_count > 0 && flush_all;
 					if (flush_frames) {
 						for (uint32_t j = 0; j < get_data_request.frame_local_count; j++) {
 							uint32_t local_index = get_data_request.frame_local_index + j;
 							draw_graph.add_texture_get_data(tex->driver_id, tex->draw_tracker, frames[frame].download_texture_staging_buffers[local_index], frames[frame].download_buffer_texture_copy_regions[local_index]);
 						}
+
+						// As in buffer_get_data_async(): the wait below reads out what the staging memory holds of this texture.
+						TextureGetDataRequest part = get_data_request;
+						part.callback = Callable();
+						frames[frame].download_texture_get_data_requests.push_back(part);
 					}
 
 					_staging_buffer_execute_required_action(download_staging_buffers, required_action);
 
 					if (flush_frames) {
+						get_data_request.landed = download_landed;
+						download_landed = Vector<uint8_t>();
 						get_data_request.frame_local_count = 0;
-						get_data_request.frame_local_index = frames[frame].download_buffer_texture_copy_regions.size();
+					}
+					if (flush_all) {
+						get_data_request.frame_local_index = frames[frame].download_buffer_texture_copy_regions.size(); // The wait emptied them.
 					}
 
 					RDD::BufferTextureCopyRegion copy_region;
@@ -8121,11 +8191,6 @@ void RenderingDevice::_free_pending_resources(int p_frame) {
 
 		driver->acceleration_structure_free(acceleration_structure.driver_id);
 
-		if (acceleration_structure.scratch_buffer) {
-			buffer_memory.sub(driver->buffer_get_allocation_size(acceleration_structure.scratch_buffer));
-			driver->buffer_free(acceleration_structure.scratch_buffer);
-		}
-
 		if (!acceleration_structure.instance_buffers.is_empty()) {
 			uint32_t instance_buffer_size = driver->api_trait_get(RDD::API_TRAIT_ACCELERATION_STRUCTURE_INSTANCE_SIZE) * acceleration_structure.max_instance_count;
 			for (AccelerationStructure::InstanceBuffer &instance_buffer : acceleration_structure.instance_buffers) {
@@ -8254,6 +8319,8 @@ void RenderingDevice::_begin_frame(bool p_presented) {
 	// Erase pending resources.
 	GodotProfileZoneGrouped(_profile_zone, "_free_pending_resources");
 	_free_pending_resources(frame);
+
+	_acceleration_structure_scratch_trim();
 
 	// Advance staging buffers if used.
 	if (upload_staging_buffers.blocks_used) {
@@ -8648,9 +8715,12 @@ void RenderingDevice::_stall_for_frame(uint32_t p_frame) {
 			GodotProfileZoneGrouped(_profile_zone, "flush asynchronous buffer downloads");
 			for (uint32_t i = 0; i < frames[p_frame].download_buffer_get_data_requests.size(); i++) {
 				const BufferGetDataRequest &request = frames[p_frame].download_buffer_get_data_requests[i];
+				if (request.landed_size > 0) {
+					packed_byte_array = request.landed;
+				}
 				packed_byte_array.resize(request.size);
 
-				uint32_t array_offset = 0;
+				uint32_t array_offset = request.landed_size;
 				for (uint32_t j = 0; j < request.frame_local_count; j++) {
 					uint32_t local_index = request.frame_local_index + j;
 					const RDD::BufferCopyRegion &region = frames[p_frame].download_buffer_copy_regions[local_index];
@@ -8660,7 +8730,11 @@ void RenderingDevice::_stall_for_frame(uint32_t p_frame) {
 					array_offset += region.size;
 				}
 
-				request.callback.call(packed_byte_array);
+				if (request.callback.is_null()) {
+					download_landed = packed_byte_array; // A part: its request goes on with it.
+				} else {
+					request.callback.call(packed_byte_array);
+				}
 			}
 
 			frames[p_frame].download_buffer_staging_buffers.clear();
@@ -8674,6 +8748,9 @@ void RenderingDevice::_stall_for_frame(uint32_t p_frame) {
 			for (uint32_t i = 0; i < frames[p_frame].download_texture_get_data_requests.size(); i++) {
 				const TextureGetDataRequest &request = frames[p_frame].download_texture_get_data_requests[i];
 				uint32_t texture_size = get_image_format_required_size(request.format, request.width, request.height, request.depth, request.mipmaps);
+				if (!request.landed.is_empty()) {
+					packed_byte_array = request.landed;
+				}
 				packed_byte_array.resize(texture_size);
 
 				// Find the block size of the texture's format.
@@ -8711,7 +8788,11 @@ void RenderingDevice::_stall_for_frame(uint32_t p_frame) {
 					driver->buffer_unmap(frames[p_frame].download_texture_staging_buffers[local_index]);
 				}
 
-				request.callback.call(packed_byte_array);
+				if (request.callback.is_null()) {
+					download_landed = packed_byte_array; // A part: its request goes on with it.
+				} else {
+					request.callback.call(packed_byte_array);
+				}
 			}
 
 			GodotProfileZoneGrouped(_profile_zone, "clear buffers");
@@ -9376,6 +9457,17 @@ void RenderingDevice::finalize() {
 
 	// Erase the transfer workers after all resources have been freed.
 	_free_transfer_workers();
+
+	if (acceleration_structure_scratch.draw_tracker != nullptr) {
+		RDG::resource_tracker_free(acceleration_structure_scratch.draw_tracker);
+		acceleration_structure_scratch.draw_tracker = nullptr;
+	}
+	if (acceleration_structure_scratch.buffer) {
+		driver->buffer_free(acceleration_structure_scratch.buffer);
+		buffer_memory.sub(acceleration_structure_scratch.size);
+		acceleration_structure_scratch.buffer = RDD::BufferID();
+		acceleration_structure_scratch.size = 0;
+	}
 
 	// Free everything pending.
 	for (uint32_t i = 0; i < frames.size(); i++) {

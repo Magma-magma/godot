@@ -6188,6 +6188,8 @@ void RenderForwardClustered::mesh_generate_pipelines(RID p_mesh, bool p_backgrou
 	uint32_t surface_count = 0;
 	const RID *materials = mesh_storage->mesh_get_surface_count_and_materials(p_mesh, surface_count);
 	Vector<ShaderPipelinePair> pipeline_pairs;
+	// Leave a changed shader for the render thread when a loading thread gets here first.
+	const bool allow_refresh = RenderingServer::get_singleton()->is_on_render_thread();
 	for (uint32_t i = 0; i < surface_count; i++) {
 		if (materials[i].is_null()) {
 			continue;
@@ -6196,7 +6198,7 @@ void RenderForwardClustered::mesh_generate_pipelines(RID p_mesh, bool p_backgrou
 		void *mesh_surface = mesh_storage->mesh_get_surface(p_mesh, i);
 		void *mesh_surface_shadow = mesh_surface;
 		SceneShaderForwardClustered::MaterialData *material = static_cast<SceneShaderForwardClustered::MaterialData *>(material_storage->material_get_data(materials[i], RendererRD::MaterialStorage::SHADER_TYPE_3D));
-		if (material == nullptr || !material->shader_data->is_valid()) {
+		if (material == nullptr || !material->shader_data->is_valid(allow_refresh)) {
 			continue;
 		}
 
@@ -6212,7 +6214,7 @@ void RenderForwardClustered::mesh_generate_pipelines(RID p_mesh, bool p_backgrou
 			}
 		}
 
-		if (!shader->is_valid()) {
+		if (!shader->is_valid(allow_refresh)) {
 			continue;
 		}
 

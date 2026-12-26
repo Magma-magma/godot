@@ -327,7 +327,7 @@ public:
 		void _clear_vertex_input_mask_cache();
 		RID get_shader_variant(ShaderVersion p_shader_version, bool p_ubershader) const;
 		uint64_t get_vertex_input_mask(ShaderVersion p_shader_version, bool p_ubershader);
-		bool is_valid() const;
+		bool is_valid(bool p_allow_refresh = true) const;
 
 		SelfList<ShaderData> shader_list_element;
 

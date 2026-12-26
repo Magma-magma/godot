@@ -46,6 +46,7 @@
 #include "servers/rendering/rendering_device_driver.h"
 #include "servers/rendering/rendering_device_enums.h"
 #include "servers/rendering/rendering_device_graph.h"
+#include "servers/rendering/rendering_device_rt_scratch_sizer.h"
 
 class RDTextureFormat;
 class RDTextureView;
@@ -238,12 +239,17 @@ private:
 	RID_Owner<Buffer, true> storage_buffer_owner;
 	RID_Owner<Buffer, true> texture_buffer_owner;
 
+	// A download larger than what is left of the staging memory goes in parts. A part is a request without a callback: the
+	// wait that frees the memory reads it into download_landed, and the request goes on with that.
 	struct BufferGetDataRequest {
 		uint32_t frame_local_index = 0;
 		uint32_t frame_local_count = 0;
 		Callable callback;
 		uint32_t size = 0;
+		Vector<uint8_t> landed;
+		uint32_t landed_size = 0; // Bytes of it that have landed.
 	};
+	Vector<uint8_t> download_landed;
 
 	Error _buffer_update(Buffer *p_buffer, RID p_buffer_id, uint32_t p_offset, uint32_t p_size, const void *p_data);
 
@@ -470,6 +476,7 @@ public:
 		uint32_t depth = 0;
 		uint32_t mipmaps = 0;
 		RDD::DataFormat format = RDD::DATA_FORMAT_MAX;
+		Vector<uint8_t> landed; // As in BufferGetDataRequest, each region in its place.
 	};
 
 public:
@@ -1376,9 +1383,6 @@ private:
 		HashSet<RID> acceleration_structure_dependencies;
 		bool invalidated = true;
 
-		// Scratch buffer used during build, owned by the AS.
-		RDD::BufferID scratch_buffer;
-
 		// --- Bottom Level ---
 		Vector<RDG::ResourceTracker *> draw_trackers;
 
@@ -1395,7 +1399,19 @@ private:
 		LocalVector<InstanceBuffer> instance_buffers;
 	};
 
-	Error _acceleration_structure_scratch_buffer_create(AccelerationStructure *p_acceleration_structure);
+	struct AccelerationStructureScratch {
+		RDD::BufferID buffer;
+		RDG::ResourceTracker *draw_tracker = nullptr;
+		uint64_t size = 0;
+		uint64_t frame_peak = 0;
+		RenderingDeviceRTScratchSizer sizer;
+	};
+
+	AccelerationStructureScratch acceleration_structure_scratch;
+
+	Error _acceleration_structure_scratch_reallocate(uint64_t p_size);
+	Error _acceleration_structure_scratch_prepare(AccelerationStructure *p_acceleration_structure);
+	void _acceleration_structure_scratch_trim();
 	void _blas_remove_tlas_dependencies(AccelerationStructure *p_blas, RID p_blas_id);
 	void _tlas_remove_blas_dependencies(AccelerationStructure *p_tlas, RID p_tlas_id);
 

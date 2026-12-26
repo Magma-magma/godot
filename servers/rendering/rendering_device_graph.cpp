@@ -1927,7 +1927,7 @@ void RenderingDeviceGraph::add_resource_transitions(VectorView<ResourceTracker *
 	_add_command_to_graph((ResourceTracker **)p_trackers.ptr(), (ResourceUsage *)p_usages.ptr(), p_trackers.size(), command_index, command);
 }
 
-void RenderingDeviceGraph::add_blas_build(RDD::AccelerationStructureID p_acceleration_structure, RDD::BufferID p_scratch_buffer, ResourceTracker *p_dst_tracker, VectorView<ResourceTracker *> p_src_trackers) {
+void RenderingDeviceGraph::add_blas_build(RDD::AccelerationStructureID p_acceleration_structure, RDD::BufferID p_scratch_buffer, ResourceTracker *p_scratch_tracker, ResourceTracker *p_dst_tracker, VectorView<ResourceTracker *> p_src_trackers) {
 	int32_t command_index;
 	RecordedBottomLevelAccelerationStructureBuildCommand *command = static_cast<RecordedBottomLevelAccelerationStructureBuildCommand *>(_allocate_command(sizeof(RecordedBottomLevelAccelerationStructureBuildCommand), command_index));
 	command->type = RecordedCommand::TYPE_BOTTOM_LEVEL_ACCELERATION_STRUCTURE_BUILD;
@@ -1938,8 +1938,8 @@ void RenderingDeviceGraph::add_blas_build(RDD::AccelerationStructureID p_acceler
 	thread_local LocalVector<ResourceTracker *> trackers;
 	thread_local LocalVector<ResourceUsage> usages;
 
-	// Sources and destination.
-	uint32_t resource_count = p_src_trackers.size() + 1;
+	// Sources, destination, and optional shared scratch buffer.
+	uint32_t resource_count = p_src_trackers.size() + 1 + (p_scratch_tracker != nullptr ? 1 : 0);
 	trackers.resize(resource_count);
 	usages.resize(resource_count);
 
@@ -1948,13 +1948,19 @@ void RenderingDeviceGraph::add_blas_build(RDD::AccelerationStructureID p_acceler
 		usages[i] = RESOURCE_USAGE_STORAGE_BUFFER_READ;
 	}
 
-	trackers[resource_count - 1] = p_dst_tracker;
-	usages[resource_count - 1] = RESOURCE_USAGE_ACCELERATION_STRUCTURE_READ_WRITE;
+	uint32_t dst_index = p_src_trackers.size();
+	trackers[dst_index] = p_dst_tracker;
+	usages[dst_index] = RESOURCE_USAGE_ACCELERATION_STRUCTURE_READ_WRITE;
+
+	if (p_scratch_tracker != nullptr) {
+		trackers[dst_index + 1] = p_scratch_tracker;
+		usages[dst_index + 1] = RESOURCE_USAGE_ACCELERATION_STRUCTURE_READ_WRITE;
+	}
 
 	_add_command_to_graph(trackers.ptr(), usages.ptr(), usages.size(), command_index, command);
 }
 
-void RenderingDeviceGraph::add_tlas_build(RDD::AccelerationStructureID p_acceleration_structure, RDD::BufferID p_scratch_buffer, RDD::BufferID p_instance_buffer, uint32_t p_instance_offset, uint32_t p_instance_count, ResourceTracker *p_dst_tracker, VectorView<ResourceTracker *> p_src_trackers) {
+void RenderingDeviceGraph::add_tlas_build(RDD::AccelerationStructureID p_acceleration_structure, RDD::BufferID p_scratch_buffer, ResourceTracker *p_scratch_tracker, RDD::BufferID p_instance_buffer, uint32_t p_instance_offset, uint32_t p_instance_count, ResourceTracker *p_dst_tracker, VectorView<ResourceTracker *> p_src_trackers) {
 	int32_t command_index;
 	RecordedTopLevelAccelerationStructureBuildCommand *command = static_cast<RecordedTopLevelAccelerationStructureBuildCommand *>(_allocate_command(sizeof(RecordedTopLevelAccelerationStructureBuildCommand), command_index));
 	command->type = RecordedCommand::TYPE_TOP_LEVEL_ACCELERATION_STRUCTURE_BUILD;
@@ -1968,8 +1974,8 @@ void RenderingDeviceGraph::add_tlas_build(RDD::AccelerationStructureID p_acceler
 	thread_local LocalVector<ResourceTracker *> trackers;
 	thread_local LocalVector<ResourceUsage> usages;
 
-	// Sources and destination.
-	uint32_t resource_count = p_src_trackers.size() + 1;
+	// Sources, destination, and optional shared scratch buffer.
+	uint32_t resource_count = p_src_trackers.size() + 1 + (p_scratch_tracker != nullptr ? 1 : 0);
 	trackers.resize(resource_count);
 	usages.resize(resource_count);
 
@@ -1978,8 +1984,14 @@ void RenderingDeviceGraph::add_tlas_build(RDD::AccelerationStructureID p_acceler
 		usages[i] = RESOURCE_USAGE_ACCELERATION_STRUCTURE_READ;
 	}
 
-	trackers[resource_count - 1] = p_dst_tracker;
-	usages[resource_count - 1] = RESOURCE_USAGE_ACCELERATION_STRUCTURE_READ_WRITE;
+	uint32_t dst_index = p_src_trackers.size();
+	trackers[dst_index] = p_dst_tracker;
+	usages[dst_index] = RESOURCE_USAGE_ACCELERATION_STRUCTURE_READ_WRITE;
+
+	if (p_scratch_tracker != nullptr) {
+		trackers[dst_index + 1] = p_scratch_tracker;
+		usages[dst_index + 1] = RESOURCE_USAGE_ACCELERATION_STRUCTURE_READ_WRITE;
+	}
 
 	_add_command_to_graph(trackers.ptr(), usages.ptr(), usages.size(), command_index, command);
 }
@@ -2069,6 +2081,8 @@ void RenderingDeviceGraph::add_driver_callback(RDD::DriverCallback p_callback, v
 	int32_t command_index;
 	RecordedDriverCallbackCommand *command = static_cast<RecordedDriverCallbackCommand *>(_allocate_command(sizeof(RecordedDriverCallbackCommand), command_index));
 	command->type = RecordedCommand::TYPE_DRIVER_CALLBACK;
+	// The graph can't know which stages the callback uses.
+	command->self_stages = RDD::PIPELINE_STAGE_ALL_COMMANDS_BIT;
 	command->callback = p_callback;
 	command->userdata = p_userdata;
 	_add_command_to_graph((ResourceTracker **)p_trackers.ptr(), (ResourceUsage *)p_usages.ptr(), p_trackers.size(), command_index, command);
