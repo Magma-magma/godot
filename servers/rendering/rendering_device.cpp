@@ -313,6 +313,9 @@ RID RenderingDevice::shader_create_from_spirv(const Vector<ShaderStageSPIRVData>
 /********************************/
 
 Error RenderingDevice::_acceleration_structure_scratch_reallocate(uint64_t p_size) {
+	RDD::BufferID new_buffer = driver->buffer_create(p_size, RDD::BUFFER_USAGE_STORAGE_BIT | RDD::BUFFER_USAGE_DEVICE_ADDRESS_BIT, RDD::MEMORY_ALLOCATION_TYPE_GPU, frames_drawn);
+	ERR_FAIL_COND_V(!new_buffer, ERR_CANT_CREATE);
+
 	AccelerationStructureScratch &scratch = acceleration_structure_scratch;
 	if (scratch.draw_tracker != nullptr) {
 		RDG::resource_tracker_free(scratch.draw_tracker);
@@ -320,17 +323,21 @@ Error RenderingDevice::_acceleration_structure_scratch_reallocate(uint64_t p_siz
 	}
 	if (scratch.buffer) {
 		frames[frame].buffers_to_dispose_of.push_back({ scratch.buffer, scratch.size });
+		frames_pending_resources_for_processing = uint32_t(frames.size());
 		scratch.buffer = RDD::BufferID();
 		scratch.size = 0;
 	}
 
-	scratch.buffer = driver->buffer_create(p_size, RDD::BUFFER_USAGE_STORAGE_BIT | RDD::BUFFER_USAGE_DEVICE_ADDRESS_BIT, RDD::MEMORY_ALLOCATION_TYPE_GPU, frames_drawn);
-	ERR_FAIL_COND_V(!scratch.buffer, ERR_CANT_CREATE);
-
+	scratch.buffer = new_buffer;
 	scratch.draw_tracker = RDG::resource_tracker_create();
 	scratch.draw_tracker->buffer_driver_id = scratch.buffer;
-	scratch.draw_tracker->usage = RDG::RESOURCE_USAGE_ACCELERATION_STRUCTURE_READ_WRITE;
-	scratch.draw_tracker->usage_access = RDD::BARRIER_ACCESS_ACCELERATION_STRUCTURE_READ_BIT | RDD::BARRIER_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT;
+	// Use RESOURCE_USAGE_GENERAL (MEMORY_READ | MEMORY_WRITE) instead of
+	// RESOURCE_USAGE_ACCELERATION_STRUCTURE_READ_WRITE: the Vulkan driver strips
+	// VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR from buffer/memory barriers,
+	// which would drop the AS_WRITE -> AS_READ hazard between back-to-back builds
+	// sharing this scratch buffer.
+	scratch.draw_tracker->usage = RDG::RESOURCE_USAGE_GENERAL;
+	scratch.draw_tracker->usage_access = RDD::BARRIER_ACCESS_MEMORY_READ_BIT | RDD::BARRIER_ACCESS_MEMORY_WRITE_BIT;
 	scratch.size = p_size;
 	scratch.sizer.record_resize(OS::get_singleton()->get_ticks_msec());
 

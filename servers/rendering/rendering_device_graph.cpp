@@ -1954,7 +1954,7 @@ void RenderingDeviceGraph::add_blas_build(RDD::AccelerationStructureID p_acceler
 
 	if (p_scratch_tracker != nullptr) {
 		trackers[dst_index + 1] = p_scratch_tracker;
-		usages[dst_index + 1] = RESOURCE_USAGE_ACCELERATION_STRUCTURE_READ_WRITE;
+		usages[dst_index + 1] = RESOURCE_USAGE_GENERAL;
 	}
 
 	_add_command_to_graph(trackers.ptr(), usages.ptr(), usages.size(), command_index, command);
@@ -1990,7 +1990,7 @@ void RenderingDeviceGraph::add_tlas_build(RDD::AccelerationStructureID p_acceler
 
 	if (p_scratch_tracker != nullptr) {
 		trackers[dst_index + 1] = p_scratch_tracker;
-		usages[dst_index + 1] = RESOURCE_USAGE_ACCELERATION_STRUCTURE_READ_WRITE;
+		usages[dst_index + 1] = RESOURCE_USAGE_GENERAL;
 	}
 
 	_add_command_to_graph(trackers.ptr(), usages.ptr(), usages.size(), command_index, command);
