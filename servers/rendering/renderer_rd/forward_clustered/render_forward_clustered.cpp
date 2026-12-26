@@ -550,7 +550,7 @@ void RenderForwardClustered::_render_list_template(RenderingDevice::DrawListID p
 		pipeline_key.primitive_type = surf->primitive;
 
 		const InstanceCullJob *job = nullptr;
-		if (use_instance_culling) {
+		if (use_instance_culling && (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_CULL_MULTIMESH)) {
 			const uint32_t slot = shadow_pass ? p_params->shadow_jobs[i] : surf->instance_cull_job;
 			if (slot != UINT32_MAX) {
 				job = &batch.jobs[slot];
@@ -1023,7 +1023,11 @@ void RenderForwardClustered::_fill_instance_data(RenderListType p_render_list, i
 
 		if (likely(inst->store_transform_cache)) {
 			RendererRD::MaterialStorage::store_transform_transposed_3x4(inst->transform, instance_data.transform);
-			RendererRD::MaterialStorage::store_transform_transposed_3x4(inst->prev_transform, instance_data.prev_transform);
+			if (inst->transform_status == GeometryInstanceForwardClustered::TransformStatus::NONE) {
+				memcpy(instance_data.prev_transform, instance_data.transform, sizeof(instance_data.transform));
+			} else {
+				RendererRD::MaterialStorage::store_transform_transposed_3x4(inst->prev_transform, instance_data.prev_transform);
+			}
 
 #ifdef REAL_T_IS_DOUBLE
 			// Split the origin into two components, the float approximation and the missing precision.
@@ -1051,10 +1055,9 @@ void RenderForwardClustered::_fill_instance_data(RenderListType p_render_list, i
 		instance_data.set_lightmap_uv_scale(inst->lightmap_uv_scale);
 
 		AABB surface_aabb = AABB(Vector3(0.0, 0.0, 0.0), Vector3(1.0, 1.0, 1.0));
-		uint64_t format = RendererRD::MeshStorage::get_singleton()->mesh_surface_get_format(surface->surface);
 		Vector4 uv_scale = Vector4(0.0, 0.0, 0.0, 0.0);
 
-		if (format & RSE::ARRAY_FLAG_COMPRESS_ATTRIBUTES) {
+		if (surface->flags & GeometryInstanceSurfaceDataCache::FLAG_COMPRESSED_ATTRIBUTES) {
 			surface_aabb = RendererRD::MeshStorage::get_singleton()->mesh_surface_get_aabb(surface->surface);
 			uv_scale = RendererRD::MeshStorage::get_singleton()->mesh_surface_get_uv_scale(surface->surface);
 		}
@@ -5344,6 +5347,12 @@ void RenderForwardClustered::_geometry_instance_add_surface_with_material(Geomet
 	sdcache->sort.uses_softshadow = ginstance->using_softshadows;
 
 	uint64_t format = RendererRD::MeshStorage::get_singleton()->mesh_surface_get_format(sdcache->surface);
+	if (format & RSE::ARRAY_FLAG_COMPRESS_ATTRIBUTES) {
+		sdcache->flags |= GeometryInstanceSurfaceDataCache::FLAG_COMPRESSED_ATTRIBUTES;
+	}
+	if (ginstance->data->base_type == RSE::INSTANCE_MULTIMESH && sdcache->primitive == RSE::PRIMITIVE_TRIANGLES) {
+		sdcache->flags |= GeometryInstanceSurfaceDataCache::FLAG_CULL_MULTIMESH;
+	}
 	if (p_material->shader_data->uses_tangent && !p_material->shader_data->writes_tangent && !(format & RSE::ARRAY_FORMAT_TANGENT)) {
 		String shader_path = p_material->shader_data->path.is_empty() ? "" : "(" + p_material->shader_data->path + ")";
 		String mesh_path = mesh_storage->mesh_get_path(p_mesh).is_empty() ? "" : "(" + mesh_storage->mesh_get_path(p_mesh) + ")";

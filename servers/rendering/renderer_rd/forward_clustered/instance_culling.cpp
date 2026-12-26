@@ -62,7 +62,8 @@ void RenderForwardClustered::_queue_instance_culling(const RenderDataRD *p_rende
 	if (shadow) {
 		const uint32_t first = instance_cull.shadow_jobs.size();
 		instance_cull.shadow_jobs.resize(p_from + p_count);
-		for (uint32_t i = first; i < p_from + p_count; i++) {
+		// Passes that did not queue jobs can leave a gap before this cascade.
+		for (uint32_t i = first; i < p_from; i++) {
 			instance_cull.shadow_jobs[i] = UINT32_MAX;
 		}
 	}
@@ -90,14 +91,18 @@ void RenderForwardClustered::_queue_instance_culling(const RenderDataRD *p_rende
 	InstanceCullView params = {};
 	params.first_job = c.jobs.size();
 	const float threshold = scene.lod_distance_multiplier * scene.screen_mesh_lod_threshold;
+	const GeometryInstanceForwardClustered *source_owner = nullptr;
+	RendererRD::MeshStorage::InstanceCullSource source;
 
 	for (uint32_t i = p_from; i < p_from + p_count; i++) {
 		GeometryInstanceSurfaceDataCache *surface = list.elements[i];
+		if (!(surface->flags & GeometryInstanceSurfaceDataCache::FLAG_CULL_MULTIMESH)) {
+			continue;
+		}
 		uint32_t &job_index = shadow ? instance_cull.shadow_jobs[i] : surface->instance_cull_job;
 		job_index = UINT32_MAX;
 		const GeometryInstanceForwardClustered *owner = surface->owner;
-		if (owner->data->base_type != RSE::INSTANCE_MULTIMESH || owner->instance_count < 2 ||
-				surface->primitive != RSE::PRIMITIVE_TRIANGLES || c.jobs.size() >= 65535 ||
+		if (owner->instance_count < 2 || c.jobs.size() >= 65535 ||
 				(!shadow && (!(surface->flags & GeometryInstanceSurfaceDataCache::FLAG_PASS_OPAQUE) || (surface->flags & GeometryInstanceSurfaceDataCache::FLAG_PASS_ALPHA)))) {
 			continue;
 		}
@@ -114,9 +119,11 @@ void RenderForwardClustered::_queue_instance_culling(const RenderDataRD *p_rende
 			instance_cull.sources = rd->storage_buffer_create(source_limit);
 			ERR_FAIL_COND(instance_cull.sources.is_null());
 		}
-		RendererRD::MeshStorage::InstanceCullSource source;
-		if (!meshes->multimesh_prepare_cull_source(owner->data->base, instance_cull.sources, instance_cull.generation, source_limit, instance_cull.source_used, source)) {
-			continue;
+		if (source_owner != owner) {
+			if (!meshes->multimesh_prepare_cull_source(owner->data->base, instance_cull.sources, instance_cull.generation, source_limit, instance_cull.source_used, source)) {
+				continue;
+			}
+			source_owner = owner;
 		}
 
 		InstanceCullJob job = {};
@@ -190,7 +197,8 @@ void RenderForwardClustered::_dispatch_instance_culling(InstanceCullBatch &c, bo
 		c.input_capacity = MAX(c.input_capacity, Math::next_power_of_2(c.jobs.size()));
 		c.output_capacity = MAX(c.output_capacity, Math::next_power_of_2(c.vectors));
 		c.inputs = rd->storage_buffer_create(c.input_capacity * sizeof(InstanceCullJob));
-		c.commands = rd->storage_buffer_create(c.input_capacity * 5 * 20, {}, RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT);
+		const uint32_t draws_per_job = instance_cull.use_lod ? 5 : 1;
+		c.commands = rd->storage_buffer_create(c.input_capacity * draws_per_job * 20, {}, RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT);
 		c.output = rd->storage_buffer_create(c.output_capacity * 16);
 		Vector<RD::Uniform> uniforms;
 		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0, c.output));
