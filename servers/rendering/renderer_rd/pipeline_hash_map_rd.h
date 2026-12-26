@@ -166,8 +166,9 @@ public:
 		}
 	}
 
-	// Retrieve a pipeline. It'll return an empty pipeline if it's not available yet, but it'll be guaranteed to succeed if 'wait for compilation' is true and stall as necessary. Source is just an optional number to aid debugging.
-	RID get_pipeline(const Key &p_key, bool p_wait_for_compilation, RSE::PipelineSource p_source) {
+	// A deferred draw queues its fallback at the same priority as a blocking
+	// request, but lets the caller submit other work before waiting.
+	RID get_pipeline(const Key &p_key, bool p_wait_for_compilation, RSE::PipelineSource p_source, bool p_defer_wait = false) {
 		if (const RID *pipeline = hash_map.getptr(p_key)) {
 			return *pipeline;
 		}
@@ -178,7 +179,7 @@ public:
 		}
 
 		compile_pipeline(p_key, p_source, p_wait_for_compilation);
-		if (!p_wait_for_compilation) {
+		if (!p_wait_for_compilation || p_defer_wait) {
 			return RID();
 		}
 

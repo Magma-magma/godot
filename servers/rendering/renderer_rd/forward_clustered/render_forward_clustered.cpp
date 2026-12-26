@@ -459,7 +459,19 @@ void RenderForwardClustered::_render_list_template(RenderingDevice::DrawListID p
 	const InstanceCullBatch &batch = shadow_pass ? instance_cull.shadows : instance_cull.camera;
 	const bool use_instance_culling = shadow_pass ? p_params->shadow_jobs != nullptr : !batch.jobs.is_empty() &&
 			(p_params->elements == render_list[RENDER_LIST_OPAQUE].elements.ptr() || p_params->elements == render_list[RENDER_LIST_MOTION].elements.ptr());
-	for (uint32_t idx = p_from_element; idx < p_to_element; idx++) {
+	uint32_t first_pending = p_to_element;
+	bool defer_wait = p_to_element > p_from_element + 1;
+	for (uint32_t idx = p_from_element;; idx++) {
+		if (idx >= p_to_element) {
+			if (first_pending == p_to_element) {
+				break;
+			}
+			// No commands were recorded for this suffix. Replay it exactly once,
+			// in the original order, waiting for any remaining fallback jobs.
+			idx = first_pending;
+			first_pending = p_to_element;
+			defer_wait = false;
+		}
 		const uint32_t i = use_order ? p_params->element_order[idx] : idx;
 		const GeometryInstanceSurfaceDataCache *surf = p_params->elements[i];
 		const RenderElementInfo &element_info = p_params->element_info[i];
@@ -691,20 +703,28 @@ void RenderForwardClustered::_render_list_template(RenderingDevice::DrawListID p
 
 			if (!same_variant || !(pipeline_key == prev_pipeline_key)) {
 				RSE::PipelineSource pipeline_source = pipeline_key.ubershader ? RSE::PIPELINE_SOURCE_DRAW : RSE::PIPELINE_SOURCE_SPECIALIZATION;
-				pipeline_rd = shader->pipeline_hash_map.get_pipeline(pipeline_key, pipeline_key.ubershader, pipeline_source);
+				pipeline_rd = shader->pipeline_hash_map.get_pipeline(pipeline_key, pipeline_key.ubershader, pipeline_source, defer_wait);
 
 				if (pipeline_rd.is_valid()) {
+					if (unlikely(first_pending != p_to_element)) {
+						// Keep the cached bindings of the last recorded draw.
+						break;
+					}
 					pipeline_valid = true;
 					prev_shader = shader;
 					prev_pipeline_key = pipeline_key;
 					prev_input_mask = input_mask;
 					break;
 				} else {
+					if (pipeline_key.ubershader && defer_wait) {
+						first_pending = MIN(first_pending, idx);
+						break;
+					}
 					pipeline_key.ubershader++;
 				}
 			} else {
 				// The same pipeline is bound already.
-				pipeline_valid = true;
+				pipeline_valid = first_pending == p_to_element;
 				break;
 			}
 		}
