@@ -420,21 +420,6 @@ void StreamlineContext::pcl_set_options(const sl::PCLOptions &opts) {
 	ERR_FAIL_COND_MSG(result != sl::Result::eOk, StreamlineContext::result_to_string(result));
 }
 
-void StreamlineContext::process_latency_pings() {
-#ifdef _WIN32
-	if (latency_message && last_token) {
-		MSG message;
-		while (PeekMessageW(&message, nullptr, latency_message, latency_message, PM_REMOVE)) {
-			if (message.message == WM_QUIT) {
-				PostQuitMessage((int)message.wParam);
-				break;
-			}
-			pcl_marker(last_token, sl::PCLMarker::ePCLatencyPing);
-		}
-	}
-#endif
-}
-
 void StreamlineContext::pcl_marker(sl::FrameToken *frameToken, sl::PCLMarker marker) {
 	STREAMLINE_GAME_ONLY; // Disable PCL for editor or project settings.
 

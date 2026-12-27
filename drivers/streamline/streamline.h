@@ -47,6 +47,9 @@ protected:
 public:
 	static Streamline *get_singleton();
 	static void register_singleton();
+#ifdef STREAMLINE_ENABLED
+	static bool handle_latency_message(uint32_t p_message);
+#endif
 
 	void emit_marker(StreamlineMarkerType p_marker);
 	void set_parameter(StreamlineParameterType p_parameter_type, const Variant &p_value);

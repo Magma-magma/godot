@@ -89,6 +89,17 @@ void Streamline::update_project_settings() {
 #endif
 }
 
+#ifdef STREAMLINE_ENABLED
+bool Streamline::handle_latency_message(uint32_t p_message) {
+	StreamlineContext &sl_context = StreamlineContext::get();
+	if (!sl_context.latency_message || p_message != sl_context.latency_message || !sl_context.last_token) {
+		return false;
+	}
+	sl_context.pcl_marker(sl_context.last_token, sl::PCLMarker::ePCLatencyPing);
+	return true;
+}
+#endif
+
 void Streamline::emit_marker(StreamlineMarkerType marker) {
 #ifdef STREAMLINE_ENABLED
 	StreamlineContext &sl_context = StreamlineContext::get();
@@ -120,6 +131,7 @@ void Streamline::emit_marker(StreamlineMarkerType marker) {
 			update_project_settings();
 			return;
 		case StreamlineMarkerType::STREAMLINE_MARKER_BEFORE_DEVICE_DESTROY:
+			sl_context.latency_message = 0;
 			if (sl_context.slShutdown) {
 				sl_context.slShutdown();
 				sl_context.slShutdown = nullptr;
@@ -154,7 +166,6 @@ void Streamline::emit_marker(StreamlineMarkerType marker) {
 			}
 
 			sl_context.get_new_frame_token();
-			sl_context.process_latency_pings();
 			// DLSS-G requires slReflexSleep to be called every frame while it is active.
 			if (sl_context.last_token && (sl_context.reflex_is_active() || sl_context.reflex_options.frameLimitUs > 0 || sl_context.dlssg_active())) {
 				sl_context.reflex_sleep(sl_context.last_token);

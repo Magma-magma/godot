@@ -67,7 +67,6 @@ public:
 	PFun_slPCLSetOptions *slPCLSetOptions = nullptr;
 	PFun_slPCLGetState *slPCLGetState = nullptr;
 	uint32_t latency_message = 0;
-	void process_latency_pings();
 
 	// DLSS Super Resolution
 	PFun_slDLSSGetOptimalSettings *slDLSSGetOptimalSettings = nullptr;
