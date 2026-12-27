@@ -162,7 +162,7 @@ class RendererCanvasRenderRD : public RendererCanvasRender {
 
 		String code;
 		RID version;
-		PipelineHashMapRD<PipelineKey, CanvasShaderData, void (CanvasShaderData::*)(PipelineKey)> pipeline_hash_map;
+		PipelineHashMapRD<PipelineKey, CanvasShaderData, RID (CanvasShaderData::*)(PipelineKey)> pipeline_hash_map;
 
 		static const uint32_t VERTEX_INPUT_MASKS_SIZE = SHADER_VARIANT_MAX * 2;
 		std::atomic<uint64_t> vertex_input_masks[VERTEX_INPUT_MASKS_SIZE] = {};
@@ -173,7 +173,7 @@ class RendererCanvasRenderRD : public RendererCanvasRender {
 		bool uses_time = false;
 
 		void _clear_vertex_input_mask_cache();
-		void _create_pipeline(PipelineKey p_pipeline_key);
+		RID _create_pipeline(PipelineKey p_pipeline_key);
 		virtual void set_code(const String &p_Code);
 		virtual bool is_animated() const;
 		virtual bool casts_shadows() const;

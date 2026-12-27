@@ -1725,11 +1725,7 @@ void fragment_shader(in SceneData scene_data) {
 	vec3 indirect_normal = normal;
 #endif
 
-#if defined(USE_LIGHTMAP)
-	{
-#else
-	if (!sc_use_external_gi_opaque()) {
-#endif
+	// External GI blends by coverage. Preserve the environment and material for uncovered pixels.
 	if (bool(scene_data.flags & SCENE_DATA_FLAGS_USE_REFLECTION_CUBEMAP)) {
 #ifdef LIGHT_ANISOTROPY_USED
 		// https://google.github.io/filament/Filament.html#lighting/imagebasedlights/anisotropy
@@ -1800,7 +1796,6 @@ void fragment_shader(in SceneData scene_data) {
 #if defined(CUSTOM_IRRADIANCE_USED)
 	ambient_light = mix(ambient_light, custom_irradiance.rgb, custom_irradiance.a);
 #endif
-	}
 
 #ifdef LIGHT_CLEARCOAT_USED
 	vec3 cc_specular_light = vec3(0.0);
@@ -2458,7 +2453,7 @@ void fragment_shader(in SceneData scene_data) {
 				float shadow = 1.0;
 
 				if (directional_lights.data[i].shadow_opacity > 0.001) {
-#if !defined(USE_VERTEX_LIGHTING) && !defined(LIGHT_BACKLIGHT_USED) && !defined(LIGHT_TRANSMITTANCE_USED) && !defined(LIGHT_RIM_USED) && !defined(LIGHT_CLEARCOAT_USED) && !defined(DIFFUSE_LAMBERT_WRAP) && !defined(DIFFUSE_TOON) && !defined(DEBUG_DRAW_PSSM_SPLITS) && !defined(USE_SHADOW_TO_OPACITY)
+#if defined(CAN_SKIP_BACK_FACING_LIGHT) && !defined(USE_VERTEX_LIGHTING) && !defined(DEBUG_DRAW_PSSM_SPLITS) && !defined(USE_LIGHTMAP)
 					float dir_cull_size = sc_use_directional_soft_shadows() ? directional_lights.data[i].size : 0.0;
 					if (dot(normal, directional_lights.data[i].direction) + dir_cull_size <= 0.0) {
 						shadow = 0.0;
@@ -2828,7 +2823,7 @@ void fragment_shader(in SceneData scene_data) {
 
 			float size_A = sc_use_directional_soft_shadows() ? directional_lights.data[i].size : 0.0;
 
-#if !defined(LIGHT_BACKLIGHT_USED) && !defined(LIGHT_TRANSMITTANCE_USED) && !defined(LIGHT_RIM_USED) && !defined(LIGHT_CLEARCOAT_USED) && !defined(DIFFUSE_LAMBERT_WRAP) && !defined(DIFFUSE_TOON) && !defined(DEBUG_DRAW_PSSM_SPLITS) && !defined(USE_SHADOW_TO_OPACITY)
+#if defined(CAN_SKIP_BACK_FACING_LIGHT) && !defined(DEBUG_DRAW_PSSM_SPLITS)
 			if (shadow <= 0.0 || dot(normal, directional_lights.data[i].direction) + size_A <= 0.0) {
 				continue;
 			}

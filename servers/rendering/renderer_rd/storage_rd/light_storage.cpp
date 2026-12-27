@@ -2432,6 +2432,10 @@ void LightStorage::shadow_atlas_set_size(RID p_atlas, int p_size, bool p_16_bits
 	shadow_atlas->shadow_owners.clear();
 
 	shadow_atlas->size = p_size;
+	shadow_atlas->ranked = false;
+	for (RID &preferred : shadow_atlas->preferred) {
+		preferred = RID();
+	}
 	shadow_atlas->use_16_bits = p_16_bits;
 }
 
@@ -2467,6 +2471,10 @@ void LightStorage::shadow_atlas_set_quadrant_subdivision(RID p_atlas, int p_quad
 	shadow_atlas->quadrants[p_quadrant].shadows.clear();
 	shadow_atlas->quadrants[p_quadrant].shadows.resize(subdiv * subdiv);
 	shadow_atlas->quadrants[p_quadrant].subdivision = subdiv;
+	shadow_atlas->ranked = false;
+	for (RID &preferred : shadow_atlas->preferred) {
+		preferred = RID();
+	}
 
 	//cache the smallest subdiv (for faster allocation in light update)
 
@@ -2630,9 +2638,9 @@ void LightStorage::shadow_atlas_prioritize(RID p_atlas, const PagedArray<RID> &p
 	}
 	ShadowAtlas *atlas = shadow_atlas_owner.get_or_null(p_atlas);
 	ERR_FAIL_NULL(atlas);
-	atlas->ranked = atlas->size == 4096 && atlas->quadrants[0].subdivision == 2 &&
+	atlas->ranked = p_lights.size() > 0 && atlas->size == 4096 && atlas->quadrants[0].subdivision == 2 &&
 			atlas->quadrants[1].subdivision == 4 && atlas->quadrants[2].subdivision == 4 && atlas->quadrants[3].subdivision == 4;
-	if (!atlas->ranked || p_lights.size() == 0) {
+	if (!atlas->ranked) {
 		return;
 	}
 
@@ -2673,7 +2681,11 @@ void LightStorage::shadow_atlas_prioritize(RID p_atlas, const PagedArray<RID> &p
 		const LightInstance *instance = light_instance_owner.get_or_null(id);
 		const Light *light = light_owner.get_or_null(instance->light);
 		const float range = light->param[RSE::LIGHT_PARAM_RANGE];
-		const float energy = Math::abs(light->param[RSE::LIGHT_PARAM_ENERGY]) * light->param[RSE::LIGHT_PARAM_SHADOW_OPACITY] * light->color.get_luminance();
+		float energy = Math::abs(light->param[RSE::LIGHT_PARAM_ENERGY]) * light->param[RSE::LIGHT_PARAM_SHADOW_OPACITY] * light->linear_color.get_luminance();
+		if (RendererSceneRenderRD::get_singleton()->is_using_physical_light_units()) {
+			const float solid_angle = light->type == RSE::LIGHT_OMNI ? 4.0f : (light->type == RSE::LIGHT_AREA ? 2.0f : 1.0f);
+			energy *= light->param[RSE::LIGHT_PARAM_INTENSITY] / (Math::PI * solid_angle);
+		}
 		if (range <= 0 || energy <= 0 || light->type == RSE::LIGHT_DIRECTIONAL) {
 			continue;
 		}
@@ -2693,11 +2705,11 @@ void LightStorage::shadow_atlas_prioritize(RID p_atlas, const PagedArray<RID> &p
 			const float facing = light->type == RSE::LIGHT_AREA ? delta.dot(axis) / Math::sqrt(d2) : 1.0f;
 			score += probe.weight * facing * fade * fade / (0.25f + d2);
 		}
-		if (score <= 0) {
-			continue;
-		}
+		// A visible light can miss all near probes. Keep it eligible for an unused
+		// tile, with a continuous distance contribution across probe boundaries.
+		score += 0.01f / (1.0f + p_camera.origin.distance_squared_to(instance->transform.origin) * inv_range_squared);
 		// Broad sources cast softer edges. Estimate their radius with an equal-area disk.
-		const float radius = light->type == RSE::LIGHT_AREA ? Math::sqrt(light->area_size.x * light->area_size.y / Math::PI) : light->param[RSE::LIGHT_PARAM_SIZE];
+		const float radius = light->type == RSE::LIGHT_AREA ? Math::sqrt(MAX(0.0f, float(light->area_size.x * light->area_size.y / Math::PI))) : MAX(0.0f, light->param[RSE::LIGHT_PARAM_SIZE]);
 		score *= energy / (0.20f + radius);
 		const uint32_t *key = atlas->shadow_owners.getptr(id);
 		const bool incumbent = key && ((*key >> QUADRANT_SHIFT) & 3) == 0;
@@ -2731,10 +2743,18 @@ void LightStorage::shadow_atlas_prioritize(RID p_atlas, const PagedArray<RID> &p
 	}
 
 	// Release displaced lights before the normal update loop can reuse their tiles.
+	const uint64_t tick = OS::get_singleton()->get_ticks_msec();
+	for (int i = 0; i < 4; i++) {
+		const auto &tile = atlas->quadrants[0].shadows[i];
+		if (tile.owner.is_valid() && tile.owner != best[15].slots[i] && tick - tile.alloc_tick <= shadow_atlas_realloc_tolerance_msec) {
+			// Keep the previous plan intact, including both halves of omni lights.
+			return;
+		}
+	}
 	for (int i = 0; i < 4; i++) {
 		const RID selected = best[15].slots[i];
 		atlas->preferred[i] = selected;
-		if (atlas->quadrants[0].shadows[i].owner != selected) {
+		if (selected.is_valid() && atlas->quadrants[0].shadows[i].owner != selected) {
 			_shadow_atlas_invalidate_shadow(&atlas->quadrants[0].shadows.write[i], p_atlas, atlas, 0, i);
 			// Free the promoted light's old tiles now so a demoted light can
 			// claim them even when it appears first in the culling result.

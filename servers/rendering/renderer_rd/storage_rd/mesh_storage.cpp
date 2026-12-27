@@ -44,7 +44,7 @@ static bool _is_p3b_shadow_mesh_enabled() {
 	static const bool enabled = []() {
 		OS *os = OS::get_singleton();
 		if (os == nullptr) {
-			return true;
+			return false;
 		}
 		if (os->has_environment("HAKUREI_RENDER_OPT_SHADOW_MESH")) {
 			String val = os->get_environment("HAKUREI_RENDER_OPT_SHADOW_MESH").strip_edges().to_lower();
@@ -54,7 +54,7 @@ static bool _is_p3b_shadow_mesh_enabled() {
 			String val = os->get_environment("HAKUREI_RENDER_OPT_P3B").strip_edges().to_lower();
 			return val == "1" || val == "true" || val == "yes" || val == "on";
 		}
-		return true;
+		return false;
 	}();
 	return enabled;
 }
@@ -632,7 +632,7 @@ void MeshStorage::_mesh_try_add_auto_shadow_surface(Mesh *p_mesh, const Renderin
 	} else {
 		unique_verts = meshopt_generateVertexRemapCustom(pos_remap.ptr(), nullptr, n, reinterpret_cast<const float *>(vsrc), n, pos_stride, nullptr, nullptr);
 	}
-	if (unique_verts < 3 || unique_verts > INT32_MAX) {
+	if (unique_verts < 3 || unique_verts >= n || unique_verts > INT32_MAX) {
 		_mesh_free_auto_shadow_mesh(p_mesh);
 		p_mesh->auto_shadow_disabled = true;
 		return;
@@ -1084,8 +1084,10 @@ void MeshStorage::mesh_set_shadow_mesh(RID p_mesh, RID p_shadow_mesh) {
 
 	if (shadow_mesh) {
 		shadow_mesh->shadow_owners.insert(mesh);
-		_mesh_free_auto_shadow_mesh(mesh);
 	}
+	_mesh_free_auto_shadow_mesh(mesh);
+	// Existing surfaces cannot be reconstructed by appending only the next surface.
+	mesh->auto_shadow_disabled = mesh->surface_count != 0;
 
 	mesh->dependency.changed_notify(Dependency::DEPENDENCY_CHANGED_MESH);
 }
@@ -2021,7 +2023,7 @@ void MeshStorage::_multimesh_update_motion_vectors_data_cache(MultiMesh *multime
 }
 
 bool MeshStorage::_multimesh_uses_motion_vectors(MultiMesh *multimesh) {
-	return (RSG::rasterizer->get_frame_number() - multimesh->motion_vectors_last_change) < 2;
+	return multimesh->motion_vectors_last_change != UINT64_MAX && (RSG::rasterizer->get_frame_number() - multimesh->motion_vectors_last_change) < 2;
 }
 
 void MeshStorage::_multimesh_mark_dirty(MultiMesh *multimesh, int p_index, bool p_aabb) {
@@ -2467,6 +2469,7 @@ void MeshStorage::multimesh_set_instance_culling(RID p_multimesh, bool p_enabled
 
 bool MeshStorage::multimesh_prepare_cull_source(RID p_multimesh, InstanceCullPool &r_pool, InstanceCullSource &r_source) {
 	MultiMesh *mm = multimesh_owner.get_or_null(p_multimesh);
+	ERR_FAIL_NULL_V(mm, false);
 	if (!mm->cull_instances || !mm->buffer_set || _multimesh_uses_motion_vectors(mm)) {
 		return false;
 	}

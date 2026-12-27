@@ -809,6 +809,7 @@ private:
 	struct SurfacePipelineData {
 		void *mesh_surface = nullptr;
 		void *mesh_surface_shadow = nullptr;
+		void *mesh_surface_shadow_far = nullptr;
 		SceneShaderForwardClustered::ShaderData *shader = nullptr;
 		SceneShaderForwardClustered::ShaderData *shader_shadow = nullptr;
 		bool instanced = false;
@@ -827,6 +828,7 @@ private:
 				uint32_t use_reflection_probes : 1;
 				uint32_t use_separate_specular : 1;
 				uint32_t use_motion_vectors : 1;
+				uint32_t use_pre_opaque_motion : 1;
 				uint32_t use_normal_and_roughness : 1;
 				uint32_t use_lightmaps : 1;
 				uint32_t use_voxelgi : 1;
@@ -970,6 +972,8 @@ private:
 		RID atlas_fb;
 		RID light;
 		uint64_t light_version = 0;
+		float split = 0.0f;
+		float bias_scale = 0.0f;
 		Transform3D transform;
 		Projection projection;
 		LocalVector<StaticShadowCaster> casters;
@@ -987,6 +991,7 @@ private:
 		bool within_half_texel(const Transform3D &p_transform, const Projection &p_projection, const Size2i &p_size) const;
 	};
 	StaticShadowLayer static_shadow_layers[2];
+	ObjectID shadow_layer_buffers;
 	uint64_t shadow_layers_last_frame = 0;
 	LocalVector<StaticShadowCaster> shadow_casters;
 	LocalVector<uint32_t> shadow_static_draws;
@@ -998,6 +1003,9 @@ private:
 	void _free_shadow_layers();
 
 	struct DirectionalCascadeCache {
+		ObjectID buffers;
+		uint32_t visible_layers = 0;
+		LocalVector<StaticShadowCaster> casters;
 		bool valid = false;
 		RID light;
 		uint64_t light_version = 0;
@@ -1009,10 +1017,6 @@ private:
 		Transform3D transform;
 		float farplane = 0.0f;
 		float split = 0.0f;
-		float shadow_texel_size = 0.0f;
-		float bias_scale = 1.0f;
-		float range_begin = 0.0f;
-		Vector2 uv_scale;
 	};
 
 	bool opt_fast_depth_normals = false;
@@ -1079,6 +1083,7 @@ protected:
 
 public:
 	static RenderForwardClustered *get_singleton() { return singleton; }
+	virtual bool uses_static_csm_box() const override { return opt_static_csm_cache; }
 
 	ClusterBuilderSharedDataRD *get_cluster_builder_shared() { return &cluster_builder_shared; }
 	RendererRD::SSEffects *get_ss_effects() { return ss_effects; }

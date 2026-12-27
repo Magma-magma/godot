@@ -950,6 +950,7 @@ void RendererEnvironmentStorage::environment_set_adjustment_grading(RID p_env, f
 	Environment *env = environment_owner.get_or_null(p_env);
 	ERR_FAIL_NULL(env);
 
+	ERR_FAIL_COND(!Math::is_finite(p_lut_intensity) || !Math::is_finite(p_lut_blend) || !Math::is_finite(p_sharpen) || !Math::is_finite(p_local_exposure));
 	env->color_correction_intensity = CLAMP(p_lut_intensity, 0.0f, 1.0f);
 	env->color_correction_secondary = p_secondary_lut;
 	env->color_correction_blend = CLAMP(p_lut_blend, 0.0f, 1.0f);

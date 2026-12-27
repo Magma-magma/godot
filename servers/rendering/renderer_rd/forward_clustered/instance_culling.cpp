@@ -88,7 +88,7 @@ void RenderForwardClustered::_queue_instance_culling(const RenderDataRD *p_rende
 	if (pool.frame != frame) {
 		// Count each source once across all cameras and cascades. Repacking a full
 		// pool saves nothing if every slot was still referenced last frame.
-		if ((pool.overflow || pool.used > pool.MAX_BYTES * 3 / 4) && pool.referenced < pool.used) {
+		if (pool.overflow && pool.referenced < pool.used) {
 			pool.used = 0;
 			pool.generation = 0;
 		}

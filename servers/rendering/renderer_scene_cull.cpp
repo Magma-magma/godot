@@ -48,25 +48,6 @@
 
 //#define DEBUG_CULL_TIME
 
-static bool _is_p3b_static_csm_enabled() {
-	static const bool enabled = []() {
-		OS *os = OS::get_singleton();
-		if (os == nullptr) {
-			return true;
-		}
-		if (os->has_environment("HAKUREI_RENDER_OPT_STATIC_CSM")) {
-			String val = os->get_environment("HAKUREI_RENDER_OPT_STATIC_CSM").strip_edges().to_lower();
-			return val == "1" || val == "true" || val == "yes" || val == "on";
-		}
-		if (os->has_environment("HAKUREI_RENDER_OPT_P3B")) {
-			String val = os->get_environment("HAKUREI_RENDER_OPT_P3B").strip_edges().to_lower();
-			return val == "1" || val == "true" || val == "yes" || val == "on";
-		}
-		return true;
-	}();
-	return enabled;
-}
-
 /* HALTON SEQUENCE */
 
 #ifndef _3D_DISABLED
@@ -2243,7 +2224,8 @@ void RendererSceneCull::_light_instance_setup_directional_shadow(int p_shadow_in
 	float soft_shadow_angle = RSG::light_storage->light_get_param(p_instance->base, RSE::LIGHT_PARAM_SIZE);
 
 	cull.shadow_count = p_shadow_index + 1;
-	cull.shadows[p_shadow_index].cascade_count = splits;
+	cull.shadows[p_shadow_index].cascade_count = 0;
+	const bool full_overlap = soft_shadow_angle > 0.0f || OS::get_singleton()->get_current_rendering_method() == "gl_compatibility";
 	cull.shadows[p_shadow_index].light_instance = light->instance;
 	cull.shadows[p_shadow_index].caster_mask = RSG::light_storage->light_get_shadow_caster_mask(p_instance->base);
 
@@ -2258,7 +2240,10 @@ void RendererSceneCull::_light_instance_setup_directional_shadow(int p_shadow_in
 		// so tightening cascade i>0 near plane to 0.88 * d_i avoids redundant 100%-split caster overlap.
 		real_t split_near = distances[i];
 		if (i > 0 && overlap) {
-			split_near = soft_shadow_angle > 0.0f ? distances[i - 1] : MAX(distances[i - 1], distances[i] * real_t(0.88));
+			split_near = full_overlap ? distances[i - 1] : MAX(distances[i - 1], distances[i] * real_t(0.88));
+		}
+		if (distances[i + 1] <= split_near || texture_size <= 0) {
+			break;
 		}
 
 		if (p_cam_orthogonal) {
@@ -2275,7 +2260,7 @@ void RendererSceneCull::_light_instance_setup_directional_shadow(int p_shadow_in
 		//obtain the frustum endpoints
 		Vector3 endpoints[8]; // frustum plane endpoints
 		bool res = camera_matrix.get_endpoints(p_cam_transform, endpoints);
-		ERR_CONTINUE(!res);
+		ERR_FAIL_COND(!res);
 
 		light_culler->prepare_directional_light_cascade(p_shadow_index, i, receiver_frustum_planes, endpoints);
 
@@ -2334,7 +2319,7 @@ void RendererSceneCull::_light_instance_setup_directional_shadow(int p_shadow_in
 		real_t radius = 0;
 		real_t soft_shadow_expand = 0;
 		Vector3 center;
-		const bool use_static_csm_box = (splits == 4 && i >= 2 && _is_p3b_static_csm_enabled());
+		bool use_static_csm_box = false;
 		real_t static_csm_half_ext = 0;
 		real_t static_csm_z_max = 0;
 
@@ -2378,7 +2363,8 @@ void RendererSceneCull::_light_instance_setup_directional_shadow(int p_shadow_in
 			// at the cost of some wasted resolution. Still, the quality increase is very well worth it.
 			const real_t base_half = radius + soft_shadow_expand;
 			const real_t unit = base_half * 4.0 / texture_size;
-			if (use_static_csm_box && unit > real_t(0.0)) {
+			use_static_csm_box = splits == 4 && i >= 2 && unit > 0 && scene_render->uses_static_csm_box();
+			if (use_static_csm_box) {
 				// CRYENGINE ShadowCache (e_GsmCached) inspired world-snapped oversized ortho box for far cascades C2/C3:
 				// snap box center to an integer multiple of texel `unit` (~25% cascade span) and pad half-extent by 0.5*step
 				// so normal walking and camera rotation stay inside the cached box without re-rasterizing C2/C3.
@@ -2442,6 +2428,8 @@ void RendererSceneCull::_light_instance_setup_directional_shadow(int p_shadow_in
 			cull.shadows[p_shadow_index].cascades[i].bias_scale = (z_max - z_min_cam);
 			cull.shadows[p_shadow_index].cascades[i].range_begin = z_max - z_vec.dot(p_cam_transform.origin);
 			cull.shadows[p_shadow_index].cascades[i].uv_scale = uv_scale;
+			cull.shadows[p_shadow_index].cascades[i].static_box = use_static_csm_box;
+			cull.shadows[p_shadow_index].cascade_count++;
 		}
 	}
 }
@@ -2970,7 +2958,7 @@ void RendererSceneCull::_scene_cull(CullData &cull_data, InstanceCullResult &cul
 
 	uint32_t sdfgi_last_light_index = 0xFFFFFFFF;
 	uint32_t sdfgi_last_light_cascade = 0xFFFFFFFF;
-	const bool exclude_shadow_proxies = cull_data.cull->sdfgi.region_count > 0 && bool(GLOBAL_GET("rendering/global_illumination/sdfgi/exclude_shadow_proxies"));
+	const bool exclude_shadow_proxies = cull_data.cull->sdfgi.region_count > 0 && GLOBAL_GET_CACHED(bool, "rendering/global_illumination/sdfgi/exclude_shadow_proxies");
 
 	RID instance_pair_buffer[MAX_INSTANCE_PAIRS];
 
@@ -3326,7 +3314,7 @@ void RendererSceneCull::_scene_cull(CullData &cull_data, InstanceCullResult &cul
 				}
 				const InstanceBounds &bounds = cull_data.scenario->instance_aabbs[i];
 				for (uint32_t k = 0; k < shadow.cascade_count; k++) {
-					if (!bounds.in_frustum(shadow.cascades[k].frustum) || !light_culler->cull_directional_light(bounds, j, k)) {
+					if (!bounds.in_frustum(shadow.cascades[k].frustum) || (!shadow.cascades[k].static_box && !light_culler->cull_directional_light(bounds, j, k))) {
 						continue;
 					}
 					if (!VIS_CHECK || !casts_for_light || (base_type == RSE::INSTANCE_PARTICLES && RSG::particles_storage->particles_is_inactive(idata.base_rid))) {

@@ -72,10 +72,12 @@ void main() {
 		}
 		if (job.source.w != 0u) {
 			vec3 card = sources.data[base + job.source.w].xyz;
-			float end_m = min(card.y, job.extent.w);
-			float start_m = min(card.x * params.eye_focal.w, end_m / (1.0 + card.z));
-			if (distance(root, params.eye_focal.xyz) >= min(end_m, start_m * (1.0 + card.z)) + 0.01) {
-				continue;
+			// The optional card limit requires nonnegative start, end and fade values.
+			if (all(greaterThanEqual(card, vec3(0.0)))) {
+				float end_m = min(min(card.y, job.extent.w), card.x * params.eye_focal.w * (1.0 + card.z));
+				if (distance(root, params.eye_focal.xyz) >= end_m + 0.01) {
+					continue;
+				}
 			}
 		}
 

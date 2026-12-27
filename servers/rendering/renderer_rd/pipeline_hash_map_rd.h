@@ -53,24 +53,38 @@ private:
 	LocalVector<Pair<Key, RID>> compiled_queue;
 	AHashMap<Key, WorkerThreadPool::TaskID> compilation_tasks;
 	Mutex local_mutex;
+	bool clearing = false;
+	LocalVector<WorkerThreadPool::TaskID> published_tasks;
+
+	void _compile(Key p_key) {
+		// Always publish a result, including failures returned by the renderer.
+		const RID pipeline = (creation_object->*creation_function)(p_key);
+		MutexLock lock(local_mutex);
+		compiled_queue.push_back({ p_key, pipeline });
+	}
 
 	bool _add_new_pipelines_to_map() {
 		MutexLock lock(local_mutex);
+		WorkerThreadPool *pool = WorkerThreadPool::get_singleton();
+		for (uint32_t i = published_tasks.size(); i > 0; i--) {
+			if (pool->is_task_completed(published_tasks[i - 1])) {
+				pool->wait_for_task_completion(published_tasks[i - 1]);
+				published_tasks.remove_at_unordered(i - 1);
+			}
+		}
 		if (compiled_queue.is_empty()) {
 			return false;
 		}
 
-		WorkerThreadPool *pool = WorkerThreadPool::get_singleton();
 		for (const Pair<Key, RID> &pair : compiled_queue) {
 			hash_map[pair.first] = pair.second;
 			WorkerThreadPool::TaskID task = compilation_tasks.get(pair.first);
 			if (task != WorkerThreadPool::INVALID_TASK_ID) {
-				// The worker may still be returning from the callback. Shader teardown
-				// waits for those tasks without blocking a draw on their completion.
-				if (!pool->is_task_completed(task)) {
-					continue;
+				if (pool->is_task_completed(task)) {
+					pool->wait_for_task_completion(task);
+				} else {
+					published_tasks.push_back(task);
 				}
-				pool->wait_for_task_completion(task);
 			}
 			compilation_tasks.erase(pair.first);
 		}
@@ -84,10 +98,11 @@ private:
 	}
 
 	void _wait_for_all_pipelines() {
-		thread_local LocalVector<WorkerThreadPool::TaskID> tasks_to_wait;
-		tasks_to_wait.clear();
+		LocalVector<WorkerThreadPool::TaskID> tasks_to_wait;
 		{
 			MutexLock local_lock(local_mutex);
+			clearing = true;
+			SWAP(tasks_to_wait, published_tasks);
 			for (KeyValue<Key, WorkerThreadPool::TaskID> &entry : compilation_tasks) {
 				if (entry.value != WorkerThreadPool::INVALID_TASK_ID) {
 					tasks_to_wait.push_back(entry.value);
@@ -102,17 +117,12 @@ private:
 	}
 
 public:
-	void add_compiled_pipeline(const Key &p_key, RID p_pipeline) {
-		MutexLock lock(local_mutex);
-		compiled_queue.push_back({ p_key, p_pipeline });
-	}
-
-	// Start compilation of a pipeline ahead of time in the background. Returns true if the compilation was started, false if it wasn't required. Source is only used for collecting statistics.
+	// Start compilation of a pipeline ahead of time. Source is only used for statistics.
 	void compile_pipeline(const Key &p_key, RSE::PipelineSource p_source, bool p_high_priority) {
 		DEV_ASSERT((creation_object != nullptr) && (creation_function != nullptr) && "Creation object and function was not set before attempting to compile a pipeline.");
 
 		MutexLock local_lock(local_mutex);
-		if (hash_map.has(p_key) || compilation_tasks.has(p_key)) {
+		if (clearing || hash_map.has(p_key) || compilation_tasks.has(p_key)) {
 			// Check if the pipeline was already submitted.
 			return;
 		}
@@ -146,7 +156,7 @@ public:
 #endif
 
 		// Queue a background compilation task.
-		WorkerThreadPool::TaskID task_id = WorkerThreadPool::get_singleton()->add_template_task(creation_object, creation_function, p_key, p_high_priority, "PipelineCompilation");
+		WorkerThreadPool::TaskID task_id = WorkerThreadPool::get_singleton()->add_template_task(this, &PipelineHashMapRD::_compile, p_key, p_high_priority, "PipelineCompilation");
 		compilation_tasks.insert(p_key, task_id);
 	}
 
@@ -188,15 +198,13 @@ public:
 		if (const RID *pipeline = hash_map.getptr(p_key)) {
 			return *pipeline;
 		}
-		// Retain a failed entry to avoid repeatedly attempting the same compilation.
-		MutexLock lock(local_mutex);
-		hash_map[p_key] = RID();
 		return RID();
 	}
 
 	// Delete all cached pipelines. Can stall if background compilation is in progress.
 	void clear_pipelines() {
 		_wait_for_all_pipelines();
+		MutexLock lock(local_mutex);
 		_add_new_pipelines_to_map();
 
 		for (const KeyValue<Key, RID> &entry : hash_map) {
@@ -207,6 +215,7 @@ public:
 
 		hash_map.clear();
 		compilation_tasks.clear();
+		clearing = false;
 	}
 
 	// Set the external pipeline compilations array to increase the counters on every time a pipeline is compiled.

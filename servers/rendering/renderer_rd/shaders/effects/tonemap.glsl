@@ -457,20 +457,21 @@ vec3 apply_glow(vec3 color, vec3 glow, float white) {
 }
 
 #ifdef USE_1D_LUT
+vec3 sample_curve(sampler2D curve, vec3 color) {
+	float width = float(textureSize(curve, 0).x);
+	vec3 uv = (color * (width - 1.0f) + 0.5f) / width;
+	return vec3(textureLod(curve, vec2(uv.r, 0.0f), 0.0f).r,
+			textureLod(curve, vec2(uv.g, 0.0f), 0.0f).g,
+			textureLod(curve, vec2(uv.b, 0.0f), 0.0f).b);
+}
+
 vec3 apply_color_correction(vec3 color) {
-	vec3 graded;
-	graded.r = texture(source_color_correction, vec2(color.r, 0.0f)).r;
-	graded.g = texture(source_color_correction, vec2(color.g, 0.0f)).g;
-	graded.b = texture(source_color_correction, vec2(color.b, 0.0f)).b;
+	vec3 graded = sample_curve(source_color_correction, color);
 	if (params.grading_params.y > 0.0001f) {
-		vec3 graded2;
-		graded2.r = texture(source_color_correction_secondary, vec2(color.r, 0.0f)).r;
-		graded2.g = texture(source_color_correction_secondary, vec2(color.g, 0.0f)).g;
-		graded2.b = texture(source_color_correction_secondary, vec2(color.b, 0.0f)).b;
+		vec3 graded2 = sample_curve(source_color_correction_secondary, color);
 		graded = mix(graded, graded2, clamp(params.grading_params.y, 0.0f, 1.0f));
 	}
-	vec3 base_color = bool(params.flags & FLAG_CONVERT_TO_SRGB) ? color : srgb_to_linear(color);
-	return mix(base_color, graded, clamp(params.grading_params.x, 0.0f, 1.0f));
+	return mix(color, graded, params.grading_params.x);
 }
 #else
 vec3 sample_lut3d(sampler3D lut, vec3 color) {
@@ -485,8 +486,7 @@ vec3 apply_color_correction(vec3 color) {
 		vec3 graded2 = sample_lut3d(source_color_correction_secondary, color);
 		graded = mix(graded, graded2, clamp(params.grading_params.y, 0.0f, 1.0f));
 	}
-	vec3 base_color = bool(params.flags & FLAG_CONVERT_TO_SRGB) ? color : srgb_to_linear(color);
-	return mix(base_color, graded, clamp(params.grading_params.x, 0.0f, 1.0f));
+	return mix(color, graded, params.grading_params.x);
 }
 #endif
 
@@ -499,16 +499,20 @@ vec3 sample_source_hdr(vec2 uv) {
 }
 
 // HDR-safe luminance RCAS sharpening (anti-ringing 5-tap in Reinhard-compressed luma domain).
-vec3 do_rcas_sharpen(vec3 color, float exposure_scale, vec2 uv, float strength) {
+float do_rcas_sharpen(vec3 color, float exposure_scale, vec2 uv, float strength) {
 	const vec3 luma_w = vec3(0.2126f, 0.7152f, 0.0722f);
 	float lc = max(dot(color, luma_w), 0.0f);
-	if (lc <= 1e-5f) {
-		return color;
+	if (lc <= 1e-5f || isinf(lc) || isnan(lc)) {
+		return 1.0f;
 	}
 	float ln = max(dot(sample_source_hdr(uv + vec2(0.0f, -params.pixel_size.y)) * exposure_scale, luma_w), 0.0f);
 	float ls = max(dot(sample_source_hdr(uv + vec2(0.0f, params.pixel_size.y)) * exposure_scale, luma_w), 0.0f);
 	float le = max(dot(sample_source_hdr(uv + vec2(params.pixel_size.x, 0.0f)) * exposure_scale, luma_w), 0.0f);
 	float lw = max(dot(sample_source_hdr(uv + vec2(-params.pixel_size.x, 0.0f)) * exposure_scale, luma_w), 0.0f);
+	vec4 taps = vec4(ln, ls, le, lw);
+	if (any(isinf(taps)) || any(isnan(taps))) {
+		return 1.0f;
+	}
 
 	float rc = lc / (1.0f + lc);
 	float rn = ln / (1.0f + ln);
@@ -523,22 +527,27 @@ vec3 do_rcas_sharpen(vec3 color, float exposure_scale, vec2 uv, float strength) 
 	float hit_max = (1.0f - mx) / max(4.0f * (1.0f - mn), 1e-4f);
 	float lobe = max(-0.1875f, -min(hit_min, hit_max)) * clamp(strength, 0.0f, 1.0f);
 
-	float r_out = clamp((rc + lobe * (rn + rs + re + rw)) / (1.0f + 4.0f * lobe), mn, mx);
-	float l_out = r_out / max(1.0f - r_out, 1e-4f);
-	return color * clamp(l_out / lc, 0.5f, 2.0f);
+	// Apply the delta in compressed space. A constant HDR patch must retain unit gain.
+	float delta = lobe * ((rn - rc) + (rs - rc) + (re - rc) + (rw - rc)) / (1.0f + 4.0f * lobe);
+	float gain = (1.0f + delta / rc) / max(1.0f - delta * (1.0f + lc), 1e-6f);
+	return clamp(gain, 0.5f, 2.0f);
 }
 
 // Edge-preserving bilateral local exposure & micro-contrast recovery (8 wide taps, zero extra pass).
-vec3 do_local_exposure(vec3 color, float exposure_scale, vec2 uv, float strength) {
+float do_local_exposure(vec3 color, float exposure_scale, vec2 uv, float strength) {
 	const vec3 luma_w = vec3(0.2126f, 0.7152f, 0.0722f);
 	const float l_mid = -2.4739312f; // log2(0.18)
 	const float inv_2sigma2 = 0.10330579f; // 1 / (2 * 2.2^2) EV bilateral range kernel
 
 	float lc = max(dot(color, luma_w), 1e-4f);
+	if (isinf(lc) || isnan(lc)) {
+		return 1.0f;
+	}
 	float L = log2(lc);
 
-	vec2 r1 = params.pixel_size * 12.0f;
-	vec2 r2 = params.pixel_size * 18.384776f; // 26 * sqrt(0.5)
+	vec2 step_uv = vec2(params.pixel_size.x / params.pixel_size.y, 1.0f) / 1080.0f;
+	vec2 r1 = step_uv * 12.0f;
+	vec2 r2 = step_uv * 18.384776f; // 26 * sqrt(0.5)
 	vec2 offsets[8] = vec2[8](
 			vec2(r1.x, 0.0f), vec2(-r1.x, 0.0f), vec2(0.0f, r1.y), vec2(0.0f, -r1.y),
 			vec2(r2.x, r2.y), vec2(-r2.x, r2.y), vec2(r2.x, -r2.y), vec2(-r2.x, -r2.y));
@@ -547,6 +556,9 @@ vec3 do_local_exposure(vec3 color, float exposure_scale, vec2 uv, float strength
 	float sum_L = 1.5f * L;
 	for (int i = 0; i < 8; i++) {
 		float li = max(dot(sample_source_hdr(uv + offsets[i]) * exposure_scale, luma_w), 1e-4f);
+		if (isinf(li) || isnan(li)) {
+			continue;
+		}
 		float Li = log2(li);
 		float dL = Li - L;
 		float w = exp(-dL * dL * inv_2sigma2);
@@ -569,7 +581,7 @@ vec3 do_local_exposure(vec3 color, float exposure_scale, vec2 uv, float strength
 
 	float L_out = L_base_adj + L_detail * (1.0f + 0.24f * s);
 	float delta_ev = clamp(L_out - L, -0.75f, 0.75f);
-	return color * exp2(delta_ev);
+	return exp2(delta_ev);
 }
 
 // FXAA 3.11 compact, Ported from https://github.com/kosua20/Rendu/blob/master/resources/common/shaders/screens/fxaa.frag
@@ -974,6 +986,7 @@ void main() {
 	}
 
 	color.rgb *= exposure;
+	vec3 source_center = color.rgb;
 
 	// Single-pass FXAA and pre-tonemap glow.
 	if (bool(params.flags & FLAG_USE_FXAA)) {
@@ -983,10 +996,10 @@ void main() {
 
 	float exposure_scale = exposure * params.luminance_multiplier;
 	if (params.grading_params.z > 0.0001f) {
-		color.rgb = do_rcas_sharpen(color.rgb, exposure_scale, uv_interp, params.grading_params.z);
+		color.rgb *= do_rcas_sharpen(source_center, exposure_scale, uv_interp, params.grading_params.z);
 	}
 	if (params.grading_params.w > 0.0001f) {
-		color.rgb = do_local_exposure(color.rgb, exposure_scale, uv_interp, params.grading_params.w);
+		color.rgb *= do_local_exposure(source_center, exposure_scale, uv_interp, params.grading_params.w);
 	}
 
 	if (bool(params.flags & FLAG_USE_GLOW) && params.glow_mode != GLOW_MODE_SOFTLIGHT) {
@@ -1047,10 +1060,8 @@ void main() {
 		if (bool(params.flags & FLAG_USE_COLOR_CORRECTION)) {
 			color.rgb = clamp(color.rgb, vec3(0.0), vec3(1.0));
 			color.rgb = apply_color_correction(color.rgb);
-			// When using color correction and  FLAG_CONVERT_TO_SRGB is false, there
-			// is no need to convert back to linear because the color correction
-			// texture sampling does this for us.
-		} else if (!bool(params.flags & FLAG_CONVERT_TO_SRGB)) {
+		}
+		if (!bool(params.flags & FLAG_CONVERT_TO_SRGB)) {
 			color.rgb = srgb_to_linear(color.rgb);
 		}
 	} else if (bool(params.flags & FLAG_CONVERT_TO_SRGB)) {

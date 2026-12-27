@@ -30,6 +30,7 @@
 
 #include "utilities.h"
 
+#include "core/os/os.h"
 #include "servers/rendering/renderer_rd/environment/fog.h"
 #include "servers/rendering/renderer_rd/environment/gi.h"
 #include "servers/rendering/renderer_rd/storage_rd/light_storage.h"
@@ -269,7 +270,7 @@ bool Utilities::has_os_feature(const String &p_feature) const {
 	}
 
 	if (p_feature == "adjustment_grading") {
-		return true;
+		return OS::get_singleton()->get_current_rendering_method() == "forward_plus";
 	}
 
 	if (p_feature == "rgtc" && RD::get_singleton()->texture_is_format_supported_for_usage(RD::DATA_FORMAT_BC5_UNORM_BLOCK, RD::TEXTURE_USAGE_SAMPLING_BIT)) {
