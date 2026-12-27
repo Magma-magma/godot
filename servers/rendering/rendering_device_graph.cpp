@@ -612,9 +612,9 @@ void RenderingDeviceGraph::_add_command_to_graph(ResourceTracker **p_resource_tr
 		ResourceTracker *search_tracker = resource_has_parent ? resource_tracker->parent : resource_tracker;
 		bool different_usage = resource_tracker->usage != new_resource_usage;
 		// A graph split resets the writer index, but the preceding submission can
-		// still be writing this buffer with exactly the same usage.
+		// still be writing this resource with exactly the same usage.
 		const bool write_usage_after_write = write_usage && (search_tracker->write_command_or_list_index >= 0 ||
-				(resource_tracker->buffer_driver_id && !search_tracker->previous_frame_stages.is_empty()));
+				!search_tracker->previous_frame_stages.is_empty());
 		if (different_usage || write_usage_after_write) {
 			// A barrier must be pushed if the usage is different of it's a write usage and there was already a command that wrote to this resource previously.
 			if (resource_tracker->texture_driver_id.id != 0) {
@@ -630,7 +630,10 @@ void RenderingDeviceGraph::_add_command_to_graph(ResourceTracker **p_resource_tr
 				if (!driver_buffers_require_transitions && !write_usage && resource_tracker->usage != RESOURCE_USAGE_NONE && !_is_write_usage(resource_tracker->usage)) {
 					// Independent readers both depend on the writer. The previous reader
 					// may run at a different stage, or even be sorted after this command.
-					src_access = RDD::BARRIER_ACCESS_MEMORY_WRITE_BIT;
+					src_access.clear();
+					if (search_tracker->write_command_or_list_index >= 0 || !search_tracker->previous_frame_stages.is_empty()) {
+						src_access = RDD::BARRIER_ACCESS_MEMORY_WRITE_BIT;
+					}
 				}
 #if USE_BUFFER_BARRIERS
 				_add_buffer_barrier_to_command(resource_tracker->buffer_driver_id, src_access, new_usage_access, r_command->buffer_barrier_index, r_command->buffer_barrier_count);
@@ -657,7 +660,10 @@ void RenderingDeviceGraph::_add_command_to_graph(ResourceTracker **p_resource_tr
 		if (!search_tracker->previous_frame_stages.is_empty()) {
 			// Add to the command the stages the tracker was used on in the previous frame.
 			r_command->previous_stages = r_command->previous_stages | search_tracker->previous_frame_stages;
-			search_tracker->previous_frame_stages.clear();
+			// Independent buffer readers can be reordered. Each needs the original producer stages.
+			if (write_usage || !resource_tracker->buffer_driver_id || driver_buffers_require_transitions) {
+				search_tracker->previous_frame_stages.clear();
+			}
 		}
 
 		if (different_usage) {
@@ -1479,7 +1485,7 @@ void RenderingDeviceGraph::_group_barriers_for_render_commands(RDD::CommandBuffe
 		barrier_group.memory_barrier.dst_access = RDD::BARRIER_ACCESS_MEMORY_READ_BIT | RDD::BARRIER_ACCESS_MEMORY_WRITE_BIT;
 	}
 
-	const bool is_memory_barrier_empty = barrier_group.memory_barrier.src_access.is_empty() && barrier_group.memory_barrier.dst_access.is_empty();
+	bool is_memory_barrier_empty = barrier_group.memory_barrier.src_access.is_empty() && barrier_group.memory_barrier.dst_access.is_empty();
 	const bool are_texture_barriers_empty = barrier_group.normalization_barriers.is_empty() && barrier_group.transition_barriers.is_empty();
 #if USE_BUFFER_BARRIERS
 	const bool are_buffer_barriers_empty = barrier_group.buffer_barriers.is_empty();
@@ -1496,18 +1502,15 @@ void RenderingDeviceGraph::_group_barriers_for_render_commands(RDD::CommandBuffe
 		// Compute-only Vulkan queues forbid graphics pipeline stages and graphics access bits in vkCmdPipelineBarrier.
 		// Prior graphics writes are already synchronized via the cross-queue semaphore wait.
 		const int64_t compute_stage_mask =
-				RDD::PIPELINE_STAGE_TOP_OF_PIPE_BIT |
 				RDD::PIPELINE_STAGE_DRAW_INDIRECT_BIT |
 				RDD::PIPELINE_STAGE_COMPUTE_SHADER_BIT |
 				RDD::PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT |
 				RDD::PIPELINE_STAGE_COPY_BIT |
-				RDD::PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT |
 				RDD::PIPELINE_STAGE_ALL_COMMANDS_BIT |
 				RDD::PIPELINE_STAGE_CLEAR_STORAGE_BIT;
 
 		int64_t masked_src = int64_t(barrier_group.src_stages) & compute_stage_mask;
-		const int64_t active_src = masked_src & ~(int64_t(RDD::PIPELINE_STAGE_TOP_OF_PIPE_BIT) | int64_t(RDD::PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT));
-		if (active_src == 0) {
+		if (masked_src == 0) {
 			masked_src = RDD::PIPELINE_STAGE_TOP_OF_PIPE_BIT;
 		}
 		barrier_group.src_stages = BitField<RDD::PipelineStageBits>(masked_src);
@@ -1557,6 +1560,7 @@ void RenderingDeviceGraph::_group_barriers_for_render_commands(RDD::CommandBuffe
 		}
 	}
 
+	is_memory_barrier_empty = barrier_group.memory_barrier.src_access.is_empty() && barrier_group.memory_barrier.dst_access.is_empty();
 	const VectorView<RDD::MemoryAccessBarrier> memory_barriers = !is_memory_barrier_empty ? barrier_group.memory_barrier : VectorView<RDD::MemoryAccessBarrier>();
 	const VectorView<RDD::TextureBarrier> texture_barriers = barrier_group.normalization_barriers.is_empty() ? barrier_group.transition_barriers : barrier_group.normalization_barriers;
 #if USE_BUFFER_BARRIERS
@@ -2069,6 +2073,7 @@ void RenderingDeviceGraph::add_driver_callback(RDD::DriverCallback p_callback, v
 	int32_t command_index;
 	RecordedDriverCallbackCommand *command = static_cast<RecordedDriverCallbackCommand *>(_allocate_command(sizeof(RecordedDriverCallbackCommand), command_index));
 	command->type = RecordedCommand::TYPE_DRIVER_CALLBACK;
+	command->self_stages = RDD::PIPELINE_STAGE_ALL_COMMANDS_BIT;
 	command->callback = p_callback;
 	command->userdata = p_userdata;
 	_add_command_to_graph((ResourceTracker **)p_trackers.ptr(), (ResourceUsage *)p_usages.ptr(), p_trackers.size(), command_index, command);

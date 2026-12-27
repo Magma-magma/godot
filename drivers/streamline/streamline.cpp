@@ -60,6 +60,7 @@ void Streamline::register_singleton() {
 	GDREGISTER_CLASS(Streamline);
 	Engine::get_singleton()->add_singleton(Engine::Singleton("Streamline", Streamline::get_singleton()));
 
+	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/streamline/application_id", PROPERTY_HINT_RANGE, "0,4294967295,1"), int64_t(0x90d07004));
 	GLOBAL_DEF("rendering/streamline/streamline_log", false);
 	GLOBAL_DEF("rendering/streamline/streamline_imgui", false);
 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/streamline/reflex_mode", PROPERTY_HINT_RANGE, "0,2,1"), 0);
@@ -77,6 +78,9 @@ Streamline::Streamline() {
 }
 
 Streamline::~Streamline() {
+#ifdef STREAMLINE_ENABLED
+	StreamlineContext::get().shutdown(true);
+#endif
 	singleton = nullptr;
 }
 
@@ -91,6 +95,7 @@ void Streamline::update_project_settings() {
 
 #ifdef STREAMLINE_ENABLED
 bool Streamline::handle_latency_message(uint32_t p_message) {
+	MutexLock lock(StreamlineContext::mutex);
 	StreamlineContext &sl_context = StreamlineContext::get();
 	if (!sl_context.latency_message || p_message != sl_context.latency_message || !sl_context.last_token) {
 		return false;
@@ -102,6 +107,7 @@ bool Streamline::handle_latency_message(uint32_t p_message) {
 
 void Streamline::emit_marker(StreamlineMarkerType marker) {
 #ifdef STREAMLINE_ENABLED
+	MutexLock lock(StreamlineContext::mutex);
 	StreamlineContext &sl_context = StreamlineContext::get();
 
 	switch (marker) {
@@ -110,6 +116,9 @@ void Streamline::emit_marker(StreamlineMarkerType marker) {
 			sl_context.initialize(marker == StreamlineMarkerType::STREAMLINE_MARKER_INITIALIZE_D3D12);
 			return;
 		case StreamlineMarkerType::STREAMLINE_MARKER_AFTER_DEVICE_CREATION:
+			if (!sl_context.slInit) {
+				return;
+			}
 			sl_context.load_functions_post_init();
 
 			if (sl_context.streamline_capabilities.pcl_available) {
@@ -131,17 +140,13 @@ void Streamline::emit_marker(StreamlineMarkerType marker) {
 			update_project_settings();
 			return;
 		case StreamlineMarkerType::STREAMLINE_MARKER_BEFORE_DEVICE_DESTROY:
-			sl_context.latency_message = 0;
-			if (sl_context.slShutdown) {
-				sl_context.slShutdown();
-				sl_context.slShutdown = nullptr;
-			}
+			sl_context.shutdown();
 			return;
 		default:
 			break;
 	}
 
-	if (!sl_context.is_game || !sl_context.streamline_capabilities.reflex_available) {
+	if (!sl_context.is_game) {
 		// Make sure we still get frame tokens, needed for DLSS.
 		if (marker == StreamlineMarkerType::STREAMLINE_MARKER_BEFORE_MESSAGE_LOOP) {
 			sl_context.get_new_frame_token();
@@ -158,23 +163,28 @@ void Streamline::emit_marker(StreamlineMarkerType marker) {
 			if (sl_context.dlssg_delay > 0) {
 				--sl_context.dlssg_delay;
 			}
-			if (sl_context.pcl_options_dirty) {
+			if (sl_context.streamline_capabilities.pcl_available && sl_context.pcl_options_dirty) {
 				sl_context.pcl_set_options(sl_context.pcl_options);
 			}
-			if (sl_context.reflex_options_dirty) {
+			if (sl_context.streamline_capabilities.reflex_available && sl_context.reflex_options_dirty) {
 				sl_context.reflex_set_options(sl_context.reflex_options);
 			}
 
 			sl_context.get_new_frame_token();
 			// DLSS-G requires slReflexSleep to be called every frame while it is active.
-			if (sl_context.last_token && (sl_context.reflex_is_active() || sl_context.reflex_options.frameLimitUs > 0 || sl_context.dlssg_active())) {
+			if (sl_context.streamline_capabilities.reflex_available && sl_context.last_token && (sl_context.reflex_is_active() || sl_context.reflex_options.frameLimitUs > 0 || sl_context.dlssg_active())) {
 				sl_context.reflex_sleep(sl_context.last_token);
 			}
 			break;
 		case StreamlineMarkerType::STREAMLINE_MARKER_BEGIN_RENDER:
+			sl_context.render_marker_active = true;
 			sl_marker = sl::PCLMarker::eRenderSubmitStart;
 			break;
 		case StreamlineMarkerType::STREAMLINE_MARKER_END_RENDER:
+			if (!sl_context.render_marker_active) {
+				return;
+			}
+			sl_context.render_marker_active = false;
 			sl_marker = sl::PCLMarker::eRenderSubmitEnd;
 			break;
 		case StreamlineMarkerType::STREAMLINE_MARKER_BEGIN_SIMULATION:
@@ -193,13 +203,17 @@ void Streamline::emit_marker(StreamlineMarkerType marker) {
 			return;
 	}
 
-	if (sl_context.last_token && sl_marker != sl::PCLMarker::eMaximum) {
-		sl_context.pcl_marker(sl_context.last_token, sl_marker);
+	const bool simulation = marker == STREAMLINE_MARKER_BEGIN_SIMULATION || marker == STREAMLINE_MARKER_END_SIMULATION;
+	sl::FrameToken *token = simulation ? sl_context.last_token : sl_context.render_token;
+	if (sl_context.streamline_capabilities.pcl_available && token && sl_marker != sl::PCLMarker::eMaximum) {
+		sl_context.pcl_marker(token, sl_marker);
 	}
 #endif
 }
 void Streamline::set_parameter(StreamlineParameterType p_parameter_type, const Variant &p_value) {
-	_THREAD_SAFE_METHOD_
+#ifdef STREAMLINE_ENABLED
+	MutexLock lock(StreamlineContext::mutex);
+#endif
 	switch (p_parameter_type) {
 #ifdef STREAMLINE_ENABLED
 		case StreamlineParameterType::STREAMLINE_PARAM_REFLEX_MODE: {
@@ -218,6 +232,7 @@ void Streamline::set_parameter(StreamlineParameterType p_parameter_type, const V
 		}
 		case StreamlineParameterType::STREAMLINE_PARAM_REFLEX_FRAME_LIMIT_US: {
 			double val = p_value;
+			ERR_FAIL_COND(!Math::is_finite(val) || val < 0 || val > UINT32_MAX);
 			bool updated = StreamlineContext::get().reflex_options.frameLimitUs != (unsigned int)val;
 			StreamlineContext::get().reflex_options.frameLimitUs = (unsigned int)val;
 			if (updated) {
@@ -228,8 +243,10 @@ void Streamline::set_parameter(StreamlineParameterType p_parameter_type, const V
 		case StreamlineParameterType::STREAMLINE_PARAM_DLSS_PRESET: {
 			if (p_value.is_string()) {
 				String preset = p_value;
-				if (preset.length() == 1) {
+				if (preset == "?" || (preset.length() == 1 && preset[0] >= 'F' && preset[0] <= 'O')) {
 					StreamlineContext::get().dlss_default_preset = (char)preset.get(0);
+				} else {
+					ERR_PRINT("DLSS preset must be ? or F through O.");
 				}
 			}
 			break;
@@ -237,8 +254,10 @@ void Streamline::set_parameter(StreamlineParameterType p_parameter_type, const V
 		case StreamlineParameterType::STREAMLINE_PARAM_DLSS_RR_PRESET: {
 			if (p_value.is_string()) {
 				String preset = p_value;
-				if (preset.length() == 1) {
+				if (preset == "?" || (preset.length() == 1 && preset[0] >= 'D' && preset[0] <= 'O')) {
 					StreamlineContext::get().dlss_rr_default_preset = (char)preset.get(0);
+				} else {
+					ERR_PRINT("DLSS-RR preset must be ? or D through O.");
 				}
 			}
 			break;
@@ -251,7 +270,7 @@ void Streamline::set_parameter(StreamlineParameterType p_parameter_type, const V
 
 bool Streamline::get_capability(StreamlineCapabilityType p_capability_type) {
 #ifdef STREAMLINE_ENABLED
-	_THREAD_SAFE_METHOD_
+	MutexLock lock(StreamlineContext::mutex);
 	switch (p_capability_type) {
 		case STREAMLINE_CAPABILITY_DLSS:
 			return StreamlineContext::get().streamline_capabilities.dlss_available;
@@ -271,7 +290,7 @@ bool Streamline::get_capability(StreamlineCapabilityType p_capability_type) {
 }
 void Streamline::set_internal_parameter(const char *key, void *value) {
 #ifdef STREAMLINE_ENABLED
-	_THREAD_SAFE_METHOD_
+	MutexLock lock(StreamlineContext::mutex);
 #if STREAMLINE_ENABLED_VULKAN
 	if (strcmp(key, "vulkan_physical_device") == 0) {
 		void *phys_device = (void *)value;

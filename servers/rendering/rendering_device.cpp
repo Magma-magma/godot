@@ -1289,6 +1289,7 @@ Error RenderingDevice::buffer_update(RID p_buffer, uint32_t p_offset, uint32_t p
 }
 
 void RenderingDevice::driver_callback_dispatch(RDD::CommandBufferID p_command_buffer, RID p_pipeline, RID p_uniform_set, uint32_t p_x_groups, uint32_t p_y_groups) {
+	ERR_RENDER_THREAD_GUARD();
 	const ComputePipeline *pipeline = compute_pipeline_owner.get_or_null(p_pipeline);
 	const UniformSet *uniform_set = uniform_set_owner.get_or_null(p_uniform_set);
 	ERR_FAIL_NULL(pipeline);
@@ -1420,6 +1421,12 @@ Vector<uint8_t> RenderingDevice::buffer_get_data(RID p_buffer, uint32_t p_offset
 
 Error RenderingDevice::buffer_get_data_batch(Span<BufferReadback> p_reads) {
 	ERR_RENDER_THREAD_GUARD_V(ERR_UNAVAILABLE);
+	for (const BufferReadback &read : p_reads) {
+		ERR_FAIL_NULL_V(read.data, ERR_INVALID_PARAMETER);
+		const Buffer *source = _get_buffer_from_owner(read.buffer);
+		ERR_FAIL_NULL_V_MSG(source, ERR_INVALID_PARAMETER, "Buffer is either invalid or this type of buffer can't be retrieved.");
+		ERR_FAIL_COND_V_MSG(read.offset >= source->size || read.size > source->size - read.offset, ERR_INVALID_PARAMETER, "Read is outside the buffer.");
+	}
 
 	// Keep common mesh reads on the stack and bound the extra staging memory for
 	// very large meshes. A single buffer can still exceed the staging budget.
@@ -1434,10 +1441,7 @@ Error RenderingDevice::buffer_get_data_batch(Span<BufferReadback> p_reads) {
 		uint64_t bytes = 0;
 		while (count < std::size(copies) && first + count < p_reads.size()) {
 			const BufferReadback &read = p_reads[first + count];
-			ERR_FAIL_NULL_V(read.data, ERR_INVALID_PARAMETER);
 			Buffer *source = _get_buffer_from_owner(read.buffer);
-			ERR_FAIL_NULL_V_MSG(source, ERR_INVALID_PARAMETER, "Buffer is either invalid or this type of buffer can't be retrieved.");
-			ERR_FAIL_COND_V_MSG(read.offset >= source->size || read.size > source->size - read.offset, ERR_INVALID_PARAMETER, "Read is outside the buffer.");
 			const uint32_t size = read.size ? read.size : source->size - read.offset;
 			const uint64_t dst = (bytes + 31) & ~uint64_t(31);
 			if (count && dst + size > download_staging_buffers.max_size) {
@@ -1487,11 +1491,10 @@ Error RenderingDevice::buffer_get_data_async(RID p_buffer, const Callable &p_cal
 		ERR_FAIL_V_MSG(ERR_INVALID_PARAMETER, "Buffer is either invalid or this type of buffer can't be retrieved.");
 	}
 
+	ERR_FAIL_COND_V(p_offset >= buffer->size || p_size > buffer->size - p_offset, ERR_INVALID_PARAMETER);
 	if (p_size == 0) {
-		p_size = buffer->size;
+		p_size = buffer->size - p_offset;
 	}
-
-	ERR_FAIL_COND_V_MSG(p_size + p_offset > buffer->size, ERR_INVALID_PARAMETER, "Size is larger than the buffer.");
 	ERR_FAIL_COND_V_MSG(!p_callback.is_valid(), ERR_INVALID_PARAMETER, "Callback must be valid.");
 
 	_check_transfer_worker_buffer(buffer);
@@ -2779,6 +2782,7 @@ void RenderingDevice::_texture_clear_color(RID p_texture_rid, Texture *p_texture
 }
 
 void RenderingDevice::_texture_clear_depth_stencil(RID p_texture_rid, Texture *p_texture, float p_depth, uint8_t p_stencil, uint32_t p_base_mipmap, uint32_t p_mipmaps, uint32_t p_base_layer, uint32_t p_layers) {
+	ERR_FAIL_COND(async_compute_active);
 	_check_transfer_worker_texture(p_texture);
 
 	RDD::TextureSubresourceRange range;
@@ -3056,6 +3060,13 @@ RD::TextureSamples RenderingDevice::texture_get_nearest_supported_samples(const 
 	return driver->texture_get_nearest_supported_samples(p_format);
 }
 
+RDD::TextureSubresourceRange RenderingDevice::texture_get_subresource_range(RID p_texture) {
+	ERR_RENDER_THREAD_GUARD_V(RDD::TextureSubresourceRange());
+	const Texture *tex = texture_owner.get_or_null(p_texture);
+	ERR_FAIL_NULL_V(tex, RDD::TextureSubresourceRange());
+	return tex->barrier_range();
+}
+
 RD::TextureFormat RenderingDevice::texture_get_format(RID p_texture) {
 	ERR_RENDER_THREAD_GUARD_V(TextureFormat());
 
@@ -3177,6 +3188,7 @@ Error RenderingDevice::texture_copy(RID p_from_texture, RID p_to_texture, const 
 
 Error RenderingDevice::texture_resolve_multisample(RID p_from_texture, RID p_to_texture) {
 	ERR_RENDER_THREAD_GUARD_V(ERR_UNAVAILABLE);
+	ERR_FAIL_COND_V(async_compute_active, ERR_UNAVAILABLE);
 
 	Texture *src_tex = texture_owner.get_or_null(p_from_texture);
 	ERR_FAIL_NULL_V(src_tex, ERR_INVALID_PARAMETER);
@@ -4927,6 +4939,7 @@ RID RenderingDevice::uniform_set_create(const VectorView<RD::Uniform> &p_uniform
 				_check_transfer_worker_buffer(buffer);
 			} break;
 			case UNIFORM_TYPE_INPUT_ATTACHMENT: {
+				has_texture = true;
 				ERR_FAIL_COND_V_MSG(shader->pipeline_type != PIPELINE_TYPE_RASTERIZATION, RID(), "InputAttachment (binding: " + itos(uniform.binding) + ") supplied for non-render shader (this is not allowed).");
 
 				if (uniform.get_id_count() != (uint32_t)set_uniform.length) {
@@ -5728,6 +5741,7 @@ Error RenderingDevice::screen_free(DisplayServerEnums::WindowID p_screen) {
 
 RenderingDevice::DrawListID RenderingDevice::draw_list_begin_for_screen(DisplayServerEnums::WindowID p_screen, const Color &p_clear_color) {
 	ERR_RENDER_THREAD_GUARD_V(INVALID_ID);
+	ERR_FAIL_COND_V(async_compute_active, INVALID_ID);
 
 	ERR_FAIL_COND_V_MSG(draw_list.active, INVALID_ID, "Only one draw list can be active at the same time.");
 	ERR_FAIL_COND_V_MSG(compute_list.active, INVALID_ID, "Only one draw/compute list can be active at the same time.");
@@ -5766,6 +5780,7 @@ RenderingDevice::DrawListID RenderingDevice::_draw_list_begin_bind(RID p_framebu
 
 RenderingDevice::DrawListID RenderingDevice::draw_list_begin(RID p_framebuffer, BitField<DrawFlags> p_draw_flags, VectorView<Color> p_clear_color_values, float p_clear_depth_value, uint32_t p_clear_stencil_value, const Rect2 &p_region, uint32_t p_breadcrumb) {
 	ERR_RENDER_THREAD_GUARD_V(INVALID_ID);
+	ERR_FAIL_COND_V(async_compute_active, INVALID_ID);
 
 	ERR_FAIL_COND_V_MSG(draw_list.active, INVALID_ID, "Only one draw list can be active at the same time.");
 
@@ -6542,6 +6557,7 @@ void RenderingDevice::draw_list_end() {
 
 RenderingDevice::RaytracingListID RenderingDevice::raytracing_list_begin() {
 	ERR_RENDER_THREAD_GUARD_V(INVALID_ID);
+	ERR_FAIL_COND_V(async_compute_active, INVALID_ID);
 
 	ERR_FAIL_COND_V_MSG(!has_feature(SUPPORTS_RAYTRACING_PIPELINE), INVALID_ID, "The current rendering device has no raytracing pipeline support.");
 
@@ -7043,7 +7059,7 @@ void RenderingDevice::compute_list_add_barrier(ComputeListID p_list) {
 		compute_list_bind_compute_pipeline(p_list, compute_list_barrier_state.pipeline);
 	}
 
-	for (uint32_t i = 0; i < compute_list_barrier_state.set_count; i++) {
+	for (uint32_t i = 0; i < MAX_UNIFORM_SETS; i++) {
 		if (compute_list_barrier_state.sets[i].uniform_set.is_valid()) {
 			compute_list_bind_uniform_set(p_list, compute_list_barrier_state.sets[i].uniform_set, i);
 		}
@@ -7405,7 +7421,7 @@ void RenderingDevice::_trim_transfer_worker_buffers() {
 			continue;
 		}
 
-		worker->staging_buffer_target = MAX(reserve, peak * 2);
+		worker->staging_buffer_target = peak ? MAX(reserve, peak * 2) : 0;
 		if (peak == 0) {
 			// No submissions during the entire window. Retire the previous
 			// fence before releasing storage that may never be acquired again.
@@ -8106,10 +8122,19 @@ void RenderingDevice::sync() {
 	local_device_processing = false;
 }
 
+void RenderingDevice::driver_callback_on_frame_complete(const Callable &p_callback) {
+	ERR_RENDER_THREAD_GUARD();
+	frames[frame].frame_complete_callbacks.push_back(p_callback);
+}
+
 void RenderingDevice::_free_pending_resources(int p_frame) {
 	// Free in dependency order. Release the temporary arrays after each batch so
 	// unloading a large scene does not retain its peak capacity on every frame.
 	Frame &pending = frames[p_frame];
+	for (const Callable &callback : pending.frame_complete_callbacks) {
+		callback.call();
+	}
+	pending.frame_complete_callbacks.clear();
 	for (RDD::PipelineID pipeline : pending.render_pipelines_to_dispose_of) {
 		driver->pipeline_free(pipeline);
 	}
@@ -8408,6 +8433,13 @@ bool RenderingDevice::async_compute_begin(const TypedArray<RID> &p_read_textures
 		return false;
 	}
 
+	// Reserve the upload, overlap and resume buffers before submitting anything.
+	while (f.gfx_split_buffers.size() < f.gfx_split_used + 3) {
+		RDD::CommandBufferID cb = driver->command_buffer_create(f.command_pool);
+		ERR_FAIL_COND_V(!cb, false);
+		f.gfx_split_buffers.push_back(cb);
+	}
+
 	// Transition shared input/output textures on the main graphics queue before handing off to compute-only queue.
 	thread_local LocalVector<RDG::ResourceTracker *> trackers;
 	thread_local LocalVector<RDG::ResourceUsage> usages;
@@ -8456,10 +8488,13 @@ bool RenderingDevice::async_compute_begin(const TypedArray<RID> &p_read_textures
 
 	// Allocate/reuse async slot for this frame.
 	if (f.async_slots_used == f.async_slots.size()) {
-		RDD::CommandBufferID acb = driver->command_buffer_create(f.async_command_pool);
 		RDD::SemaphoreID s_to_c = driver->semaphore_create();
 		RDD::SemaphoreID s_after_upload = driver->semaphore_create();
 		RDD::SemaphoreID s_to_g = driver->semaphore_create();
+		RDD::CommandBufferID acb;
+		if (s_to_c && s_after_upload && s_to_g) {
+			acb = driver->command_buffer_create(f.async_command_pool);
+		}
 		if (!acb || !s_to_c || !s_after_upload || !s_to_g) {
 			if (s_to_c) {
 				driver->semaphore_free(s_to_c);
@@ -8570,8 +8605,7 @@ void RenderingDevice::async_compute_wait_on_graphics() {
 	// async compute) so main_queue never starves while the CPU records Phase 3 (Opaque Pass + Post).
 	_submit_current_graphics_segment(RDD::SemaphoreID());
 
-	// Start Phase 3 (Opaque Pass + Post) and attach the cross-queue wait semaphore at FRAGMENT_SHADER | COMPUTE_SHADER
-	// so Opaque vertex/raster/early-Z setup can overlap any short-shadow SWRT tail while GI layout transitions & fragment reads wait safely.
+	// The first consumer can also be a transfer, an indirect draw or an acceleration structure build.
 	RDD::CommandBufferID next_gfx = _acquire_gfx_split_buffer(f);
 	ERR_FAIL_COND(!next_gfx);
 	f.active_command_buffer = next_gfx;
@@ -8579,7 +8613,7 @@ void RenderingDevice::async_compute_wait_on_graphics() {
 	draw_graph.begin(false);
 	DEV_ASSERT(f.semaphores_to_wait_on.is_empty());
 	f.semaphores_to_wait_on.push_back(f.async_pending_wait_semaphore);
-	f.first_wait_stages = RDD::PIPELINE_STAGE_FRAGMENT_SHADER_BIT | RDD::PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+	f.first_wait_stages = RDD::PIPELINE_STAGE_ALL_COMMANDS_BIT;
 	f.async_pending_wait_semaphore = RDD::SemaphoreID();
 }
 
@@ -8874,7 +8908,7 @@ Error RenderingDevice::initialize(RenderingContextDriver *p_context, DisplayServ
 
 	// Create a dedicated async compute queue if the device exposes a compute-only queue family.
 	if (is_main_instance) {
-		RDD::CommandQueueFamilyID candidate_async_family = driver->command_queue_family_get(RDD::COMMAND_QUEUE_FAMILY_COMPUTE_BIT);
+		RDD::CommandQueueFamilyID candidate_async_family = driver->async_compute_family_get();
 		if (candidate_async_family && candidate_async_family != main_queue_family) {
 			async_compute_queue_family = candidate_async_family;
 			async_compute_queue = driver->command_queue_create(async_compute_queue_family);
@@ -8883,6 +8917,8 @@ Error RenderingDevice::initialize(RenderingContextDriver *p_context, DisplayServ
 			}
 		}
 	}
+
+	driver->configure_resource_sharing(main_queue_family, transfer_queue_family, async_compute_queue_family);
 
 	if (present_queue_family) {
 		// Create the present queue.
@@ -9096,7 +9132,7 @@ void RenderingDevice::update_pipeline_cache(bool p_closing) {
 	{
 		size_t new_pipelines_cache_size = driver->pipeline_cache_query_size();
 		ERR_FAIL_COND(!new_pipelines_cache_size);
-		size_t difference = new_pipelines_cache_size - pipeline_cache_size;
+		const size_t difference = new_pipelines_cache_size > pipeline_cache_size ? new_pipelines_cache_size - pipeline_cache_size : pipeline_cache_size - new_pipelines_cache_size;
 
 		bool must_save = false;
 
@@ -9133,9 +9169,15 @@ void RenderingDevice::_save_pipeline_cache(void *p_data) {
 	}
 	print_verbose(vformat("Updated PSO cache (%.1f MiB)", cache_blob.size() / (1024.0f * 1024.0f)));
 
-	Ref<FileAccess> f = FileAccess::open(self->pipeline_cache_file_path, FileAccess::WRITE, nullptr);
-	if (f.is_valid()) {
-		f->store_buffer(cache_blob);
+	const String temporary_path = self->pipeline_cache_file_path + "." + itos(OS::get_singleton()->get_process_id()) + ".tmp";
+	Ref<FileAccess> f = FileAccess::open(temporary_path, FileAccess::WRITE);
+	if (f.is_null()) {
+		return;
+	}
+	const bool saved = f->store_buffer(cache_blob);
+	f->close();
+	if (!saved || DirAccess::rename_absolute(temporary_path, self->pipeline_cache_file_path) != OK) {
+		DirAccess::remove_absolute(temporary_path);
 	}
 }
 
@@ -9196,6 +9238,10 @@ uint64_t RenderingDevice::get_driver_resource(DriverResource p_resource, RID p_r
 		case DRIVER_RESOURCE_TEXTURE_USAGE_FLAGS: {
 			Texture *tex = texture_owner.get_or_null(p_rid);
 			ERR_FAIL_NULL_V(tex, 0);
+			if (p_resource == DRIVER_RESOURCE_TEXTURE_DEVICE_MEMORY && tex->owner.is_valid()) {
+				tex = texture_owner.get_or_null(tex->owner);
+				ERR_FAIL_NULL_V(tex, 0);
+			}
 
 			driver_id = tex->driver_id.id;
 		} break;
@@ -9715,6 +9761,10 @@ void RenderingDevice::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_device_type"), &RenderingDevice::get_device_type);
 	ClassDB::bind_method(D_METHOD("get_device_local_memory_bytes"), &RenderingDevice::get_device_local_memory_bytes);
 	ClassDB::bind_method(D_METHOD("get_gpu_hardware_tier"), &RenderingDevice::get_gpu_hardware_tier);
+	BIND_ENUM_CONSTANT(GPU_TIER_LOW);
+	BIND_ENUM_CONSTANT(GPU_TIER_MEDIUM);
+	BIND_ENUM_CONSTANT(GPU_TIER_HIGH);
+	BIND_ENUM_CONSTANT(GPU_TIER_ULTRA);
 	ClassDB::bind_method(D_METHOD("get_gpu_hardware_tier_name"), &RenderingDevice::get_gpu_hardware_tier_name);
 	ClassDB::bind_method(D_METHOD("get_device_pipeline_cache_uuid"), &RenderingDevice::get_device_pipeline_cache_uuid);
 

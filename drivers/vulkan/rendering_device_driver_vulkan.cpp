@@ -1557,41 +1557,6 @@ Error RenderingDeviceDriverVulkan::_initialize_device(const LocalVector<VkDevice
 		}
 	}
 
-	// Detect distinct main graphics+compute, dedicated compute-only, and transfer queue families for async compute sharing.
-	{
-		uint32_t gfx_family = UINT32_MAX;
-		uint32_t async_family = UINT32_MAX;
-		uint32_t transfer_family = UINT32_MAX;
-		VkQueueFlags best_async_flags = VK_QUEUE_FLAG_BITS_MAX_ENUM;
-		VkQueueFlags best_transfer_flags = VK_QUEUE_FLAG_BITS_MAX_ENUM;
-		for (uint32_t i = 0; i < queue_family_properties.size(); i++) {
-			if (queue_families[i].is_empty()) {
-				continue;
-			}
-			const VkQueueFlags flags = queue_family_properties[i].queueFlags;
-			if (gfx_family == UINT32_MAX && (flags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) == (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) {
-				gfx_family = i;
-			}
-			if ((flags & VK_QUEUE_COMPUTE_BIT) && !(flags & VK_QUEUE_GRAPHICS_BIT) && flags < best_async_flags) {
-				async_family = i;
-				best_async_flags = flags;
-			}
-			if ((flags & VK_QUEUE_TRANSFER_BIT) && flags < best_transfer_flags) {
-				transfer_family = i;
-				best_transfer_flags = flags;
-			}
-		}
-		if (gfx_family != UINT32_MAX && async_family != UINT32_MAX && gfx_family != async_family) {
-			async_concurrent_queue_families[0] = gfx_family;
-			async_concurrent_queue_families[1] = async_family;
-			async_concurrent_queue_family_count = 2;
-			if (transfer_family != UINT32_MAX && transfer_family != gfx_family && transfer_family != async_family) {
-				async_concurrent_queue_families[2] = transfer_family;
-				async_concurrent_queue_family_count = 3;
-			}
-		}
-	}
-
 	const RenderingContextDriverVulkan::Functions &functions = context_driver->functions_get();
 	if (functions.GetDeviceProcAddr != nullptr) {
 		device_functions.CreateSwapchainKHR = PFN_vkCreateSwapchainKHR(functions.GetDeviceProcAddr(vk_device, "vkCreateSwapchainKHR"));
@@ -1959,8 +1924,7 @@ Error RenderingDeviceDriverVulkan::initialize(uint32_t p_device_index, uint32_t 
 	ERR_FAIL_COND_V_MSG(err != OK, err, "Couldn't initialize Vulkan device capabilities. This may be caused by an incompatible or outdated graphics driver.");
 
 #ifdef STREAMLINE_ENABLED
-	streamline_primary_device = (p_frame_count > 1);
-	if (streamline_primary_device && Streamline::get_singleton()) {
+	if (p_frame_count > 1 && Streamline::get_singleton()) {
 		Streamline::get_singleton()->set_internal_parameter("vulkan_physical_device", (void *)physical_device);
 	}
 #endif
@@ -2007,6 +1971,7 @@ Error RenderingDeviceDriverVulkan::initialize(uint32_t p_device_index, uint32_t 
 #endif
 
 #if defined(STREAMLINE_ENABLED)
+	streamline_primary_device = p_frame_count > 1;
 	if (streamline_primary_device && Streamline::get_singleton()) {
 		Streamline::get_singleton()->emit_marker(STREAMLINE_MARKER_AFTER_DEVICE_CREATION);
 	}
@@ -2085,7 +2050,7 @@ RDD::BufferID RenderingDeviceDriverVulkan::buffer_create(uint64_t p_size, BitFie
 	create_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
 	create_info.size = p_size;
 	create_info.usage = p_usage & ~BUFFER_USAGE_DYNAMIC_PERSISTENT_BIT;
-	if (p_usage.has_flag(BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT)) {
+	if (buffer_device_address_support && p_usage.has_flag(BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT)) {
 		// Vulkan takes geometry and instance data by device address during a build.
 		create_info.usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
 	}
@@ -2465,7 +2430,7 @@ RDD::TextureID RenderingDeviceDriverVulkan::texture_create(const TextureFormat &
 	}
 
 	if (async_concurrent_queue_family_count >= 2 &&
-			(p_format.usage_bits & (TEXTURE_USAGE_SAMPLING_BIT | TEXTURE_USAGE_STORAGE_BIT)) &&
+			(p_format.usage_bits & (TEXTURE_USAGE_SAMPLING_BIT | TEXTURE_USAGE_STORAGE_BIT | TEXTURE_USAGE_CAN_COPY_FROM_BIT | TEXTURE_USAGE_CAN_COPY_TO_BIT)) &&
 			!(p_format.usage_bits & TEXTURE_USAGE_TRANSIENT_BIT)) {
 		create_info.sharingMode = VK_SHARING_MODE_CONCURRENT;
 		create_info.queueFamilyIndexCount = async_concurrent_queue_family_count;
@@ -3260,6 +3225,25 @@ void RenderingDeviceDriverVulkan::semaphore_free(SemaphoreID p_semaphore) {
 
 // ----- QUEUE FAMILY -----
 
+RDD::CommandQueueFamilyID RenderingDeviceDriverVulkan::async_compute_family_get() {
+	const CommandQueueFamilyID family = command_queue_family_get(COMMAND_QUEUE_FAMILY_COMPUTE_BIT);
+	if (family && !(queue_family_properties[family.id - 1].queueFlags & VK_QUEUE_GRAPHICS_BIT)) {
+		return family;
+	}
+	return CommandQueueFamilyID();
+}
+
+void RenderingDeviceDriverVulkan::configure_resource_sharing(CommandQueueFamilyID p_main, CommandQueueFamilyID p_transfer, CommandQueueFamilyID p_compute) {
+	async_concurrent_queue_family_count = 0;
+	if (p_compute) {
+		async_concurrent_queue_families[async_concurrent_queue_family_count++] = p_main.id - 1;
+		async_concurrent_queue_families[async_concurrent_queue_family_count++] = p_compute.id - 1;
+		if (p_transfer != p_compute && p_transfer != p_main) {
+			async_concurrent_queue_families[async_concurrent_queue_family_count++] = p_transfer.id - 1;
+		}
+	}
+}
+
 RDD::CommandQueueFamilyID RenderingDeviceDriverVulkan::command_queue_family_get(BitField<CommandQueueFamilyBits> p_cmd_queue_family_bits, RenderingContextDriver::SurfaceID p_surface) {
 	// Pick the queue with the least amount of bits that can fulfill the requirements.
 	VkQueueFlags picked_queue_flags = VK_QUEUE_FLAG_BITS_MAX_ENUM;
@@ -3443,9 +3427,15 @@ Error RenderingDeviceDriverVulkan::command_queue_execute_and_present(CommandQueu
 		thread_local LocalVector<VkResult> results;
 		swapchains.clear();
 		image_indices.clear();
+#ifdef STREAMLINE_ENABLED
+		bool presents_main_window = false;
+#endif
 
 		for (uint32_t i = 0; i < p_swap_chains.size(); i++) {
 			SwapChain *swap_chain = (SwapChain *)(p_swap_chains[i].id);
+#ifdef STREAMLINE_ENABLED
+			presents_main_window |= swap_chain->surface == context_driver->surface_get_from_window(DisplayServerEnums::MAIN_WINDOW_ID);
+#endif
 			swapchains.push_back(swap_chain->vk_swapchain);
 			DEV_ASSERT(swap_chain->image_index < swap_chain->images.size());
 			image_indices.push_back(swap_chain->image_index);
@@ -3463,7 +3453,8 @@ Error RenderingDeviceDriverVulkan::command_queue_execute_and_present(CommandQueu
 		present_info.pResults = results.ptr();
 
 #ifdef STREAMLINE_ENABLED
-		if (Streamline::get_singleton()) {
+		if (streamline_primary_device && presents_main_window && Streamline::get_singleton()) {
+			Streamline::get_singleton()->emit_marker(STREAMLINE_MARKER_END_RENDER);
 			Streamline::get_singleton()->emit_marker(STREAMLINE_MARKER_BEGIN_PRESENT);
 		}
 #endif
@@ -3482,7 +3473,7 @@ Error RenderingDeviceDriverVulkan::command_queue_execute_and_present(CommandQueu
 		device_queue.submit_mutex.unlock();
 
 #ifdef STREAMLINE_ENABLED
-		if (Streamline::get_singleton()) {
+		if (streamline_primary_device && presents_main_window && Streamline::get_singleton()) {
 			Streamline::get_singleton()->emit_marker(STREAMLINE_MARKER_END_PRESENT);
 		}
 #endif
@@ -3576,7 +3567,8 @@ Error RenderingDeviceDriverVulkan::command_queue_execute_batched(CommandQueueID 
 		Slice &sl = slices[s];
 
 		sl.wait_off = all_wait_sems.size();
-		if (is_last && !command_queue->pending_semaphores_for_execute.is_empty()) {
+		// RD splits before every screen draw. Only the initial offscreen buffer can skip acquire.
+		if (s == (p_submits.size() > 1 ? 1u : 0u) && !command_queue->pending_semaphores_for_execute.is_empty()) {
 			for (uint32_t i = 0; i < command_queue->pending_semaphores_for_execute.size(); i++) {
 				VkSemaphore wait_semaphore = command_queue->image_semaphores[command_queue->pending_semaphores_for_execute[i]];
 				all_wait_sems.push_back(wait_semaphore);
@@ -3658,9 +3650,15 @@ Error RenderingDeviceDriverVulkan::command_queue_execute_batched(CommandQueueID 
 		thread_local LocalVector<VkResult> results;
 		swapchains.clear();
 		image_indices.clear();
+#ifdef STREAMLINE_ENABLED
+		bool presents_main_window = false;
+#endif
 
 		for (uint32_t i = 0; i < p_swap_chains.size(); i++) {
 			SwapChain *swap_chain = (SwapChain *)(p_swap_chains[i].id);
+#ifdef STREAMLINE_ENABLED
+			presents_main_window |= swap_chain->surface == context_driver->surface_get_from_window(DisplayServerEnums::MAIN_WINDOW_ID);
+#endif
 			swapchains.push_back(swap_chain->vk_swapchain);
 			DEV_ASSERT(swap_chain->image_index < swap_chain->images.size());
 			image_indices.push_back(swap_chain->image_index);
@@ -3678,7 +3676,8 @@ Error RenderingDeviceDriverVulkan::command_queue_execute_batched(CommandQueueID 
 		present_info.pResults = results.ptr();
 
 #ifdef STREAMLINE_ENABLED
-		if (Streamline::get_singleton()) {
+		if (streamline_primary_device && presents_main_window && Streamline::get_singleton()) {
+			Streamline::get_singleton()->emit_marker(STREAMLINE_MARKER_END_RENDER);
 			Streamline::get_singleton()->emit_marker(STREAMLINE_MARKER_BEGIN_PRESENT);
 		}
 #endif
@@ -3696,7 +3695,7 @@ Error RenderingDeviceDriverVulkan::command_queue_execute_batched(CommandQueueID 
 		device_queue.submit_mutex.unlock();
 
 #ifdef STREAMLINE_ENABLED
-		if (Streamline::get_singleton()) {
+		if (streamline_primary_device && presents_main_window && Streamline::get_singleton()) {
 			Streamline::get_singleton()->emit_marker(STREAMLINE_MARKER_END_PRESENT);
 		}
 #endif
@@ -4038,7 +4037,7 @@ Error RenderingDeviceDriverVulkan::swap_chain_resize(CommandQueueID p_cmd_queue,
 	SwapChain *swap_chain = (SwapChain *)(p_swap_chain.id);
 
 #ifdef STREAMLINE_ENABLED
-	if (Streamline::get_singleton()) {
+	if (streamline_primary_device && swap_chain->surface == context_driver->surface_get_from_window(DisplayServerEnums::MAIN_WINDOW_ID) && Streamline::get_singleton()) {
 		Streamline::get_singleton()->emit_marker(STREAMLINE_MARKER_MODIFY_SWAPCHAIN);
 	}
 #endif
@@ -5822,15 +5821,18 @@ Vector<uint8_t> RenderingDeviceDriverVulkan::pipeline_cache_serialize() {
 	DEV_ASSERT(pipelines_cache.vk_cache);
 
 	Vector<uint8_t> blob;
-	size_t size = pipelines_cache.current_size;
-	ERR_FAIL_COND_V(size > UINT32_MAX || size > SIZE_MAX - sizeof(PipelineCacheHeader), Vector<uint8_t>());
-	ERR_FAIL_COND_V(blob.resize(sizeof(PipelineCacheHeader) + size) != OK, Vector<uint8_t>());
-	uint8_t *data = blob.ptrw() + sizeof(PipelineCacheHeader);
-	VkResult err = vkGetPipelineCacheData(vk_device, pipelines_cache.vk_cache, &size, data);
-	// Incomplete is OK because the cache may have grown since the size was queried (unless when exiting).
-	ERR_FAIL_COND_V_MSG(err != VK_SUCCESS && err != VK_INCOMPLETE, Vector<uint8_t>(), vformat("Couldn't get Vulkan pipeline cache data (VkResult error %d).", err));
-
-	if (size == 0) {
+	size_t size = 0;
+	uint8_t *data = nullptr;
+	VkResult err = VK_INCOMPLETE;
+	// Concurrent compilation can grow the cache between the size and data queries.
+	for (int attempt = 0; attempt < 3 && err == VK_INCOMPLETE; attempt++) {
+		err = vkGetPipelineCacheData(vk_device, pipelines_cache.vk_cache, &size, nullptr);
+		ERR_FAIL_COND_V(err != VK_SUCCESS || size > UINT32_MAX || size > SIZE_MAX - sizeof(PipelineCacheHeader), Vector<uint8_t>());
+		ERR_FAIL_COND_V(blob.resize(sizeof(PipelineCacheHeader) + size) != OK, Vector<uint8_t>());
+		data = blob.ptrw() + sizeof(PipelineCacheHeader);
+		err = vkGetPipelineCacheData(vk_device, pipelines_cache.vk_cache, &size, data);
+	}
+	if (err != VK_SUCCESS || size == 0) {
 		return Vector<uint8_t>();
 	}
 
