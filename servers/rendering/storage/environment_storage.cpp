@@ -945,3 +945,44 @@ RID RendererEnvironmentStorage::environment_get_color_correction(RID p_env) cons
 	ERR_FAIL_NULL_V(env, RID());
 	return env->color_correction;
 }
+
+void RendererEnvironmentStorage::environment_set_adjustment_grading(RID p_env, float p_lut_intensity, RID p_secondary_lut, float p_lut_blend, float p_sharpen, float p_local_exposure) {
+	Environment *env = environment_owner.get_or_null(p_env);
+	ERR_FAIL_NULL(env);
+
+	env->color_correction_intensity = CLAMP(p_lut_intensity, 0.0f, 1.0f);
+	env->color_correction_secondary = p_secondary_lut;
+	env->color_correction_blend = CLAMP(p_lut_blend, 0.0f, 1.0f);
+	env->adjustments_sharpen = CLAMP(p_sharpen, 0.0f, 1.0f);
+	env->adjustments_local_exposure = CLAMP(p_local_exposure, 0.0f, 1.0f);
+}
+
+float RendererEnvironmentStorage::environment_get_color_correction_intensity(RID p_env) const {
+	Environment *env = environment_owner.get_or_null(p_env);
+	ERR_FAIL_NULL_V(env, 1.0f);
+	return env->color_correction_intensity;
+}
+
+RID RendererEnvironmentStorage::environment_get_color_correction_secondary(RID p_env) const {
+	Environment *env = environment_owner.get_or_null(p_env);
+	ERR_FAIL_NULL_V(env, RID());
+	return env->color_correction_secondary;
+}
+
+float RendererEnvironmentStorage::environment_get_color_correction_blend(RID p_env) const {
+	Environment *env = environment_owner.get_or_null(p_env);
+	ERR_FAIL_NULL_V(env, 0.0f);
+	return env->color_correction_blend;
+}
+
+float RendererEnvironmentStorage::environment_get_adjustments_sharpen(RID p_env) const {
+	Environment *env = environment_owner.get_or_null(p_env);
+	ERR_FAIL_NULL_V(env, 0.0f);
+	return env->adjustments_sharpen;
+}
+
+float RendererEnvironmentStorage::environment_get_adjustments_local_exposure(RID p_env) const {
+	Environment *env = environment_owner.get_or_null(p_env);
+	ERR_FAIL_NULL_V(env, 0.0f);
+	return env->adjustments_local_exposure;
+}

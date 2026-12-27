@@ -1333,6 +1333,7 @@ public:
 
 	// Adjustment
 	PASS7(environment_set_adjustment, RID, bool, float, float, float, bool, RID)
+	PASS6(environment_set_adjustment_grading, RID, float, RID, float, float, float)
 
 	PASS1RC(bool, environment_get_adjustments_enabled, RID)
 	PASS1RC(float, environment_get_adjustments_brightness, RID)
@@ -1340,6 +1341,11 @@ public:
 	PASS1RC(float, environment_get_adjustments_saturation, RID)
 	PASS1RC(bool, environment_get_use_1d_color_correction, RID)
 	PASS1RC(RID, environment_get_color_correction, RID)
+	PASS1RC(float, environment_get_color_correction_intensity, RID)
+	PASS1RC(RID, environment_get_color_correction_secondary, RID)
+	PASS1RC(float, environment_get_color_correction_blend, RID)
+	PASS1RC(float, environment_get_adjustments_sharpen, RID)
+	PASS1RC(float, environment_get_adjustments_local_exposure, RID)
 
 	PASS3R(Ref<Image>, environment_bake_panorama, RID, bool, const Size2i &)
 

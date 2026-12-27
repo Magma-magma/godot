@@ -152,6 +152,10 @@ void ToneMapper::tonemapper(RID p_source_color, RID p_dst_framebuffer, const Ton
 	tonemap.push_constant.tonemapper_params[1] = p_settings.tonemapper_params[1];
 	tonemap.push_constant.tonemapper_params[2] = p_settings.tonemapper_params[2];
 	tonemap.push_constant.tonemapper_params[3] = p_settings.tonemapper_params[3];
+	tonemap.push_constant.grading_params[0] = p_settings.color_correction_intensity;
+	tonemap.push_constant.grading_params[1] = p_settings.color_correction_blend;
+	tonemap.push_constant.grading_params[2] = p_settings.sharpen_strength;
+	tonemap.push_constant.grading_params[3] = p_settings.local_exposure_strength;
 	tonemap.push_constant.flags |= p_settings.use_auto_exposure ? TONEMAP_FLAG_USE_AUTO_EXPOSURE : 0;
 	tonemap.push_constant.exposure = p_settings.exposure;
 	tonemap.push_constant.white = p_settings.white;
@@ -205,6 +209,12 @@ void ToneMapper::tonemapper(RID p_source_color, RID p_dst_framebuffer, const Ton
 	u_color_correction_texture.append_id(default_sampler);
 	u_color_correction_texture.append_id(p_settings.color_correction_texture);
 
+	RD::Uniform u_color_correction_secondary_texture;
+	u_color_correction_secondary_texture.uniform_type = RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE;
+	u_color_correction_secondary_texture.binding = 1;
+	u_color_correction_secondary_texture.append_id(default_sampler);
+	u_color_correction_secondary_texture.append_id(p_settings.color_correction_secondary_texture.is_valid() ? p_settings.color_correction_secondary_texture : p_settings.color_correction_texture);
+
 	RID shader = tonemap.shader.version_get_shader(tonemap.shader_version, mode);
 	ERR_FAIL_COND(shader.is_null());
 
@@ -213,7 +223,7 @@ void ToneMapper::tonemapper(RID p_source_color, RID p_dst_framebuffer, const Ton
 	RD::get_singleton()->draw_list_bind_uniform_set(draw_list, uniform_set_cache->get_cache(shader, 0, u_source_color), 0);
 	RD::get_singleton()->draw_list_bind_uniform_set(draw_list, uniform_set_cache->get_cache(shader, 1, u_exposure_texture), 1);
 	RD::get_singleton()->draw_list_bind_uniform_set(draw_list, uniform_set_cache->get_cache(shader, 2, u_glow_texture, u_glow_map), 2);
-	RD::get_singleton()->draw_list_bind_uniform_set(draw_list, uniform_set_cache->get_cache(shader, 3, u_color_correction_texture), 3);
+	RD::get_singleton()->draw_list_bind_uniform_set(draw_list, uniform_set_cache->get_cache(shader, 3, u_color_correction_texture, u_color_correction_secondary_texture), 3);
 
 	RD::get_singleton()->draw_list_set_push_constant(draw_list, &tonemap.push_constant, sizeof(TonemapPushConstant));
 	RD::get_singleton()->draw_list_draw(draw_list, false, 1u, 3u);
