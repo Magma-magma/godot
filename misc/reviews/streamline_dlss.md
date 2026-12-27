@@ -5,8 +5,21 @@ Code review of the two latest commits on `world-infra-4.8-stable`, 2026-12-26:
 - `fd5d8418d1`: add NVIDIA Streamline and DLSS Super Resolution.
 - `d21f84087f`: limit the Vulkan device markers to the main device and add the Ultra Quality clamp.
 
-This document records findings and changes no code. The review was done by reading the code. The engine was not built
-or run, so the failures below are derived from the source and not reproduced. Vendored files were not reviewed.
+The findings below describe the original source at `d21f84087f`. The initial review excluded vendored files.
+
+## Implementation on this branch
+
+- **1–3, 5 and 10.** Forward+ queues a separate context per view. The graph tracks the output write. A failed
+  evaluation dispatches a bilinear copy on the same command buffer and resets history on retry. Screen copies check
+  texture allocation, while post-processing and SMAA check readiness. DLSS uses its own exposure.
+- **4 and 11.** The Windows driver verifies the executable-local interposer before mapping it. Vulkan uses that same
+  module. PCL latency pings use the registered window message, leaving F13 on the ordinary input path.
+- **6–9 and 12–14.** Unsupported DLSS falls back to bilinear scaling. The owning viewport releases frame generation
+  and its Reflex requirement. NIS uses linear HDR and the FSR sharpness direction. Motion decode rejects excess
+  threads. Automatic presets defer to the SDK. The shared lossy policy retains hardware-tier PCF defaults.
+
+Pair this engine with [Hakurei #10](https://github.com/Magma-magma/hakurei-asset-stream/pull/10). The application
+uses 2.0 to disable sharpening and can leave DLSS without waiting for a later DLSS callback.
 
 Findings 11 to 14, and the corrected fix for finding 5, come from the owner's review of this document. Each was checked
 against the source before it was added.

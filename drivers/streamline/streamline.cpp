@@ -103,15 +103,13 @@ void Streamline::emit_marker(StreamlineMarkerType marker) {
 
 			if (sl_context.streamline_capabilities.pcl_available) {
 				sl::PCLOptions pcl_options = {};
-				pcl_options.virtualKey = sl::PCLHotKey::eVK_F13;
-				pcl_options.idThread = 0;
+				pcl_options.virtualKey = sl::PCLHotKey::eUsePingMessage;
 				sl_context.pcl_set_options(pcl_options);
 			}
 
 			if (sl_context.streamline_capabilities.reflex_available) {
 				sl::ReflexOptions reflex_options = {};
 				reflex_options.frameLimitUs = 0;
-				reflex_options.virtualKey = (uint16_t)sl::PCLHotKey::eVK_F13;
 				reflex_options.mode = sl::ReflexMode::eOff;
 				reflex_options.useMarkersToOptimize = false;
 				reflex_options.idThread = 0;
@@ -156,8 +154,9 @@ void Streamline::emit_marker(StreamlineMarkerType marker) {
 			}
 
 			sl_context.get_new_frame_token();
+			sl_context.process_latency_pings();
 			// DLSS-G requires slReflexSleep to be called every frame while it is active.
-			if (sl_context.reflex_is_active() || sl_context.reflex_options.frameLimitUs > 0 || sl_context.dlssg_active()) {
+			if (sl_context.last_token && (sl_context.reflex_is_active() || sl_context.reflex_options.frameLimitUs > 0 || sl_context.dlssg_active())) {
 				sl_context.reflex_sleep(sl_context.last_token);
 			}
 			break;
@@ -178,9 +177,6 @@ void Streamline::emit_marker(StreamlineMarkerType marker) {
 			break;
 		case StreamlineMarkerType::STREAMLINE_MARKER_END_PRESENT:
 			sl_marker = sl::PCLMarker::ePresentEnd;
-			break;
-		case StreamlineMarkerType::STREAMLINE_MARKER_PC_PING:
-			sl_marker = sl::PCLMarker::ePCLatencyPing;
 			break;
 		default:
 			return;

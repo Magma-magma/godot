@@ -314,11 +314,11 @@ public:
 	// Upscaled.
 	void ensure_upscaled();
 
-	_FORCE_INLINE_ bool get_upscaler_ready() const { return upscaler_ready; }
+	_FORCE_INLINE_ bool get_upscaler_ready() const { return upscaler_ready && has_upscaled_texture(); }
 	_FORCE_INLINE_ void set_upscaler_ready(bool ready) { upscaler_ready = ready; }
 
 	_FORCE_INLINE_ bool has_upscaled_texture() const {
-		return get_upscaler_ready() && has_texture(RB_SCOPE_BUFFERS, RB_TEX_COLOR_UPSCALED);
+		return has_texture(RB_SCOPE_BUFFERS, RB_TEX_COLOR_UPSCALED);
 	}
 	_FORCE_INLINE_ RID get_upscaled_texture() const {
 		return get_texture(RB_SCOPE_BUFFERS, RB_TEX_COLOR_UPSCALED);

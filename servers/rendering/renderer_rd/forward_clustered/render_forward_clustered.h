@@ -103,7 +103,7 @@ public:
 	private:
 		RenderSceneBuffersRD *render_buffers = nullptr;
 		RendererRD::FSR2Context *fsr2_context = nullptr;
-		RendererRD::DLSSContext *dlss_context = nullptr;
+		RendererRD::DLSSContext *dlss_contexts[RendererSceneRender::MAX_RENDER_VIEWS] = {};
 #ifdef METAL_MFXTEMPORAL_ENABLED
 		RendererRD::MFXTemporalContext *mfx_temporal_context = nullptr;
 #endif
@@ -167,7 +167,7 @@ public:
 		RendererRD::FSR2Context *get_fsr2_context() const { return fsr2_context; }
 
 		void ensure_dlss(RendererRD::DLSSEffect *p_effect);
-		RendererRD::DLSSContext *get_dlss_context() const { return dlss_context; }
+		RendererRD::DLSSContext *get_dlss_context(uint32_t p_view) const { return dlss_contexts[p_view]; }
 
 #ifdef METAL_MFXTEMPORAL_ENABLED
 		bool ensure_mfx_temporal(RendererRD::MFXTemporalEffect *p_effect);
