@@ -30,6 +30,7 @@
 
 #pragma once
 
+#include "core/templates/paged_array.h"
 #include "servers/rendering/rendering_server_enums.h"
 #include "servers/rendering/storage/render_scene_buffers.h"
 
@@ -207,6 +208,7 @@ public:
 
 	virtual void shadow_atlas_set_size(RID p_atlas, int p_size, bool p_use_16_bits = true) = 0;
 	virtual void shadow_atlas_set_quadrant_subdivision(RID p_atlas, int p_quadrant, int p_subdivision) = 0;
+	virtual void shadow_atlas_prioritize(RID p_atlas, const PagedArray<RID> &p_lights, const Transform3D &p_camera, const Projection &p_projection) {}
 	virtual bool shadow_atlas_update_light(RID p_atlas, RID p_light_instance, float p_coverage, uint64_t p_light_version) = 0;
 
 	virtual void shadow_atlas_update(RID p_atlas) = 0;
