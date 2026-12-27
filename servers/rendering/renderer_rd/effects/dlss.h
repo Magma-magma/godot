@@ -31,6 +31,7 @@
 #pragma once
 
 #include "servers/rendering/renderer_rd/shaders/effects/motion_vector_decode.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/effects/upscale_fallback.glsl.gen.h"
 
 namespace RendererRD {
 
@@ -43,8 +44,6 @@ public:
 		RID color;
 		RID depth;
 		RID velocity;
-		RID reactive;
-		RID exposure;
 		RID output;
 		float z_near = 0.0f;
 		float z_far = 0.0f;
@@ -81,13 +80,15 @@ public:
 		MotionVectorDecodeShaderRD mvec_decode_shader;
 		RID mvec_decode_version;
 		RID mvec_decode_pipeline;
+		UpscaleFallbackShaderRD fallback_shader;
+		RID fallback_version;
+		RID fallback_pipeline;
 	} shaders;
 
 	DLSSEffect();
 	~DLSSEffect();
 	DLSSContext *create_context(Size2i p_internal_size, Size2i p_target_size);
-	void upscale(const DLSSContext::Parameters &p_params);
-	bool is_ready(DLSSContext *context);
+	bool upscale(const DLSSContext::Parameters &p_params);
 
 private:
 	void _upscale_internal(RDD::CommandBufferID cmdid, const DLSSContext::Parameters &p_params);

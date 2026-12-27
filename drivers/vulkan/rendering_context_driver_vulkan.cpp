@@ -35,6 +35,7 @@
 #include "core/config/engine.h"
 
 #if defined(USE_VOLK) && defined(STREAMLINE_ENABLED) && defined(_WIN32)
+#include "drivers/streamline/streamline_context.h"
 #include <windows.h>
 #endif
 
@@ -911,10 +912,9 @@ Error RenderingContextDriverVulkan::initialize() {
 	Error err;
 
 #if defined(USE_VOLK) && defined(STREAMLINE_ENABLED) && defined(_WIN32)
-	HMODULE module = LoadLibraryA("sl.interposer.dll");
-	if (module != nullptr) {
-		// note: function pointer is cast through void function pointer to silence cast-function-type warning on gcc8
-		PFN_vkGetInstanceProcAddr vk_getInstanceProcAddr = (PFN_vkGetInstanceProcAddr)(void (*)())GetProcAddress(module, "vkGetInstanceProcAddr");
+	HMODULE module = static_cast<HMODULE>(StreamlineContext::get().interposer);
+	PFN_vkGetInstanceProcAddr vk_getInstanceProcAddr = module ? (PFN_vkGetInstanceProcAddr)(void (*)())GetProcAddress(module, "vkGetInstanceProcAddr") : nullptr;
+	if (vk_getInstanceProcAddr) {
 		volkInitializeCustom(vk_getInstanceProcAddr);
 	} else {
 		if (volkInitialize() != VK_SUCCESS) {

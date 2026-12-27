@@ -145,7 +145,7 @@ void RendererViewport::_configure_3d_render_buffers(Viewport *p_viewport) {
 			const float EPSILON = 0.0001;
 			float scaling_3d_scale = p_viewport->scaling_3d_scale;
 			RSE::ViewportScaling3DMode scaling_3d_mode = p_viewport->scaling_3d_mode;
-			bool upscaler_available = p_viewport->fsr_enabled || p_viewport->dlss_enabled;
+			bool upscaler_available = p_viewport->fsr_enabled;
 			RSE::ViewportScaling3DType scaling_type = RSE::scaling_3d_mode_type(scaling_3d_mode);
 
 			if ((!upscaler_available || (scaling_type == RSE::VIEWPORT_SCALING_3D_TYPE_SPATIAL)) && scaling_3d_scale >= (1.0 - EPSILON) && scaling_3d_scale <= (1.0 + EPSILON)) {
@@ -1039,7 +1039,6 @@ void RendererViewport::viewport_initialize(RID p_rid) {
 	viewport->viewport_render_direct_to_screen = false;
 
 	viewport->fsr_enabled = !RSG::rasterizer->is_low_end() && !viewport->disable_3d;
-	viewport->dlss_enabled = !RSG::rasterizer->is_low_end() && !viewport->disable_3d;
 }
 
 #ifndef XR_DISABLED
@@ -1090,13 +1089,14 @@ void RendererViewport::viewport_set_scaling_3d_mode(RID p_viewport, RSE::Viewpor
 		return;
 	}
 	if (p_mode == RSE::VIEWPORT_SCALING_3D_MODE_DLSS) {
-#ifndef STREAMLINE_ENABLED
-		ERR_PRINT_ONCE_ED("DLSS is not available because Streamline support was not compiled into the engine.");
-#else
-		if (StreamlineContext::get().slInit == nullptr) {
-			ERR_PRINT_ONCE_ED("DLSS is not available because Streamline failed to initialize (sl.interposer.dll not found or failed to load). Please make sure the Streamline SDK binaries are in the same directory as the Godot executable, and restart Godot.");
-		}
+		bool available = false;
+#ifdef STREAMLINE_ENABLED
+		available = StreamlineContext::get().streamline_capabilities.dlss_available;
 #endif
+		if (!available) {
+			WARN_PRINT_ONCE("DLSS is unavailable on this device. Falling back to bilinear 3D resolution scaling.");
+			p_mode = RSE::VIEWPORT_SCALING_3D_MODE_BILINEAR;
+		}
 	}
 
 	if (viewport->scaling_3d_mode == p_mode) {

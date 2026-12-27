@@ -36,6 +36,7 @@
 class StreamlineContext {
 public:
 	// Interposer
+	void *interposer = nullptr;
 	PFun_slInit *slInit = nullptr;
 	PFun_slShutdown *slShutdown = nullptr;
 	PFun_slIsFeatureSupported *slIsFeatureSupported = nullptr;
@@ -64,6 +65,8 @@ public:
 	bool pcl_options_dirty = true;
 	PFun_slPCLSetMarker *slPCLSetMarker = nullptr;
 	PFun_slPCLSetOptions *slPCLSetOptions = nullptr;
+	PFun_slPCLGetState *slPCLGetState = nullptr;
+	uint32_t latency_message = 0;
 
 	// DLSS Super Resolution
 	PFun_slDLSSGetOptimalSettings *slDLSSGetOptimalSettings = nullptr;
@@ -120,6 +123,8 @@ public:
 	sl::FrameToken *get_new_frame_token();
 
 	void dlssg_disable();
+	void dlssg_release(sl::ViewportHandle p_viewport);
+	void dlssg_update(sl::ViewportHandle p_viewport, bool p_enabled);
 
 	static void initialize(bool d3d12);
 
@@ -130,6 +135,7 @@ public:
 	bool is_game = false;
 
 	sl::ViewportHandle dlssg_viewport;
+	sl::ViewportHandle dlssg_requested_viewport;
 	int dlssg_delay = 0;
 	bool dlssg_active() const { return (uint32_t)dlssg_viewport != UINT_MAX; }
 	// Last reported DLSSGStatus bitmask, used to only log status changes.

@@ -56,22 +56,6 @@ using namespace RendererSceneRenderImplementation;
 
 #define FADE_ALPHA_PASS_THRESHOLD 0.999
 
-static bool _is_render_opt_enabled(const char *p_specific_env) {
-	OS *os = OS::get_singleton();
-	if (os == nullptr) {
-		return true;
-	}
-	if (p_specific_env != nullptr && os->has_environment(p_specific_env)) {
-		String val = os->get_environment(p_specific_env).strip_edges().to_lower();
-		return val == "1" || val == "true" || val == "yes" || val == "on";
-	}
-	if (os->has_environment("HAKUREI_RENDER_OPT_LOSSY")) {
-		String val = os->get_environment("HAKUREI_RENDER_OPT_LOSSY").strip_edges().to_lower();
-		return val == "1" || val == "true" || val == "yes" || val == "on";
-	}
-	return true;
-}
-
 static bool _is_p3a_opt_enabled(const char *p_specific_env) {
 	OS *os = OS::get_singleton();
 	if (os == nullptr) {
@@ -180,8 +164,10 @@ void RenderForwardClustered::RenderBufferDataForwardClustered::ensure_fsr2(Rende
 }
 
 void RenderForwardClustered::RenderBufferDataForwardClustered::ensure_dlss(RendererRD::DLSSEffect *p_effect) {
-	if (dlss_context == nullptr) {
-		dlss_context = p_effect->create_context(render_buffers->get_internal_size(), render_buffers->get_target_size());
+	for (uint32_t v = 0; v < render_buffers->get_view_count(); v++) {
+		if (!dlss_contexts[v]) {
+			dlss_contexts[v] = p_effect->create_context(render_buffers->get_internal_size(), render_buffers->get_target_size());
+		}
 	}
 }
 
@@ -236,9 +222,11 @@ void RenderForwardClustered::RenderBufferDataForwardClustered::free_data() {
 	}
 #endif
 
-	if (dlss_context) {
-		memdelete(dlss_context);
-		dlss_context = nullptr;
+	for (RendererRD::DLSSContext *&context : dlss_contexts) {
+		if (context) {
+			memdelete(context);
+			context = nullptr;
+		}
 	}
 
 	if (!render_sdfgi_uniform_set.is_null() && RD::get_singleton()->uniform_set_is_valid(render_sdfgi_uniform_set)) {
@@ -3508,27 +3496,21 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 			RENDER_TIMESTAMP("DLSS");
 			rb_data->ensure_dlss(dlss_effect);
 
-			RID exposure;
-			if (RSG::camera_attributes->camera_attributes_uses_auto_exposure(p_render_data->camera_attributes)) {
-				exposure = luminance->get_current_luminance_buffer(rb);
-			}
-
+			bool all_views_ready = true;
 			for (uint32_t v = 0; v < rb->get_view_count(); v++) {
-				real_t fov = p_render_data->scene_data->cam_projection.get_fov();
-				real_t aspect = p_render_data->scene_data->cam_projection.get_aspect();
-				real_t fovy = p_render_data->scene_data->cam_projection.get_fovy(fov, 1.0 / aspect);
+				const Projection &cur_proj = p_render_data->scene_data->view_projection[v];
+				const Projection &prev_proj = p_render_data->scene_data->prev_view_projection[v];
+				real_t fovy = cur_proj.get_fovy(cur_proj.get_fov(), 1.0 / cur_proj.get_aspect());
 				Vector2 jitter = p_render_data->scene_data->taa_jitter * Vector2(rb->get_internal_size()) * 0.5f;
 				RendererRD::DLSSContext::Parameters params;
-				params.context = rb_data->get_dlss_context();
+				params.context = rb_data->get_dlss_context(v);
 				params.internal_size = rb->get_internal_size();
-				params.sharpness = CLAMP((rb->get_fsr_sharpness() / 2.0f), 0.0f, 1.0f);
+				params.sharpness = CLAMP(1.0f - rb->get_fsr_sharpness() / 2.0f, 0.0f, 1.0f);
 				params.color = rb->get_internal_texture(v);
 				params.depth = rb->get_depth_texture(v);
 				params.velocity = rb->get_velocity_buffer(false, v);
-				params.reactive = rb->get_internal_texture_reactive(v);
-				params.exposure = exposure;
 				params.output = rb->get_upscaled_texture(v);
-				params.dlss_g = rb->get_frame_generation();
+				params.dlss_g = rb->get_frame_generation() && rb->get_view_count() == 1;
 				params.preset = '?';
 				params.z_near = p_render_data->scene_data->z_near;
 				params.z_far = p_render_data->scene_data->z_far;
@@ -3540,17 +3522,15 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 				Projection correction;
 				correction.set_depth_correction(true, true, false);
 
-				const Projection &prev_proj = p_render_data->scene_data->prev_cam_projection;
-				const Projection &cur_proj = p_render_data->scene_data->cam_projection;
 				const Transform3D &prev_transform = p_render_data->scene_data->prev_cam_transform;
 				const Transform3D &cur_transform = p_render_data->scene_data->cam_transform;
 				params.reprojection = (correction * prev_proj) * prev_transform.affine_inverse() * cur_transform * (correction * cur_proj).inverse();
 				params.cam_projection = cur_proj;
 				params.cam_transform = cur_transform;
 
-				rb->set_upscaler_ready(dlss_effect->is_ready(rb_data->get_dlss_context()));
-				dlss_effect->upscale(params);
+				all_views_ready &= dlss_effect->upscale(params);
 			}
+			rb->set_upscaler_ready(all_views_ready);
 
 			RD::get_singleton()->draw_command_end_label();
 		} else if (scale_type == SCALE_MFX) {

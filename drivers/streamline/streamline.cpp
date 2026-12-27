@@ -89,6 +89,17 @@ void Streamline::update_project_settings() {
 #endif
 }
 
+#ifdef STREAMLINE_ENABLED
+bool Streamline::handle_latency_message(uint32_t p_message) {
+	StreamlineContext &sl_context = StreamlineContext::get();
+	if (!sl_context.latency_message || p_message != sl_context.latency_message || !sl_context.last_token) {
+		return false;
+	}
+	sl_context.pcl_marker(sl_context.last_token, sl::PCLMarker::ePCLatencyPing);
+	return true;
+}
+#endif
+
 void Streamline::emit_marker(StreamlineMarkerType marker) {
 #ifdef STREAMLINE_ENABLED
 	StreamlineContext &sl_context = StreamlineContext::get();
@@ -103,15 +114,13 @@ void Streamline::emit_marker(StreamlineMarkerType marker) {
 
 			if (sl_context.streamline_capabilities.pcl_available) {
 				sl::PCLOptions pcl_options = {};
-				pcl_options.virtualKey = sl::PCLHotKey::eVK_F13;
-				pcl_options.idThread = 0;
+				pcl_options.virtualKey = sl::PCLHotKey::eUsePingMessage;
 				sl_context.pcl_set_options(pcl_options);
 			}
 
 			if (sl_context.streamline_capabilities.reflex_available) {
 				sl::ReflexOptions reflex_options = {};
 				reflex_options.frameLimitUs = 0;
-				reflex_options.virtualKey = (uint16_t)sl::PCLHotKey::eVK_F13;
 				reflex_options.mode = sl::ReflexMode::eOff;
 				reflex_options.useMarkersToOptimize = false;
 				reflex_options.idThread = 0;
@@ -122,6 +131,7 @@ void Streamline::emit_marker(StreamlineMarkerType marker) {
 			update_project_settings();
 			return;
 		case StreamlineMarkerType::STREAMLINE_MARKER_BEFORE_DEVICE_DESTROY:
+			sl_context.latency_message = 0;
 			if (sl_context.slShutdown) {
 				sl_context.slShutdown();
 				sl_context.slShutdown = nullptr;
@@ -157,7 +167,7 @@ void Streamline::emit_marker(StreamlineMarkerType marker) {
 
 			sl_context.get_new_frame_token();
 			// DLSS-G requires slReflexSleep to be called every frame while it is active.
-			if (sl_context.reflex_is_active() || sl_context.reflex_options.frameLimitUs > 0 || sl_context.dlssg_active()) {
+			if (sl_context.last_token && (sl_context.reflex_is_active() || sl_context.reflex_options.frameLimitUs > 0 || sl_context.dlssg_active())) {
 				sl_context.reflex_sleep(sl_context.last_token);
 			}
 			break;
@@ -178,9 +188,6 @@ void Streamline::emit_marker(StreamlineMarkerType marker) {
 			break;
 		case StreamlineMarkerType::STREAMLINE_MARKER_END_PRESENT:
 			sl_marker = sl::PCLMarker::ePresentEnd;
-			break;
-		case StreamlineMarkerType::STREAMLINE_MARKER_PC_PING:
-			sl_marker = sl::PCLMarker::ePCLatencyPing;
 			break;
 		default:
 			return;

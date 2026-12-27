@@ -1288,6 +1288,22 @@ Error RenderingDevice::buffer_update(RID p_buffer, uint32_t p_offset, uint32_t p
 	return _buffer_update(buffer, p_buffer, p_offset, p_size, p_data);
 }
 
+void RenderingDevice::driver_callback_dispatch(RDD::CommandBufferID p_command_buffer, RID p_pipeline, RID p_uniform_set, uint32_t p_x_groups, uint32_t p_y_groups) {
+	const ComputePipeline *pipeline = compute_pipeline_owner.get_or_null(p_pipeline);
+	const UniformSet *uniform_set = uniform_set_owner.get_or_null(p_uniform_set);
+	ERR_FAIL_NULL(pipeline);
+	ERR_FAIL_NULL(uniform_set);
+	driver->command_begin_compute_pass(p_command_buffer);
+	driver->command_bind_compute_pipeline(p_command_buffer, pipeline->driver_id);
+	if (!driver_honors_barriers) {
+		// Match _bind_uniform_sets() on drivers that transition textures at dispatch.
+		driver->command_uniform_set_prepare_for_use(p_command_buffer, uniform_set->driver_id, pipeline->shader_driver_id, 0);
+	}
+	driver->command_bind_compute_uniform_sets(p_command_buffer, uniform_set->driver_id, pipeline->shader_driver_id, 0, 1, 0);
+	driver->command_compute_dispatch(p_command_buffer, p_x_groups, p_y_groups, 1);
+	driver->command_end_compute_pass(p_command_buffer);
+}
+
 Error RenderingDevice::driver_callback_add(RDD::DriverCallback p_callback, void *p_userdata, VectorView<CallbackResource> p_resources) {
 	ERR_RENDER_THREAD_GUARD_V(ERR_UNAVAILABLE);
 

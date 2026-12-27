@@ -353,6 +353,8 @@ public:
 	};
 
 	Error driver_callback_add(RDD::DriverCallback p_callback, void *p_userdata, VectorView<CallbackResource> p_resources);
+	// Record a dispatch inside a driver callback. The callback declares its resource usages to the graph.
+	void driver_callback_dispatch(RDD::CommandBufferID p_command_buffer, RID p_pipeline, RID p_uniform_set, uint32_t p_x_groups, uint32_t p_y_groups);
 
 	/*****************/
 	/**** TEXTURE ****/

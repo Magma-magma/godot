@@ -473,7 +473,7 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 	bool can_use_storage = _render_buffers_can_be_storage();
 
 	RSE::ViewportScaling3DMode scale_mode = rb->get_scaling_3d_mode();
-	bool use_upscaled_texture = rb->has_upscaled_texture() && (scale_mode == RSE::VIEWPORT_SCALING_3D_MODE_FSR2 || scale_mode == RSE::VIEWPORT_SCALING_3D_MODE_METALFX_TEMPORAL || scale_mode == RSE::VIEWPORT_SCALING_3D_MODE_DLSS);
+	bool use_upscaled_texture = rb->get_upscaler_ready() && (scale_mode == RSE::VIEWPORT_SCALING_3D_MODE_FSR2 || scale_mode == RSE::VIEWPORT_SCALING_3D_MODE_METALFX_TEMPORAL || scale_mode == RSE::VIEWPORT_SCALING_3D_MODE_DLSS);
 	SpatialUpscaler *spatial_upscaler = nullptr;
 	if (can_use_effects) {
 		if (scale_mode == RSE::VIEWPORT_SCALING_3D_MODE_FSR) {
@@ -1179,23 +1179,29 @@ void RendererSceneRenderRD::gi_set_use_half_resolution(bool p_enable) {
 	gi.half_resolution = p_enable;
 }
 
-static RSE::ShadowQuality _cap_shadow_pcf_quality(RSE::ShadowQuality p_quality) {
+enum class RenderOptOverride { DEFAULT, ENABLED, DISABLED };
+
+static RenderOptOverride _render_opt_override(const char *p_specific_env) {
 	OS *os = OS::get_singleton();
-	if (os != nullptr) {
-		if (os->has_environment("HAKUREI_RENDER_OPT_LIGHT_PCF")) {
-			String val = os->get_environment("HAKUREI_RENDER_OPT_LIGHT_PCF").strip_edges().to_lower();
-			if (val == "1" || val == "true" || val == "yes" || val == "on") {
-				return (p_quality >= RSE::SHADOW_QUALITY_SOFT_MEDIUM) ? RSE::SHADOW_QUALITY_SOFT_LOW : p_quality;
-			}
-			return p_quality;
-		}
-		if (os->has_environment("HAKUREI_RENDER_OPT_LOSSY")) {
-			String val = os->get_environment("HAKUREI_RENDER_OPT_LOSSY").strip_edges().to_lower();
-			if (val == "1" || val == "true" || val == "yes" || val == "on") {
-				return (p_quality >= RSE::SHADOW_QUALITY_SOFT_MEDIUM) ? RSE::SHADOW_QUALITY_SOFT_LOW : p_quality;
-			}
-			return p_quality;
-		}
+	const char *option = os->has_environment(p_specific_env) ? p_specific_env : "HAKUREI_RENDER_OPT_LOSSY";
+	if (!os->has_environment(option)) {
+		return RenderOptOverride::DEFAULT;
+	}
+	const String value = os->get_environment(option).strip_edges().to_lower();
+	return (value == "1" || value == "true" || value == "yes" || value == "on") ? RenderOptOverride::ENABLED : RenderOptOverride::DISABLED;
+}
+
+bool RendererSceneRenderRD::_is_render_opt_enabled(const char *p_specific_env) {
+	return _render_opt_override(p_specific_env) != RenderOptOverride::DISABLED;
+}
+
+static RSE::ShadowQuality _cap_shadow_pcf_quality(RSE::ShadowQuality p_quality) {
+	const RenderOptOverride pcf = _render_opt_override("HAKUREI_RENDER_OPT_LIGHT_PCF");
+	if (pcf == RenderOptOverride::DISABLED) {
+		return p_quality;
+	}
+	if (pcf == RenderOptOverride::ENABLED) {
+		return MIN(p_quality, RSE::SHADOW_QUALITY_SOFT_LOW);
 	}
 	const int tier = RD::get_singleton() ? RD::get_singleton()->get_gpu_hardware_tier() : int(RD::GPU_TIER_HIGH);
 	if (tier <= int(RD::GPU_TIER_LOW)) {
