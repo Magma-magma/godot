@@ -1887,7 +1887,8 @@ void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, boo
 			for (uint64_t k = 0; k < p_render_data->lights->size(); k++) {
 				RID li = (*p_render_data->lights)[k];
 				RID base = light_storage->light_instance_get_base_light(li);
-				if (light_storage->light_get_type(base) == RSE::LIGHT_DIRECTIONAL || !light_storage->light_has_shadow(base) || !light_storage->light_get_allow_contact_shadows(base)) {
+				if (light_storage->light_get_type(base) == RSE::LIGHT_DIRECTIONAL || !light_storage->light_has_shadow(base) || !light_storage->light_get_allow_contact_shadows(base) ||
+						light_storage->light_get_param(base, RSE::LIGHT_PARAM_ENERGY) <= 0.0f || light_storage->light_get_param(base, RSE::LIGHT_PARAM_SHADOW_OPACITY) <= 0.0f) {
 					continue;
 				}
 				float distance = light_storage->light_instance_get_base_transform(li).origin.distance_to(camera_position);

@@ -501,6 +501,7 @@ Light3D::Light3D(RSE::LightType p_type) {
 
 	set_color(Color(1, 1, 1, 1));
 	set_shadow(false);
+	set_allow_contact_shadows(p_type == RSE::LIGHT_DIRECTIONAL);
 	set_negative(false);
 	set_cull_mask(0xFFFFFFFF);
 

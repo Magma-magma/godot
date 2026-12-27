@@ -141,6 +141,7 @@ ForwardIDType LightStorage::_light_type_to_forward_id_type(RSE::LightType p_type
 void LightStorage::_light_initialize(RID p_light, RSE::LightType p_type) {
 	Light light;
 	light.type = p_type;
+	light.allow_contact_shadows = (p_type == RSE::LIGHT_DIRECTIONAL);
 
 	light.param[RSE::LIGHT_PARAM_ENERGY] = 1.0;
 	light.param[RSE::LIGHT_PARAM_INDIRECT_ENERGY] = 1.0;
