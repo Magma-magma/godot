@@ -73,21 +73,28 @@ StreamlineContext &StreamlineContext::get() {
 
 void StreamlineContext::load_functions(bool d3d12) {
 #ifdef _WIN32
-	const String path = OS::get_singleton()->get_executable_path().get_base_dir().path_join("sl.interposer.dll");
+	const String path = OS::get_singleton()->get_executable_path().get_base_dir().path_join("sl.interposer.dll").replace_char('/', '\\');
 	const Char16String path_utf16 = path.utf16();
 	const wchar_t *filename = reinterpret_cast<const wchar_t *>(path_utf16.get_data());
 	HANDLE file = CreateFileW(filename, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
 	if (file == INVALID_HANDLE_VALUE) {
+		const DWORD error = GetLastError();
+		if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) {
+			WARN_PRINT(vformat("Cannot open '%s' (Windows error %d). Disabling Streamline.", path, error));
+		}
 		return;
 	}
 	// Keep the verified file open without write or delete sharing until the loader maps it.
-	HMODULE streamline = nullptr;
-	if (sl::security::verifyEmbeddedSignature(filename)) {
-		streamline = LoadLibraryExW(filename, nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+	if (!sl::security::verifyEmbeddedSignature(filename)) {
+		CloseHandle(file);
+		WARN_PRINT(vformat("Signature verification failed for '%s'. Disabling Streamline.", path));
+		return;
 	}
+	HMODULE streamline = LoadLibraryExW(filename, nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+	const DWORD load_error = streamline == nullptr ? GetLastError() : ERROR_SUCCESS;
 	CloseHandle(file);
 	if (streamline == nullptr) {
-		WARN_PRINT("Streamline signature verification or loading failed. Disabling Streamline.");
+		WARN_PRINT(vformat("LoadLibraryExW failed for '%s' (Windows error %d). Disabling Streamline.", path, load_error));
 		return;
 	}
 #define SL_GETPROC(type, name) (type *)(void *)GetProcAddress(streamline, name)
