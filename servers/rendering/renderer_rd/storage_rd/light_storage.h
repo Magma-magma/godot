@@ -55,6 +55,7 @@ public:
 
 private:
 	static LightStorage *singleton;
+	bool prioritize_local_shadows = false;
 	uint32_t max_cluster_elements = 512;
 
 	/* LIGHT */
@@ -433,6 +434,8 @@ private:
 		RID fb; //for copying
 
 		HashMap<RID, uint32_t> shadow_owners;
+		bool ranked = false;
+		RID preferred[4];
 	};
 
 	RID_Owner<ShadowAtlas> shadow_atlas_owner;
@@ -1133,6 +1136,7 @@ public:
 
 	virtual void shadow_atlas_set_size(RID p_atlas, int p_size, bool p_16_bits = true) override;
 	virtual void shadow_atlas_set_quadrant_subdivision(RID p_atlas, int p_quadrant, int p_subdivision) override;
+	virtual void shadow_atlas_prioritize(RID p_atlas, const PagedArray<RID> &p_lights, const Transform3D &p_camera, const Projection &p_projection) override;
 	virtual bool shadow_atlas_update_light(RID p_atlas, RID p_light_instance, float p_coverage, uint64_t p_light_version) override;
 	_FORCE_INLINE_ bool shadow_atlas_owns_light_instance(RID p_atlas, RID p_light_instance) {
 		ShadowAtlas *atlas = shadow_atlas_owner.get_or_null(p_atlas);

@@ -3584,6 +3584,9 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 		}
 
 		// Positional Shadows
+		if (p_shadow_atlas.is_valid()) {
+			RSG::light_storage->shadow_atlas_prioritize(p_shadow_atlas, scene_cull_result.light_instances, p_camera_data->main_transform, p_camera_data->main_projection);
+		}
 		for (uint32_t i = 0; i < (uint32_t)scene_cull_result.lights.size(); i++) {
 			Instance *ins = scene_cull_result.lights[i];
 

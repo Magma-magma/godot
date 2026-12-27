@@ -3229,6 +3229,10 @@
 		<member name="rendering/lights_and_shadows/positional_shadow/atlas_size.mobile" type="int" setter="" getter="" default="2048">
 			Lower-end override for [member rendering/lights_and_shadows/positional_shadow/atlas_size] on mobile devices, due to performance concerns or driver support.
 		</member>
+		<member name="rendering/lights_and_shadows/positional_shadow/prioritize_nearby_lights" type="bool" setter="" getter="" default="false">
+			With a 4096-pixel positional shadow atlas and 4, 16, 16, 16 shadows per quadrant, assigns the four largest tiles to lights estimated to contribute the most near the camera. Omni lights require two adjacent tiles. Other atlas layouts use the normal coverage-based allocation.
+			[b]Note:[/b] Only applies to RenderingDevice renderers. The feature tag [code]ranked_positional_shadows[/code] indicates support.
+		</member>
 		<member name="rendering/lights_and_shadows/positional_shadow/soft_shadow_filter_quality" type="int" setter="" getter="" default="2">
 			Quality setting for shadows cast by [OmniLight3D]s and [SpotLight3D]s. Higher quality settings use more samples when reading from shadow maps and are thus slower. Low quality settings may result in shadows looking grainy.
 			[b]Note:[/b] The [b]Soft Very Low[/b] option will automatically multiply all [i]constant[/i] shadow blur by [code]0.75[/code] to reduce the amount of noticeable noise. This automatic blur change only affects the constant blur factor defined in [member Light3D.shadow_blur], not the variable blur performed by [DirectionalLight3D]'s [member Light3D.light_angular_distance].
