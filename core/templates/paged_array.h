@@ -273,6 +273,7 @@ public:
 	// making it ideal to fill content on several threads to later join it.
 
 	void merge_unordered(PagedArray<T> &p_array) {
+		ERR_FAIL_COND(&p_array == this);
 		ERR_FAIL_COND(page_pool != p_array.page_pool);
 		if (p_array.count == 0) {
 			return;
@@ -325,11 +326,7 @@ public:
 					memcpy(dst_page + new_remainder, remainder_page + (remainder - to_copy), sizeof(T) * to_copy);
 				} else {
 					for (uint32_t i = 0; i < to_copy; i++) {
-						if constexpr (!std::is_trivially_constructible_v<T>) {
-							memnew_placement(&dst_page[i + new_remainder], T(remainder_page[i + remainder - to_copy]));
-						} else {
-							dst_page[i + new_remainder] = remainder_page[i + remainder - to_copy];
-						}
+						memnew_placement(&dst_page[i + new_remainder], T(remainder_page[i + remainder - to_copy]));
 
 						if constexpr (!std::is_trivially_destructible_v<T>) {
 							remainder_page[i + remainder - to_copy].~T();

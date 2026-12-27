@@ -53,18 +53,20 @@ JPH::ShapeRefC JoltShapedObject3D::_try_build_shape(bool p_optimize_compound) {
 
 	// Build independent triangle trees before attaching the instances in their original order.
 	// Limit the size and count of concurrent meshes to bound temporary Jolt allocations.
-	if (p_optimize_compound && shapes.size() > 1 && Thread::is_main_thread()) {
+	WorkerThreadPool *pool = WorkerThreadPool::get_singleton();
+	if (p_optimize_compound && shapes.size() > 1 && pool && pool->get_thread_index() == -1) {
 		LocalVector<JoltConcavePolygonShape3D *> meshes;
+		HashSet<JoltConcavePolygonShape3D *> seen;
 		for (const JoltShapeInstance3D &instance : shapes) {
-			if (!instance.is_enabled() || instance.is_built() || instance.get_shape()->get_type() != PS3DE::ShapeType::SHAPE_CONCAVE_POLYGON) {
+			if (!instance.is_enabled() || instance.get_shape()->get_type() != PS3DE::ShapeType::SHAPE_CONCAVE_POLYGON) {
 				continue;
 			}
 			JoltConcavePolygonShape3D *mesh = static_cast<JoltConcavePolygonShape3D *>(instance.get_shape());
-			if (mesh->get_vertex_count() >= 3 * 4096 && mesh->get_vertex_count() <= 3 * 65536) {
+			if (mesh->get_vertex_count() >= 3 * 4096 && mesh->get_vertex_count() <= 3 * 65536 && !seen.has(mesh) && mesh->needs_preparation()) {
+				seen.insert(mesh);
 				meshes.push_back(mesh);
 			}
 		}
-		WorkerThreadPool *pool = WorkerThreadPool::get_singleton();
 		const int jobs = MIN(6, MIN(pool->get_thread_count(), (int)meshes.size()));
 		if (jobs > 1) {
 			auto prepare = [](void *p_data, uint32_t p_index) {

@@ -46,6 +46,7 @@ JPH::ShapeRefC JoltConcavePolygonShape3D::_build() const {
 	ERR_FAIL_COND_V_MSG(vertex_count < 3, nullptr, vformat("Failed to build Jolt Physics concave polygon shape with %s. It must have a vertex count of at least 3. This shape belongs to %s.", to_string(), _owners_to_string()));
 	ERR_FAIL_COND_V_MSG(excess_vertex_count != 0, nullptr, vformat("Failed to build Jolt Physics concave polygon shape with %s. It must have a vertex count that is divisible by 3. This shape belongs to %s.", to_string(), _owners_to_string()));
 
+	ERR_FAIL_COND_V_MSG(!preparation_error.is_empty(), nullptr, vformat("Failed to prepare concave polygon: %s. Owners: %s.", preparation_error, _owners_to_string()));
 	const JPH::ShapeSettings::ShapeResult shape_result = _create_mesh();
 	ERR_FAIL_COND_V_MSG(shape_result.HasError(), nullptr, vformat("Failed to build Jolt Physics concave polygon shape with %s. It returned the following error: '%s'. This shape belongs to %s.", to_string(), to_godot(shape_result.GetError()), _owners_to_string()));
 
@@ -89,7 +90,9 @@ void JoltConcavePolygonShape3D::prepare_mesh() {
 	}
 	// The regular try_build() call reports errors with the owner on the physics thread.
 	const JPH::ShapeSettings::ShapeResult result = _create_mesh();
-	if (!result.HasError()) {
+	if (result.HasError()) {
+		preparation_error = to_godot(result.GetError());
+	} else {
 		jolt_ref = result.Get();
 	}
 }
@@ -129,6 +132,7 @@ void JoltConcavePolygonShape3D::set_data(const Variant &p_data) {
 	ERR_FAIL_COND(maybe_back_face_collision.get_type() != Variant::BOOL);
 
 	faces = maybe_faces;
+	preparation_error = String();
 	back_face_collision = maybe_back_face_collision;
 
 	aabb = _calculate_aabb();
