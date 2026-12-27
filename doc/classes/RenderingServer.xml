@@ -1309,6 +1309,18 @@
 				Sets the values to be used with the "adjustments" post-process effect. See [Environment] for more details.
 			</description>
 		</method>
+		<method name="environment_set_adjustment_grading">
+			<return type="void" />
+			<param index="0" name="env" type="RID" />
+			<param index="1" name="lut_intensity" type="float" />
+			<param index="2" name="secondary_lut" type="RID" />
+			<param index="3" name="lut_blend" type="float" />
+			<param index="4" name="sharpen" type="float" />
+			<param index="5" name="local_exposure" type="float" />
+			<description>
+				Sets the RenderingDevice grading parameters for the "adjustments" post-process pass (3D LUT intensity, optional secondary 3D LUT blend, luminance RCAS sharpening, and bilateral local exposure). See [Environment] for more details.
+			</description>
+		</method>
 		<method name="environment_set_ambient_light">
 			<return type="void" />
 			<param index="0" name="env" type="RID" />

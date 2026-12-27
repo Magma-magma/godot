@@ -754,6 +754,11 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 		tonemap.use_color_correction = false;
 		tonemap.use_1d_color_correction = false;
 		tonemap.color_correction_texture = texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_3D_WHITE);
+		tonemap.color_correction_secondary_texture = tonemap.color_correction_texture;
+		tonemap.color_correction_intensity = 1.0f;
+		tonemap.color_correction_blend = 0.0f;
+		tonemap.sharpen_strength = 0.0f;
+		tonemap.local_exposure_strength = 0.0f;
 		tonemap.convert_to_srgb = !using_hdr;
 
 		if (can_use_effects && p_render_data->environment.is_valid()) {
@@ -761,10 +766,23 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 			tonemap.brightness = environment_get_adjustments_brightness(p_render_data->environment);
 			tonemap.contrast = environment_get_adjustments_contrast(p_render_data->environment);
 			tonemap.saturation = environment_get_adjustments_saturation(p_render_data->environment);
+			if (tonemap.use_bcs) {
+				tonemap.sharpen_strength = environment_get_adjustments_sharpen(p_render_data->environment);
+				tonemap.local_exposure_strength = environment_get_adjustments_local_exposure(p_render_data->environment);
+			}
 			if (environment_get_adjustments_enabled(p_render_data->environment) && environment_get_color_correction(p_render_data->environment).is_valid()) {
 				tonemap.use_color_correction = true;
 				tonemap.use_1d_color_correction = environment_get_use_1d_color_correction(p_render_data->environment);
 				tonemap.color_correction_texture = texture_storage->texture_get_rd_texture(environment_get_color_correction(p_render_data->environment), !tonemap.convert_to_srgb);
+				tonemap.color_correction_intensity = environment_get_color_correction_intensity(p_render_data->environment);
+				RID secondary_cc = environment_get_color_correction_secondary(p_render_data->environment);
+				if (secondary_cc.is_valid()) {
+					tonemap.color_correction_secondary_texture = texture_storage->texture_get_rd_texture(secondary_cc, !tonemap.convert_to_srgb);
+					tonemap.color_correction_blend = environment_get_color_correction_blend(p_render_data->environment);
+				} else {
+					tonemap.color_correction_secondary_texture = tonemap.color_correction_texture;
+					tonemap.color_correction_blend = 0.0f;
+				}
 			}
 		}
 
@@ -968,6 +986,11 @@ void RendererSceneRenderRD::_post_process_subpass(RID p_source_texture, RID p_fr
 	tonemap.use_color_correction = false;
 	tonemap.use_1d_color_correction = false;
 	tonemap.color_correction_texture = texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_3D_WHITE);
+	tonemap.color_correction_secondary_texture = tonemap.color_correction_texture;
+	tonemap.color_correction_intensity = 1.0f;
+	tonemap.color_correction_blend = 0.0f;
+	tonemap.sharpen_strength = 0.0f;
+	tonemap.local_exposure_strength = 0.0f;
 	tonemap.convert_to_srgb = !using_hdr;
 
 	if (can_use_effects && p_render_data->environment.is_valid()) {
@@ -975,10 +998,23 @@ void RendererSceneRenderRD::_post_process_subpass(RID p_source_texture, RID p_fr
 		tonemap.brightness = environment_get_adjustments_brightness(p_render_data->environment);
 		tonemap.contrast = environment_get_adjustments_contrast(p_render_data->environment);
 		tonemap.saturation = environment_get_adjustments_saturation(p_render_data->environment);
+		if (tonemap.use_bcs) {
+			tonemap.sharpen_strength = environment_get_adjustments_sharpen(p_render_data->environment);
+			tonemap.local_exposure_strength = environment_get_adjustments_local_exposure(p_render_data->environment);
+		}
 		if (environment_get_adjustments_enabled(p_render_data->environment) && environment_get_color_correction(p_render_data->environment).is_valid()) {
 			tonemap.use_color_correction = true;
 			tonemap.use_1d_color_correction = environment_get_use_1d_color_correction(p_render_data->environment);
 			tonemap.color_correction_texture = texture_storage->texture_get_rd_texture(environment_get_color_correction(p_render_data->environment), !tonemap.convert_to_srgb);
+			tonemap.color_correction_intensity = environment_get_color_correction_intensity(p_render_data->environment);
+			RID secondary_cc = environment_get_color_correction_secondary(p_render_data->environment);
+			if (secondary_cc.is_valid()) {
+				tonemap.color_correction_secondary_texture = texture_storage->texture_get_rd_texture(secondary_cc, !tonemap.convert_to_srgb);
+				tonemap.color_correction_blend = environment_get_color_correction_blend(p_render_data->environment);
+			} else {
+				tonemap.color_correction_secondary_texture = tonemap.color_correction_texture;
+				tonemap.color_correction_blend = 0.0f;
+			}
 		}
 	}
 
