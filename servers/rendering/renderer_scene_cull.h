@@ -144,9 +144,9 @@ public:
 		// The indices select the minimum-distance corner of InstanceBounds.
 		struct BoundPlane {
 			Plane plane;
-			uint8_t x;
-			uint8_t y;
-			uint8_t z;
+			uint8_t x = 0;
+			uint8_t y = 1;
+			uint8_t z = 2;
 		};
 		static constexpr int PLANE_COUNT = 6;
 		BoundPlane planes[PLANE_COUNT];
@@ -1058,6 +1058,7 @@ public:
 			uint32_t caster_mask;
 			struct Cascade {
 				Frustum frustum;
+				bool static_box = false;
 
 				Projection projection;
 				Transform3D transform;

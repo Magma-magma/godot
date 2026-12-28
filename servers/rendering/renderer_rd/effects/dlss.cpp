@@ -35,6 +35,7 @@
 #endif
 
 #ifdef ENABLE_DLSS
+#include "core/object/callable_mp.h"
 #include "drivers/streamline/streamline_context.h"
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
 #include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
@@ -55,6 +56,9 @@ class DLSSContextInner : public DLSSContext {
 public:
 	sl::ViewportHandle viewport;
 	bool evaluated = false;
+	bool pending = false;
+	uint32_t used_features = 0;
+	enum { USED_DLSS = 1, USED_RR = 2, USED_NIS = 4, USED_FG = 8 };
 	RID fallback_set;
 	sl::Constants constants;
 	sl::DLSSOptions currentDlssOptions;
@@ -147,20 +151,38 @@ public:
 }; // end class
 }; // end namespace RendererRD
 
-static Vector<unsigned int> g_dlss_freeViewportIndices;
-static unsigned int g_dlss_viewportIndex = 1;
+static void release_dlss_resources(uint32_t p_viewport, uint32_t p_features) {
+	MutexLock lock(StreamlineContext::mutex);
+	StreamlineContext &sl_context = StreamlineContext::get();
+	if (!sl_context.slFreeResources) {
+		return;
+	}
+	if (p_features & DLSSContextInner::USED_FG) {
+		sl_context.slFreeResources(sl::kFeatureDLSS_G, p_viewport);
+	}
+	if (p_features & DLSSContextInner::USED_NIS) {
+		sl_context.slFreeResources(sl::kFeatureNIS, p_viewport);
+	}
+	if (p_features & DLSSContextInner::USED_RR) {
+		sl_context.slFreeResources(sl::kFeatureDLSS_RR, p_viewport);
+	}
+	if (p_features & DLSSContextInner::USED_DLSS) {
+		sl_context.slFreeResources(sl::kFeatureDLSS, p_viewport);
+	}
+}
 
 DLSSContextInner::~DLSSContextInner() {
+	MutexLock lock(StreamlineContext::mutex);
 	StreamlineContext::get().dlssg_release(viewport);
-	g_dlss_freeViewportIndices.push_back((unsigned int)viewport);
+	if (used_features) {
+		// slFreeResources requires all command lists referencing this viewport to be flushed.
+		RD::get_singleton()->driver_callback_on_frame_complete(callable_mp_static(&release_dlss_resources).bind(uint32_t(viewport), used_features));
+	}
 }
 
 DLSSContextInner::DLSSContextInner() {
-	if (g_dlss_freeViewportIndices.size() == 0) {
-		g_dlss_freeViewportIndices.push_back(g_dlss_viewportIndex++);
-	}
-	viewport = g_dlss_freeViewportIndices[g_dlss_freeViewportIndices.size() - 1];
-	g_dlss_freeViewportIndices.remove_at(g_dlss_freeViewportIndices.size() - 1);
+	static uint32_t next_viewport = 1;
+	viewport = sl::ViewportHandle(next_viewport++);
 }
 
 DLSSEffect::DLSSEffect() {
@@ -183,6 +205,7 @@ DLSSEffect::~DLSSEffect() {
 }
 
 DLSSContext *DLSSEffect::create_context(Size2i p_internal_size, Size2i p_target_size) {
+	MutexLock lock(StreamlineContext::mutex);
 	DLSSContextInner *context = memnew(RendererRD::DLSSContextInner);
 
 	context->currentDlssOptions.mode = context->find_optimal_mode(p_target_size.width, p_target_size.height, p_internal_size.width, p_internal_size.height, context->currentOptimalSettings);
@@ -205,10 +228,11 @@ static sl::float4x4 sl_make_identity_matrix() {
 
 static sl::float4x4 sl_convert_matrix(const Projection &mtx) {
 	sl::float4x4 ret;
-	ret.setRow(0, sl::float4(mtx.columns[0].x, mtx.columns[1].x, mtx.columns[2].x, mtx.columns[3].x));
-	ret.setRow(1, sl::float4(mtx.columns[0].y, mtx.columns[1].y, mtx.columns[2].y, mtx.columns[3].y));
-	ret.setRow(2, sl::float4(mtx.columns[0].z, mtx.columns[1].z, mtx.columns[2].z, mtx.columns[3].z));
-	ret.setRow(3, sl::float4(mtx.columns[0].w, mtx.columns[1].w, mtx.columns[2].w, mtx.columns[3].w));
+	// Streamline multiplies row vectors. Each Godot column becomes one row.
+	for (int i = 0; i < 4; i++) {
+		const Vector4 &column = mtx.columns[i];
+		ret.setRow(i, sl::float4(column.x, column.y, column.z, column.w));
+	}
 	return ret;
 }
 
@@ -218,6 +242,9 @@ static sl::float3 sl_convert_vector(const Vector3 &vec) {
 
 bool DLSSEffect::upscale(const DLSSContext::Parameters &p_params) {
 	DLSSContextInner *context = (DLSSContextInner *)p_params.context;
+	if (context->pending) {
+		return false;
+	}
 
 	// Delay enablement
 	if (context->delay > 0) {
@@ -226,6 +253,7 @@ bool DLSSEffect::upscale(const DLSSContext::Parameters &p_params) {
 	}
 
 	if (context->currentDlssOptions.mode == sl::DLSSMode::eOff || !StreamlineContext::get().render_token) {
+		MutexLock lock(StreamlineContext::mutex);
 		StreamlineContext::get().dlssg_release(context->viewport);
 		context->evaluated = false;
 		return false;
@@ -268,7 +296,7 @@ bool DLSSEffect::upscale(const DLSSContext::Parameters &p_params) {
 		push_constants[1] = texture_format.height;
 		push_constants[2] = 0.0f;
 		push_constants[3] = 0.0f;
-		memcpy(push_constants + 4, &p_params.reprojection.columns[0].x, sizeof(float) * 16);
+		MaterialStorage::store_camera(p_params.reprojection, push_constants + 4);
 		RD::get_singleton()->compute_list_set_push_constant(compute_list, push_constants, sizeof(push_constants));
 
 		RD::get_singleton()->compute_list_dispatch_threads(compute_list, texture_format.width, texture_format.height, 1);
@@ -307,10 +335,12 @@ bool DLSSEffect::upscale(const DLSSContext::Parameters &p_params) {
 	Error err = RD::get_singleton()->driver_callback_add(_upscale_internal_graph_callback, context, VectorView<RD::CallbackResource>(res, num_resources));
 	if (err != OK) {
 		context->evaluated = false;
+		MutexLock lock(StreamlineContext::mutex);
 		StreamlineContext::get().dlssg_release(context->viewport);
 		return false;
 	}
 	// This callback writes either DLSS or the current frame's fallback, including on a retry.
+	context->pending = true;
 	return true;
 }
 
@@ -320,7 +350,8 @@ void DLSSEffect::_upscale_internal(RDD::CommandBufferID cmdid, const DLSSContext
 	void *nativeCmdlist = RD::get_singleton()->get_device_driver()->command_buffer_get_native_handle(cmdid);
 
 	// Helper function for tagging resources.
-	auto assignResource = [context, &p_params](sl::Resource *resources, sl::ResourceTag *resourceTags, int &numResources, RID textureRID, sl::BufferType bufferType, sl::ResourceLifecycle lifecycle) {
+	sl::SubresourceRange ranges[10];
+	auto assignResource = [context, &p_params, &ranges](sl::Resource *resources, sl::ResourceTag *resourceTags, int &numResources, RID textureRID, sl::BufferType bufferType, sl::ResourceLifecycle lifecycle) {
 		if (!textureRID.is_valid() || textureRID.is_null()) {
 			return;
 		}
@@ -343,6 +374,14 @@ void DLSSEffect::_upscale_internal(RDD::CommandBufferID cmdid, const DLSSContext
 		} else {
 			destinationResource = sl::Resource(sl::ResourceType::eTex2d,
 					(void *)texture_image, (void *)texture_device_memory, (void *)texture_view, texture_state);
+			const RDD::TextureSubresourceRange slice = RD::get_singleton()->texture_get_subresource_range(textureRID);
+			auto &range = ranges[numResources];
+			range.aspectMask = uint32_t(slice.aspect);
+			range.baseMipLevel = slice.base_mipmap;
+			range.levelCount = slice.mipmap_count;
+			range.baseArrayLayer = slice.base_layer;
+			range.layerCount = slice.layer_count;
+			destinationResource.next = &range;
 		}
 		destinationResource.width = texture_format.width;
 		destinationResource.height = texture_format.height;
@@ -381,6 +420,7 @@ void DLSSEffect::_upscale_internal(RDD::CommandBufferID cmdid, const DLSSContext
 
 		if (dlssPreset == '?') {
 			context->currentDlssDOptions.dlaaPreset = sl::DLSSDPreset::eDefault;
+			context->currentDlssDOptions.ultraQualityPreset = sl::DLSSDPreset::eDefault;
 			context->currentDlssDOptions.qualityPreset = sl::DLSSDPreset::eDefault;
 			context->currentDlssDOptions.balancedPreset = sl::DLSSDPreset::eDefault;
 			context->currentDlssDOptions.performancePreset = sl::DLSSDPreset::eDefault;
@@ -389,6 +429,7 @@ void DLSSEffect::_upscale_internal(RDD::CommandBufferID cmdid, const DLSSContext
 			int presetNo = ((int)dlssPreset - (int)'D');
 			sl::DLSSDPreset preset = (sl::DLSSDPreset)((int)sl::DLSSDPreset::ePresetD + presetNo);
 			context->currentDlssDOptions.dlaaPreset = preset;
+			context->currentDlssDOptions.ultraQualityPreset = preset;
 			context->currentDlssDOptions.qualityPreset = preset;
 			context->currentDlssDOptions.balancedPreset = preset;
 			context->currentDlssDOptions.performancePreset = preset;
@@ -440,8 +481,8 @@ void DLSSEffect::_upscale_internal(RDD::CommandBufferID cmdid, const DLSSContext
 		context->constants.cameraViewToClip = sl_convert_matrix(p_params.cam_projection); // projection mtx (unjittered)
 		context->constants.clipToCameraView = sl_convert_matrix(p_params.cam_projection.inverse()); // projection mtx (unjittered, inverted)
 		context->constants.clipToLensClip = mtxIdentity; // keep identity unless some lens distortion is applied
-		context->constants.clipToPrevClip = sl_convert_matrix(p_params.reprojection); // reprojection matrix
-		context->constants.prevClipToClip = sl_convert_matrix(p_params.reprojection.inverse()); // inverted reprojection matrix
+		context->constants.clipToPrevClip = sl_convert_matrix(p_params.clip_to_prev_clip);
+		context->constants.prevClipToClip = sl_convert_matrix(p_params.clip_to_prev_clip.inverse());
 
 		context->constants.cameraPos = sl_convert_vector(p_params.cam_transform.get_origin());
 		context->constants.cameraFwd = sl_convert_vector(-p_params.cam_transform.get_basis().get_column(2));
@@ -460,7 +501,7 @@ void DLSSEffect::_upscale_internal(RDD::CommandBufferID cmdid, const DLSSContext
 		context->constants.motionVectorsJittered = sl::Boolean::eFalse;
 		context->constants.jitterOffset = sl::float2(p_params.jitter.x, p_params.jitter.y);
 		context->constants.mvecScale = sl::float2(1.0f, 1.0f);
-		context->constants.orthographicProjection = sl::Boolean::eFalse;
+		context->constants.orthographicProjection = p_params.orthogonal ? sl::Boolean::eTrue : sl::Boolean::eFalse;
 		context->constants.reset = p_params.reset_accumulation ? sl::Boolean::eTrue : sl::Boolean::eFalse;
 		sl::Result result = StreamlineContext::get().slSetConstants(context->constants, *StreamlineContext::get().render_token, context->viewport);
 		if (result == sl::Result::eErrorDuplicatedConstants) {
@@ -472,7 +513,7 @@ void DLSSEffect::_upscale_internal(RDD::CommandBufferID cmdid, const DLSSContext
 	}
 
 	// Tag resources
-	if (StreamlineContext::get().slSetTag != nullptr) {
+	if (StreamlineContext::get().slSetTagForFrame != nullptr) {
 		sl::Resource resources[10];
 		sl::ResourceTag resourceTags[10];
 		int numResources = 0;
@@ -492,7 +533,7 @@ void DLSSEffect::_upscale_internal(RDD::CommandBufferID cmdid, const DLSSContext
 			assignResource(resources, resourceTags, numResources, p_params.dlss_rr_specular_motion_vectors, sl::kBufferTypeSpecularMotionVectors, sl::ResourceLifecycle::eValidUntilPresent);
 		}
 
-		sl::Result result = StreamlineContext::get().slSetTag(context->viewport, resourceTags, numResources, nativeCmdlist);
+		sl::Result result = StreamlineContext::get().slSetTagForFrame(*StreamlineContext::get().render_token, context->viewport, resourceTags, numResources, nativeCmdlist);
 		if (result != sl::Result::eOk) {
 			ERR_FAIL_MSG("Failed to call streamline slSetTag. Result: " + String(StreamlineContext::result_to_string(result)));
 		}
@@ -515,11 +556,19 @@ void DLSSEffect::_upscale_internal(RDD::CommandBufferID cmdid, const DLSSContext
 			if (result != sl::Result::eOk) {
 				ERR_FAIL_MSG("Failed to call streamline slEvaluateFeature for DLSS Super Resolution. Result: " + String(StreamlineContext::result_to_string(result)));
 			}
+		} else {
+			return;
 		}
+		context->used_features |= use_dlss_rr ? DLSSContextInner::USED_RR : DLSSContextInner::USED_DLSS;
+		context->evaluated = true;
+	} else {
+		return;
 	}
 
-	context->evaluated = true;
 	StreamlineContext::get().dlssg_update(context->viewport, p_params.dlss_g);
+	if (StreamlineContext::get().dlssg_viewport == context->viewport) {
+		context->used_features |= DLSSContextInner::USED_FG;
+	}
 
 	// NIS support
 	// **********
@@ -541,7 +590,7 @@ void DLSSEffect::_upscale_internal(RDD::CommandBufferID cmdid, const DLSSContext
 			assignResource(resources, resourceTags, numResources, p_params.output, sl::kBufferTypeScalingInputColor, sl::ResourceLifecycle::eOnlyValidNow);
 			assignResource(resources, resourceTags, numResources, p_params.output, sl::kBufferTypeScalingOutputColor, sl::ResourceLifecycle::eValidUntilPresent);
 
-			sl::Result result = StreamlineContext::get().slSetTag(context->viewport, resourceTags, numResources, nativeCmdlist);
+			sl::Result result = StreamlineContext::get().slSetTagForFrame(*StreamlineContext::get().render_token, context->viewport, resourceTags, numResources, nativeCmdlist);
 			if (result != sl::Result::eOk) {
 				ERR_FAIL_MSG("Failed to call streamline slSetTag for NIS. Result: " + String(StreamlineContext::result_to_string(result)));
 			}
@@ -549,6 +598,7 @@ void DLSSEffect::_upscale_internal(RDD::CommandBufferID cmdid, const DLSSContext
 
 		{ // Evaluate NIS
 			const sl::BaseStructure *inputs[] = { &context->viewport };
+			context->used_features |= DLSSContextInner::USED_NIS;
 			sl::Result result = StreamlineContext::get().slEvaluateFeature(sl::kFeatureNIS, *StreamlineContext::get().render_token, inputs, 1, nativeCmdlist);
 			if (result != sl::Result::eOk) {
 				ERR_FAIL_MSG("Failed to call streamline slEvaluateFeature for NIS. Result: " + String(StreamlineContext::result_to_string(result)));
@@ -559,6 +609,8 @@ void DLSSEffect::_upscale_internal(RDD::CommandBufferID cmdid, const DLSSContext
 
 void RendererRD::DLSSEffect::_upscale_internal_graph_callback(RenderingDeviceDriver *p_driver, RDD::CommandBufferID p_command_buffer, void *p_userdata) {
 	DLSSContextInner *self = (DLSSContextInner *)p_userdata;
+	MutexLock lock(StreamlineContext::mutex);
+	self->pending = false;
 	self->last_parameters.reset_accumulation |= !self->evaluated;
 	self->evaluated = false;
 	self->last_effect->_upscale_internal(p_command_buffer, self->last_parameters);
@@ -567,7 +619,7 @@ void RendererRD::DLSSEffect::_upscale_internal_graph_callback(RenderingDeviceDri
 		// Post-processing has already selected its input. Fill this frame's output on the same command buffer.
 		RDD::MemoryAccessBarrier barrier;
 		barrier.src_access = RDD::BARRIER_ACCESS_MEMORY_WRITE_BIT;
-		barrier.dst_access = RDD::BARRIER_ACCESS_SHADER_WRITE_BIT;
+		barrier.dst_access = RDD::BARRIER_ACCESS_SHADER_READ_BIT | RDD::BARRIER_ACCESS_SHADER_WRITE_BIT;
 		p_driver->command_pipeline_barrier(p_command_buffer, RDD::PIPELINE_STAGE_ALL_COMMANDS_BIT, RDD::PIPELINE_STAGE_COMPUTE_SHADER_BIT, barrier, {}, {}, {});
 		RD::get_singleton()->driver_callback_dispatch(p_command_buffer, self->last_effect->shaders.fallback_pipeline, self->fallback_set,
 				(self->currentDlssOptions.outputWidth + 7) / 8, (self->currentDlssOptions.outputHeight + 7) / 8);

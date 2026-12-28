@@ -163,7 +163,7 @@ void RendererViewport::_configure_3d_render_buffers(Viewport *p_viewport) {
 				WARN_PRINT_ONCE("MetalFX and FSR upscaling are not supported in the Compatibility renderer. Falling back to bilinear scaling.");
 			}
 
-			if ((scaling_3d_mode == RSE::VIEWPORT_SCALING_3D_MODE_FSR || scaling_3d_mode == RSE::VIEWPORT_SCALING_3D_MODE_FSR2 || scaling_3d_mode == RSE::VIEWPORT_SCALING_3D_MODE_METALFX_TEMPORAL) && OS::get_singleton()->get_current_rendering_method() == "mobile") {
+			if ((scaling_3d_mode == RSE::VIEWPORT_SCALING_3D_MODE_FSR || scaling_3d_mode == RSE::VIEWPORT_SCALING_3D_MODE_FSR2 || scaling_3d_mode == RSE::VIEWPORT_SCALING_3D_MODE_METALFX_TEMPORAL || scaling_3d_mode == RSE::VIEWPORT_SCALING_3D_MODE_DLSS) && OS::get_singleton()->get_current_rendering_method() == "mobile") {
 				scaling_3d_mode = RSE::VIEWPORT_SCALING_3D_MODE_BILINEAR;
 				scaling_type = RSE::scaling_3d_mode_type(scaling_3d_mode);
 				WARN_PRINT_ONCE("MetalFX temporal and FSR upscaling are not supported in the Mobile renderer. Falling back to bilinear scaling.");
@@ -260,8 +260,8 @@ void RendererViewport::_configure_3d_render_buffers(Viewport *p_viewport) {
 				case RSE::VIEWPORT_SCALING_3D_MODE_DLSS:
 					target_width = p_viewport->size.width;
 					target_height = p_viewport->size.height;
-					render_width = MAX(ceilf((float)target_width * scaling_3d_scale), 1.0); // target_width / (target_width * scaling)
-					render_height = MAX(ceilf((float)target_height * scaling_3d_scale), 1.0);
+					render_width = CLAMP(int(Math::ceil(target_width * scaling_3d_scale)), 1, target_width);
+					render_height = CLAMP(int(Math::ceil(target_height * scaling_3d_scale)), 1, target_height);
 					break;
 				case RSE::VIEWPORT_SCALING_3D_MODE_OFF:
 					target_width = p_viewport->size.width;
@@ -283,7 +283,13 @@ void RendererViewport::_configure_3d_render_buffers(Viewport *p_viewport) {
 
 #ifdef STREAMLINE_ENABLED
 			if (scaling_3d_mode == RSE::VIEWPORT_SCALING_3D_MODE_DLSS) {
-				if (StreamlineContext::get().dlss_clamp_render_size(target_width, target_height, render_width, render_height)) {
+				const Size2i requested(render_width, render_height);
+				if (StreamlineContext::get().dlss_clamp_render_size(target_width, target_height, render_width, render_height) != OK) {
+					WARN_PRINT_ONCE("DLSS has no supported resolution for this viewport. Using bilinear scaling.");
+					scaling_3d_mode = RSE::VIEWPORT_SCALING_3D_MODE_BILINEAR;
+					scaling_type = RSE::scaling_3d_mode_type(scaling_3d_mode);
+					use_taa = p_viewport->use_taa;
+				} else if (requested != Size2i(render_width, render_height)) {
 					WARN_PRINT_ONCE(vformat("DLSS does not support the requested 3D resolution scale. Clamping the internal resolution to %dx%d.", render_width, render_height));
 					scaling_3d_scale = (float)render_width / (float)target_width;
 				}
@@ -1091,6 +1097,7 @@ void RendererViewport::viewport_set_scaling_3d_mode(RID p_viewport, RSE::Viewpor
 	if (p_mode == RSE::VIEWPORT_SCALING_3D_MODE_DLSS) {
 		bool available = false;
 #ifdef STREAMLINE_ENABLED
+		MutexLock lock(StreamlineContext::mutex);
 		available = StreamlineContext::get().streamline_capabilities.dlss_available;
 #endif
 		if (!available) {
@@ -1142,6 +1149,9 @@ void RendererViewport::viewport_set_frame_generation(RID p_viewport, bool p_fram
 	Viewport *viewport = viewport_owner.get_or_null(p_viewport);
 	ERR_FAIL_NULL(viewport);
 
+	if (viewport->frame_generation == p_frame_generation) {
+		return;
+	}
 	viewport->frame_generation = p_frame_generation;
 	_configure_3d_render_buffers(viewport);
 }

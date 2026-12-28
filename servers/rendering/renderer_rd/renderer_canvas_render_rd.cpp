@@ -1487,7 +1487,7 @@ void RendererCanvasRenderRD::CanvasShaderData::_clear_vertex_input_mask_cache() 
 	}
 }
 
-void RendererCanvasRenderRD::CanvasShaderData::_create_pipeline(PipelineKey p_pipeline_key) {
+RID RendererCanvasRenderRD::CanvasShaderData::_create_pipeline(PipelineKey p_pipeline_key) {
 #if PRINT_PIPELINE_COMPILATION_KEYS
 	print_line(
 			"HASH:", p_pipeline_key.hash(),
@@ -1531,12 +1531,11 @@ void RendererCanvasRenderRD::CanvasShaderData::_create_pipeline(PipelineKey p_pi
 	specialization_constants.push_back(sc);
 
 	RID shader_rid = get_shader(p_pipeline_key.variant, p_pipeline_key.ubershader);
-	ERR_FAIL_COND(shader_rid.is_null());
+	ERR_FAIL_COND_V(shader_rid.is_null(), RID());
 
 	RID pipeline = RD::get_singleton()->render_pipeline_create(shader_rid, p_pipeline_key.framebuffer_format_id, p_pipeline_key.vertex_format_id, p_pipeline_key.render_primitive, RD::PipelineRasterizationState(), multisample_state, RD::PipelineDepthStencilState(), blend_state, dynamic_state_flags, 0, specialization_constants);
-	ERR_FAIL_COND(pipeline.is_null());
-
-	pipeline_hash_map.add_compiled_pipeline(p_pipeline_key, pipeline);
+	ERR_FAIL_COND_V(pipeline.is_null(), RID());
+	return pipeline;
 }
 
 void RendererCanvasRenderRD::CanvasShaderData::set_code(const String &p_code) {

@@ -326,7 +326,7 @@
 			<return type="PackedStringArray" />
 			<param index="0" name="paths" type="PackedStringArray" />
 			<description>
-				Returns one SHA-256 digest for each file in [param paths], in input order. A failed read produces an empty string at that index. Uses up to eight workers and waits for all reads before returning.
+				Returns one SHA-256 digest for each file in [param paths], in input order. A failed read produces an empty string at that index. Uses up to eight workers and waits for all reads before returning. Calls from a [WorkerThreadPool] worker read the files sequentially to avoid waiting on the same pool.
 			</description>
 		</method>
 		<method name="get_size" qualifiers="static">

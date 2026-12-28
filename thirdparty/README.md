@@ -1146,6 +1146,18 @@ Patches:
 - `0003-findnode-id-lookup-table.patch` ([GH-121835](https://github.com/godotengine/godot/pull/121835))
 
 
+## streamline
+
+- Upstream: https://github.com/NVIDIA-RTX/Streamline
+- Version: 2.14.16 (see `include/sl_version.h`)
+- License: MIT
+
+The Windows x86-64 Vulkan integration uses the public SDK headers. Omit
+`sl_nvperf.h` and the sample signature verifier. The loader verifies the
+interposer with Windows trust APIs. Check the pinned signer when updating
+the SDK. No interposer or feature binaries are bundled.
+
+
 ## swappy-frame-pacing
 
 - Upstream: https://android.googlesource.com/platform/frameworks/opt/gamesdk/ via https://github.com/godotengine/godot-swappy

@@ -39,7 +39,6 @@
 
 class Streamline : public Object {
 	GDCLASS(Streamline, Object);
-	_THREAD_SAFE_CLASS_
 protected:
 	static void _bind_methods();
 	static Streamline *singleton;
@@ -64,5 +63,5 @@ public:
 	virtual ~Streamline();
 };
 
-VARIANT_ENUM_CAST(StreamlineParameterType);
-VARIANT_ENUM_CAST(StreamlineCapabilityType);
+VARIANT_ENUM_CAST_EXT(StreamlineParameterType, Streamline::StreamlineParameterType);
+VARIANT_ENUM_CAST_EXT(StreamlineCapabilityType, Streamline::StreamlineCapabilityType);

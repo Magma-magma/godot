@@ -486,9 +486,13 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 	}
 
 	// SMAA causes issues when enabled with temporal upscalers.
-	bool temporal_upscaler_active = scale_mode == RSE::VIEWPORT_SCALING_3D_MODE_DLSS || scale_mode == RSE::VIEWPORT_SCALING_3D_MODE_FSR2 || scale_mode == RSE::VIEWPORT_SCALING_3D_MODE_METALFX_TEMPORAL;
+	const bool temporal_upscaler_active = use_upscaled_texture;
 	bool use_fxaa = rb->get_screen_space_aa() == RSE::VIEWPORT_SCREEN_SPACE_AA_FXAA;
-	bool use_smaa = smaa && rb->get_screen_space_aa() == RSE::VIEWPORT_SCREEN_SPACE_AA_SMAA && !temporal_upscaler_active;
+	bool use_smaa = smaa && rb->get_screen_space_aa() == RSE::VIEWPORT_SCREEN_SPACE_AA_SMAA;
+	if (use_smaa && temporal_upscaler_active) {
+		WARN_PRINT_ONCE("SMAA is disabled while a temporal upscaler is active.");
+		use_smaa = false;
+	}
 	// If doing bilinear or nearest scaling + FXAA / SMAA, the framebuffer must be scaled in a framebuffer copy after AA is applied.
 	bool using_scaling_pass = spatial_upscaler || ((use_fxaa || use_smaa) && (scale_mode == RSE::VIEWPORT_SCALING_3D_MODE_BILINEAR || scale_mode == RSE::VIEWPORT_SCALING_3D_MODE_NEAREST));
 
@@ -766,22 +770,38 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 			tonemap.brightness = environment_get_adjustments_brightness(p_render_data->environment);
 			tonemap.contrast = environment_get_adjustments_contrast(p_render_data->environment);
 			tonemap.saturation = environment_get_adjustments_saturation(p_render_data->environment);
-			if (tonemap.use_bcs) {
+			if (tonemap.use_bcs && can_use_storage) {
 				tonemap.sharpen_strength = environment_get_adjustments_sharpen(p_render_data->environment);
 				tonemap.local_exposure_strength = environment_get_adjustments_local_exposure(p_render_data->environment);
-			}
-			if (environment_get_adjustments_enabled(p_render_data->environment) && environment_get_color_correction(p_render_data->environment).is_valid()) {
-				tonemap.use_color_correction = true;
-				tonemap.use_1d_color_correction = environment_get_use_1d_color_correction(p_render_data->environment);
-				tonemap.color_correction_texture = texture_storage->texture_get_rd_texture(environment_get_color_correction(p_render_data->environment), !tonemap.convert_to_srgb);
 				tonemap.color_correction_intensity = environment_get_color_correction_intensity(p_render_data->environment);
-				RID secondary_cc = environment_get_color_correction_secondary(p_render_data->environment);
-				if (secondary_cc.is_valid()) {
-					tonemap.color_correction_secondary_texture = texture_storage->texture_get_rd_texture(secondary_cc, !tonemap.convert_to_srgb);
-					tonemap.color_correction_blend = environment_get_color_correction_blend(p_render_data->environment);
+			}
+			if (tonemap.use_bcs && tonemap.color_correction_intensity > 0 && environment_get_color_correction(p_render_data->environment).is_valid()) {
+				const bool is_1d = environment_get_use_1d_color_correction(p_render_data->environment);
+				const RD::TextureType expected = is_1d ? RD::TEXTURE_TYPE_2D : RD::TEXTURE_TYPE_3D;
+				const auto get_lut = [&](RID p_lut) {
+					// Forward+ decodes both integer and floating point LUTs in the shader.
+					const RID texture = texture_storage->texture_get_rd_texture(p_lut, !can_use_storage && !tonemap.convert_to_srgb);
+					return texture.is_valid() && RD::get_singleton()->texture_is_valid(texture) && RD::get_singleton()->texture_get_format(texture).texture_type == expected ? texture : RID();
+				};
+				const RID primary = get_lut(environment_get_color_correction(p_render_data->environment));
+				if (primary.is_valid()) {
+					tonemap.use_color_correction = true;
+					tonemap.use_1d_color_correction = is_1d;
+					tonemap.color_correction_texture = primary;
+					tonemap.color_correction_secondary_texture = primary;
+					const RID secondary = environment_get_color_correction_secondary(p_render_data->environment);
+					const float blend = environment_get_color_correction_blend(p_render_data->environment);
+					if (can_use_storage && blend > 0 && secondary.is_valid()) {
+						const RID texture = get_lut(secondary);
+						if (texture.is_valid()) {
+							tonemap.color_correction_secondary_texture = texture;
+							tonemap.color_correction_blend = blend;
+						} else {
+							WARN_PRINT_ONCE("The secondary color correction LUT must match the primary LUT's texture type. Using only the primary LUT.");
+						}
+					}
 				} else {
-					tonemap.color_correction_secondary_texture = tonemap.color_correction_texture;
-					tonemap.color_correction_blend = 0.0f;
+					WARN_PRINT_ONCE("Invalid color correction texture. Skipping color correction.");
 				}
 			}
 		}
@@ -998,23 +1018,10 @@ void RendererSceneRenderRD::_post_process_subpass(RID p_source_texture, RID p_fr
 		tonemap.brightness = environment_get_adjustments_brightness(p_render_data->environment);
 		tonemap.contrast = environment_get_adjustments_contrast(p_render_data->environment);
 		tonemap.saturation = environment_get_adjustments_saturation(p_render_data->environment);
-		if (tonemap.use_bcs) {
-			tonemap.sharpen_strength = environment_get_adjustments_sharpen(p_render_data->environment);
-			tonemap.local_exposure_strength = environment_get_adjustments_local_exposure(p_render_data->environment);
-		}
 		if (environment_get_adjustments_enabled(p_render_data->environment) && environment_get_color_correction(p_render_data->environment).is_valid()) {
 			tonemap.use_color_correction = true;
 			tonemap.use_1d_color_correction = environment_get_use_1d_color_correction(p_render_data->environment);
 			tonemap.color_correction_texture = texture_storage->texture_get_rd_texture(environment_get_color_correction(p_render_data->environment), !tonemap.convert_to_srgb);
-			tonemap.color_correction_intensity = environment_get_color_correction_intensity(p_render_data->environment);
-			RID secondary_cc = environment_get_color_correction_secondary(p_render_data->environment);
-			if (secondary_cc.is_valid()) {
-				tonemap.color_correction_secondary_texture = texture_storage->texture_get_rd_texture(secondary_cc, !tonemap.convert_to_srgb);
-				tonemap.color_correction_blend = environment_get_color_correction_blend(p_render_data->environment);
-			} else {
-				tonemap.color_correction_secondary_texture = tonemap.color_correction_texture;
-				tonemap.color_correction_blend = 0.0f;
-			}
 		}
 	}
 
@@ -1219,6 +1226,9 @@ enum class RenderOptOverride { DEFAULT, ENABLED, DISABLED };
 
 static RenderOptOverride _render_opt_override(const char *p_specific_env) {
 	OS *os = OS::get_singleton();
+	if (!os) {
+		return RenderOptOverride::DEFAULT;
+	}
 	const char *option = os->has_environment(p_specific_env) ? p_specific_env : "HAKUREI_RENDER_OPT_LOSSY";
 	if (!os->has_environment(option)) {
 		return RenderOptOverride::DEFAULT;
@@ -1228,16 +1238,13 @@ static RenderOptOverride _render_opt_override(const char *p_specific_env) {
 }
 
 bool RendererSceneRenderRD::_is_render_opt_enabled(const char *p_specific_env) {
-	return _render_opt_override(p_specific_env) != RenderOptOverride::DISABLED;
+	return _render_opt_override(p_specific_env) == RenderOptOverride::ENABLED;
 }
 
 static RSE::ShadowQuality _cap_shadow_pcf_quality(RSE::ShadowQuality p_quality) {
 	const RenderOptOverride pcf = _render_opt_override("HAKUREI_RENDER_OPT_LIGHT_PCF");
-	if (pcf == RenderOptOverride::DISABLED) {
+	if (pcf != RenderOptOverride::ENABLED) {
 		return p_quality;
-	}
-	if (pcf == RenderOptOverride::ENABLED) {
-		return MIN(p_quality, RSE::SHADOW_QUALITY_SOFT_LOW);
 	}
 	const int tier = RD::get_singleton() ? RD::get_singleton()->get_gpu_hardware_tier() : int(RD::GPU_TIER_HIGH);
 	if (tier <= int(RD::GPU_TIER_LOW)) {

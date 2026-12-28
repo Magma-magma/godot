@@ -32,9 +32,13 @@
 
 #ifdef STREAMLINE_ENABLED
 #include "drivers/streamline/streamline_data.h"
+#include "core/os/mutex.h"
 #include "drivers/streamline/streamline_headers.h"
 class StreamlineContext {
 public:
+	// Serialize SL option changes and evaluation with main-thread Reflex and PCL calls.
+	static inline Mutex mutex;
+	void shutdown(bool p_unload_interposer = false);
 	// Interposer
 	void *interposer = nullptr;
 	PFun_slInit *slInit = nullptr;
@@ -46,7 +50,7 @@ public:
 	PFun_slAllocateResources *slAllocateResources = nullptr;
 	PFun_slFreeResources *slFreeResources = nullptr;
 	PFun_slEvaluateFeature *slEvaluateFeature = nullptr;
-	PFun_slSetTag *slSetTag = nullptr;
+	PFun_slSetTagForFrame *slSetTagForFrame = nullptr;
 	PFun_slSetConstants *slSetConstants = nullptr;
 	PFun_slSetFeatureLoaded *slSetFeatureLoaded = nullptr;
 	PFun_slSetD3DDevice *slSetD3DDevice = nullptr;
@@ -78,10 +82,10 @@ public:
 	// DLSS only accepts render sizes within the ranges its quality modes report, and those ranges
 	// have gaps between them, so a size derived from an arbitrary resolution scale often matches no
 	// mode at all and makes DLSS drop upscaling entirely. Rounds r_render_* down to the exact size
-	// of the nearest mode that is not larger than requested, and returns true if it changed them.
+	// of the nearest mode that is not larger than requested. Returns an error if none fits.
 	// Sizes a mode already accepts are left untouched. Queries the Super Resolution table, matching
 	// DLSSEffect::create_context.
-	bool dlss_clamp_render_size(int p_target_width, int p_target_height, int &r_render_width, int &r_render_height);
+	Error dlss_clamp_render_size(int p_target_width, int p_target_height, int &r_render_width, int &r_render_height);
 
 	// DLSS Ray Reconstruction (DLSS-D / DLSS-RR)
 	PFun_slDLSSDGetOptimalSettings *slDLSSDGetOptimalSettings = nullptr;
@@ -132,6 +136,7 @@ public:
 
 	sl::FrameToken *last_token = nullptr; // Main thread only.
 	sl::FrameToken *render_token = nullptr; // Token of the draw being rendered; render thread only.
+	bool render_marker_active = false;
 	bool is_game = false;
 
 	sl::ViewportHandle dlssg_viewport;

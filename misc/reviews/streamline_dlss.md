@@ -7,7 +7,18 @@ Code review of the two latest commits on `world-infra-4.8-stable`, 2026-12-26:
 
 The findings below describe the original source at `d21f84087f`. The initial review excluded vendored files.
 
-## Implementation on this branch
+## Follow-up to the fork review at ea17951a5d
+
+The Windows Vulkan loader verifies the primary signature against the open file and checks
+the verified signer's public key against the NVIDIA key from Streamline 2.14.16.
+The SDK's secondary signature chains to a private root. The loader does not use
+nested attributes to identify the publisher. The renderer uses frame-based resource
+tags and the render thread's captured token. Driver callbacks declare their stages,
+and fallback dispatches declare both reads and writes. Motion decoding and Streamline
+use different depth conventions. Stereo and frame generation still need hardware
+validation with a signed runtime.
+
+## Earlier implementation notes
 
 - **1–3, 5 and 10.** Forward+ queues a separate context per view. The graph tracks the output write. A failed
   evaluation dispatches a bilinear copy on the same command buffer and resets history on retry. Screen copies check

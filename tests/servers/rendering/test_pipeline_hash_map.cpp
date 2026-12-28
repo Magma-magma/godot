@@ -44,13 +44,29 @@ struct Key {
 };
 
 struct Compiler {
-	PipelineHashMapRD<Key, Compiler, void (Compiler::*)(Key)> pipelines;
+	PipelineHashMapRD<Key, Compiler, RID (Compiler::*)(Key)> pipelines;
 
-	void publish(Key p_key) {
+	RID publish(Key p_key) {
 		// A cached failure still identifies a unique key. No GPU is required.
-		pipelines.add_compiled_pipeline(p_key, RID());
+		return RID();
 	}
 };
+
+TEST_CASE("[PipelineHashMapRD] Deferred failures publish once and can be retried after clear") {
+	Mutex mutex;
+	uint32_t submissions[RSE::PIPELINE_SOURCE_MAX] = {};
+	Compiler compiler;
+	auto &pipelines = compiler.pipelines;
+	pipelines.set_compilations(submissions, &mutex);
+	pipelines.set_creation_object_and_function(&compiler, &Compiler::publish);
+	for (uint32_t attempt = 1; attempt <= 2; attempt++) {
+		CHECK(pipelines.get_pipeline({ 1 }, true, RSE::PIPELINE_SOURCE_DRAW, true).is_null());
+		pipelines.wait_for_pipeline({ 1 });
+		CHECK(pipelines.get_pipeline({ 1 }, true, RSE::PIPELINE_SOURCE_DRAW).is_null());
+		CHECK(submissions[RSE::PIPELINE_SOURCE_DRAW] == attempt);
+		pipelines.clear_pipelines();
+	}
+}
 
 TEST_CASE("[PipelineHashMapRD] Distinct keys sharing a hash stay independent during compilation and after publication") {
 	Mutex mutex;

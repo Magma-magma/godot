@@ -364,7 +364,16 @@ String FileAccess::get_sha256(const String &p_file) {
 	}
 	BCRYPT_HASH_HANDLE hash = nullptr;
 	if (!BCRYPT_SUCCESS(BCryptCreateHash(BCRYPT_SHA256_ALG_HANDLE, &hash, nullptr, 0, nullptr, 0, 0))) {
-		return String();
+		// Older providers do not recognize the Windows 10 pseudo-handle.
+		BCRYPT_ALG_HANDLE provider = nullptr;
+		if (!BCRYPT_SUCCESS(BCryptOpenAlgorithmProvider(&provider, BCRYPT_SHA256_ALGORITHM, nullptr, 0))) {
+			return String();
+		}
+		const NTSTATUS status = BCryptCreateHash(provider, &hash, nullptr, 0, nullptr, 0, 0);
+		BCryptCloseAlgorithmProvider(provider, 0);
+		if (!BCRYPT_SUCCESS(status)) {
+			return String();
+		}
 	}
 
 	uint8_t buffer[32768];

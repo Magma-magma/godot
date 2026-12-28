@@ -38,6 +38,32 @@
 				Once finished with your RID, you will want to free the RID using the RenderingDevice's [method free_rid] method.
 			</description>
 		</method>
+		<method name="async_compute_begin">
+			<return type="bool" />
+			<param index="0" name="read_textures" type="RID[]" default="[]" />
+			<param index="1" name="write_textures" type="RID[]" default="[]" />
+			<description>
+				Prepares shared textures on the graphics queue and starts recording on the dedicated compute queue. Call from the render thread with no active list. If this returns [code]false[/code], record on the regular queue instead. Close a successful scope with [method async_compute_end].
+			</description>
+		</method>
+		<method name="async_compute_end">
+			<return type="void" />
+			<description>
+				Submits the asynchronous compute work and resumes graphics recording. Call [method async_compute_wait_on_graphics] before consuming its results.
+			</description>
+		</method>
+		<method name="async_compute_is_supported" qualifiers="const">
+			<return type="bool" />
+			<description>
+				Returns whether the main rendering device has a dedicated compute queue. Currently supported on Vulkan.
+			</description>
+		</method>
+		<method name="async_compute_wait_on_graphics">
+			<return type="void" />
+			<description>
+				Makes subsequent graphics queue commands wait for the pending asynchronous submission. Does nothing if no submission is pending.
+			</description>
+		</method>
 		<method name="buffer_clear">
 			<return type="int" enum="Error" />
 			<param index="0" name="buffer" type="RID" />
@@ -85,6 +111,7 @@
 			<param index="3" name="size_bytes" type="int" default="0" />
 			<description>
 				Asynchronous version of [method buffer_get_data]. RenderingDevice will call [param callback] in a certain amount of frames with the data the buffer had at the time of the request.
+				A [param size_bytes] of zero requests the remaining bytes starting at [param offset_bytes].
 				[b]Note:[/b] At the moment, the delay corresponds to the amount of frames specified by [member ProjectSettings.rendering/rendering_device/vsync/frame_queue_size].
 				[b]Note:[/b] Downloading large buffers can have a prohibitive cost for real-time even when using the asynchronous method due to hardware bandwidth limitations. When dealing with large resources, you can adjust settings such as [member ProjectSettings.rendering/rendering_device/staging_buffer/block_size_kb] to improve the transfer speed at the cost of extra memory.
 				[codeblock]
@@ -587,6 +614,12 @@
 				This is only used by Vulkan in debug builds and can return 0 when this information is not tracked or unknown.
 			</description>
 		</method>
+		<method name="get_device_local_memory_bytes" qualifiers="const">
+			<return type="int" />
+			<description>
+				Returns the device-local memory size reported by the driver in bytes.
+			</description>
+		</method>
 		<method name="get_device_name" qualifiers="const">
 			<return type="String" />
 			<description>
@@ -668,6 +701,24 @@
 			<description>
 				Returns how much bytes the GPU driver is using for internal driver structures.
 				This is only used by Vulkan in debug builds and can return 0 when this information is not tracked or unknown.
+			</description>
+		</method>
+		<method name="get_device_type" qualifiers="const">
+			<return type="int" enum="RenderingDevice.DeviceType" />
+			<description>
+				Returns the type of the selected graphics device.
+			</description>
+		</method>
+		<method name="get_gpu_hardware_tier">
+			<return type="int" />
+			<description>
+				Returns a [enum GpuHardwareTier] estimate based on the device type, local memory and ray tracing support.
+			</description>
+		</method>
+		<method name="get_gpu_hardware_tier_name">
+			<return type="String" />
+			<description>
+				Returns the name of the tier reported by [method get_gpu_hardware_tier].
 			</description>
 		</method>
 		<method name="get_frame_delay" qualifiers="const">
@@ -1449,6 +1500,24 @@
 		<constant name="DRIVER_RESOURCE_RENDER_PIPELINE" value="12" enum="DriverResource">
 			- Vulkan: [code]VkPipeline[/code].
 			- Metal: [code]MTLRenderPipelineState[/code].
+		</constant>
+		<constant name="GPU_TIER_LOW" value="0" enum="GpuHardwareTier">
+			Low hardware tier.
+		</constant>
+		<constant name="GPU_TIER_MEDIUM" value="1" enum="GpuHardwareTier">
+			Medium hardware tier.
+		</constant>
+		<constant name="GPU_TIER_HIGH" value="2" enum="GpuHardwareTier">
+			High hardware tier.
+		</constant>
+		<constant name="GPU_TIER_ULTRA" value="3" enum="GpuHardwareTier">
+			Highest hardware tier.
+		</constant>
+		<constant name="DRIVER_RESOURCE_TEXTURE_DEVICE_MEMORY" value="13" enum="DriverResource">
+			Native memory handle of the texture's backing allocation, including for shared views.
+		</constant>
+		<constant name="DRIVER_RESOURCE_TEXTURE_USAGE_FLAGS" value="14" enum="DriverResource">
+			Native usage flags of the texture.
 		</constant>
 		<constant name="DRIVER_RESOURCE_VULKAN_DEVICE" value="0" enum="DriverResource" deprecated="Use [constant DRIVER_RESOURCE_LOGICAL_DEVICE] instead.">
 		</constant>

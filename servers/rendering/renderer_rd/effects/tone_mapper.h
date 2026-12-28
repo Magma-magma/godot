@@ -125,6 +125,8 @@ private:
 		float grading_params[4]; //  16 - 128 (x=lut_intensity, y=lut_blend, z=sharpen, w=local_exposure)
 	};
 
+	static_assert(sizeof(TonemapPushConstant) <= 128);
+
 	struct TonemapPushConstantMobile {
 		float bcs[3]; // 12 - 12
 		float luminance_multiplier; //  4 - 16

@@ -34,6 +34,9 @@
 #include "servers/rendering/rendering_server.h" // IWYU pragma: keep // Needed to bind RSE enums.
 
 void RenderSceneBuffersConfiguration::_bind_methods() {
+	ClassDB::bind_method(D_METHOD("get_use_frame_generation"), &RenderSceneBuffersConfiguration::get_use_frame_generation);
+	ClassDB::bind_method(D_METHOD("set_use_frame_generation", "enabled"), &RenderSceneBuffersConfiguration::set_use_frame_generation);
+	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "use_frame_generation"), "set_use_frame_generation", "get_use_frame_generation");
 	ClassDB::bind_method(D_METHOD("get_render_target"), &RenderSceneBuffersConfiguration::get_render_target);
 	ClassDB::bind_method(D_METHOD("set_render_target", "render_target"), &RenderSceneBuffersConfiguration::set_render_target);
 	ADD_PROPERTY(PropertyInfo(Variant::RID, "render_target"), "set_render_target", "get_render_target");

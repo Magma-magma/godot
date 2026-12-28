@@ -34,9 +34,34 @@ TEST_FORCE_LINK(test_file_access)
 
 #include "core/io/dir_access.h"
 #include "core/io/file_access.h"
+#include "core/object/worker_thread_pool.h"
 #include "tests/test_utils.h"
 
 namespace TestFileAccess {
+
+TEST_CASE("[FileAccess] Batch SHA-256 preserves ordering and completes inside a worker") {
+	const String path = TestUtils::get_data_path("testdata.csv");
+	const String expected = FileAccess::get_sha256(path);
+	REQUIRE(expected.length() == 64);
+	struct Batch {
+		Vector<String> paths;
+		Vector<String> result;
+	} batch{ { path, path + ".missing", path }, {} };
+	CHECK(FileAccess::get_sha256_batch({}).is_empty());
+	const Vector<String> direct = FileAccess::get_sha256_batch(batch.paths);
+	REQUIRE(direct.size() == 3);
+	CHECK(direct[0] == expected);
+	CHECK(direct[1].is_empty());
+	CHECK(direct[2] == expected);
+	auto hash_batch = [](void *p_data) {
+		Batch &job = *static_cast<Batch *>(p_data);
+		job.result = FileAccess::get_sha256_batch(job.paths);
+	};
+	WorkerThreadPool *pool = WorkerThreadPool::get_singleton();
+	const auto task = pool->add_native_task(hash_batch, &batch, true);
+	pool->wait_for_task_completion(task);
+	CHECK(batch.result == direct);
+}
 
 TEST_CASE("[FileAccess] CSV read") {
 	Ref<FileAccess> f = FileAccess::open(TestUtils::get_data_path("testdata.csv"), FileAccess::READ);

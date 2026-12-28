@@ -1071,9 +1071,13 @@ float Environment::get_adjustment_saturation() const {
 }
 
 void Environment::set_adjustment_color_correction(Ref<Texture> p_color_correction) {
+	Ref<GradientTexture1D> previous = adjustment_color_correction;
+	if (previous.is_valid() && previous != adjustment_color_correction_secondary) {
+		previous->disconnect_changed(callable_mp(this, &Environment::_update_adjustment));
+	}
 	adjustment_color_correction = p_color_correction;
 	Ref<GradientTexture1D> grad_tex = p_color_correction;
-	if (grad_tex.is_valid()) {
+	if (grad_tex.is_valid() && grad_tex != adjustment_color_correction_secondary) {
 		grad_tex->connect_changed(callable_mp(this, &Environment::_update_adjustment));
 	}
 	Ref<Texture2D> adjustment_texture_2d = adjustment_color_correction;
@@ -1099,7 +1103,15 @@ float Environment::get_adjustment_color_correction_intensity() const {
 }
 
 void Environment::set_adjustment_color_correction_secondary(Ref<Texture> p_color_correction) {
+	Ref<GradientTexture1D> previous = adjustment_color_correction_secondary;
+	if (previous.is_valid() && previous != adjustment_color_correction) {
+		previous->disconnect_changed(callable_mp(this, &Environment::_update_adjustment));
+	}
 	adjustment_color_correction_secondary = p_color_correction;
+	Ref<GradientTexture1D> gradient = p_color_correction;
+	if (gradient.is_valid() && gradient != adjustment_color_correction) {
+		gradient->connect_changed(callable_mp(this, &Environment::_update_adjustment));
+	}
 	_update_adjustment();
 }
 
@@ -1239,6 +1251,10 @@ void Environment::_validate_property(PropertyInfo &p_property) const {
 	}
 
 	if (OS::get_singleton()->get_current_rendering_method() != "forward_plus") {
+		if (p_property.name.begins_with("adjustment_color_correction_") || p_property.name == "adjustment_local_exposure" || p_property.name == "adjustment_sharpen") {
+			p_property.usage = PROPERTY_USAGE_NO_EDITOR;
+			return;
+		}
 		// Hide SSAO properties that only work in Forward+.
 		if (p_property.name.begins_with("ssao_")) {
 			if ((p_property.name != "ssao_enabled") && (p_property.name != "ssao_radius") && (p_property.name != "ssao_intensity")) {

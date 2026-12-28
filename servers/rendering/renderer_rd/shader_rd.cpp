@@ -1056,7 +1056,8 @@ void ShaderRD::_initialize_cache() {
 		stages.append(Engine::get_singleton()->is_generate_spirv_debug_info_enabled() ? "1" : "0");
 		for (int i = 0; i < STAGE_TYPE_MAX; i++) {
 			for (const StageTemplate::Chunk &chunk : stage_templates[i].chunks) {
-				stages.append(itos(i) + ":" + itos(chunk.type) + ":" + itos(chunk.text.length()) + ":");
+				const int length = chunk.type == StageTemplate::Chunk::TYPE_CODE ? String(chunk.code).length() : chunk.text.length();
+				stages.append(itos(i) + ":" + itos(chunk.type) + ":" + itos(length) + ":");
 				if (chunk.type == StageTemplate::Chunk::TYPE_CODE) {
 					stages.append(String(chunk.code));
 				} else if (chunk.type == StageTemplate::Chunk::TYPE_TEXT) {
@@ -1094,19 +1095,21 @@ void ShaderRD::_initialize_cache() {
 			group_sha256[E.key] = ("[base_hash]" + user_base + layout).sha256_text();
 		}
 
-		if (!shader_cache_user_dir.is_empty()) {
+		if (shader_cache_user_dir_valid) {
 			// Validate if it's possible to write to all the directories required by in the user directory.
 			Ref<DirAccess> d = DirAccess::open(shader_cache_user_dir);
 			if (d.is_null()) {
 				shader_cache_user_dir_valid = false;
-				ERR_FAIL_MSG(vformat("Unable to open shader cache directory at %s.", shader_cache_user_dir));
+				ERR_PRINT(vformat("Unable to open shader cache directory at %s.", shader_cache_user_dir));
+				continue;
 			}
 
 			if (d->change_dir(name) != OK) {
 				Error err = d->make_dir(name);
 				if (err != OK) {
 					shader_cache_user_dir_valid = false;
-					ERR_FAIL_MSG(vformat("Unable to create shader cache directory %s at %s.", name, shader_cache_user_dir));
+					ERR_PRINT(vformat("Unable to create shader cache directory %s at %s.", name, shader_cache_user_dir));
+					continue;
 				}
 
 				d->change_dir(name);
@@ -1116,7 +1119,7 @@ void ShaderRD::_initialize_cache() {
 				Error err = d->make_dir(group_sha256[E.key]);
 				if (err != OK) {
 					shader_cache_user_dir_valid = false;
-					ERR_FAIL_MSG(vformat("Unable to create shader cache directory %s/%s at %s.", name, group_sha256[E.key], shader_cache_user_dir));
+					ERR_PRINT(vformat("Unable to create shader cache directory %s/%s at %s.", name, group_sha256[E.key], shader_cache_user_dir));
 				}
 			}
 		}
