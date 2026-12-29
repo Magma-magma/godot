@@ -692,7 +692,14 @@ void RenderForwardClustered::_render_list_template(RenderingDevice::DrawListID p
 
 			if (!same_variant || !(pipeline_key == prev_pipeline_key)) {
 				RSE::PipelineSource pipeline_source = pipeline_key.ubershader ? RSE::PIPELINE_SOURCE_DRAW : RSE::PIPELINE_SOURCE_SPECIALIZATION;
-				pipeline_rd = shader->pipeline_hash_map.get_pipeline(pipeline_key, pipeline_key.ubershader, pipeline_source, defer_wait);
+				PipelineTraceRD::Draw draw;
+				if (pipeline_key.ubershader && !defer_wait && PipelineTraceRD::active()) {
+					draw.frame = RSG::rasterizer->get_frame_number();
+					draw.mesh = surf->sort.geometry_id;
+					draw.surface = surf->sort.surface_index;
+					draw.material = (uint32_t(surf->sort.material_id_hi) << 24) | uint32_t(surf->sort.material_id_lo);
+				}
+				pipeline_rd = shader->pipeline_hash_map.get_pipeline(pipeline_key, pipeline_key.ubershader, pipeline_source, defer_wait, draw);
 
 				if (pipeline_rd.is_valid()) {
 					if (unlikely(first_pending != p_to_element)) {
@@ -6224,6 +6231,7 @@ void RenderForwardClustered::mesh_generate_pipelines(RID p_mesh, bool p_backgrou
 	Vector<ShaderPipelinePair> pipeline_pairs;
 	for (uint32_t i = 0; i < surface_count; i++) {
 		if (materials[i].is_null()) {
+			PipelineTraceRD::skipped_mesh_surface();
 			continue;
 		}
 
@@ -6231,6 +6239,7 @@ void RenderForwardClustered::mesh_generate_pipelines(RID p_mesh, bool p_backgrou
 		void *mesh_surface_shadow = mesh_surface;
 		SceneShaderForwardClustered::MaterialData *material = static_cast<SceneShaderForwardClustered::MaterialData *>(material_storage->material_get_data(materials[i], RendererRD::MaterialStorage::SHADER_TYPE_3D));
 		if (material == nullptr || !material->shader_data->is_valid()) {
+			PipelineTraceRD::skipped_mesh_surface();
 			continue;
 		}
 
@@ -6265,7 +6274,13 @@ void RenderForwardClustered::mesh_generate_pipelines(RID p_mesh, bool p_backgrou
 		surface.uses_depth = surface.uses_opaque || (surface.uses_transparent && material->shader_data->uses_depth_in_alpha_pass());
 		surface.can_use_lightmap = mesh_storage->mesh_surface_get_format(mesh_surface) & RSE::ARRAY_FORMAT_TEX_UV2;
 		_precompile_surface_shaders(surface.shader, surface.shader_shadow, surface.uses_depth);
-		_mesh_compile_pipelines_for_surface(surface, global_pipeline_data_required, RSE::PIPELINE_SOURCE_MESH, &pipeline_pairs);
+		if (PipelineTraceRD::active()) {
+			PipelineTraceRD::origin = { 0, p_mesh.get_local_index(), i, materials[i].get_local_index() };
+		}
+		_mesh_compile_pipelines_for_surface(surface, global_pipeline_data_required, RSE::PIPELINE_SOURCE_MESH, p_background_compilation ? nullptr : &pipeline_pairs);
+		if (PipelineTraceRD::active()) {
+			PipelineTraceRD::origin = {};
+		}
 	}
 
 	// Wait for all the pipelines that were compiled. This will force the loader to wait on all ubershader pipelines to be ready.

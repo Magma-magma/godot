@@ -29,6 +29,7 @@
 /**************************************************************************/
 
 #include "renderer_compositor_rd.h"
+#include "pipeline_trace_rd.h"
 
 #include "core/config/engine.h"
 #include "core/config/project_settings.h"
@@ -323,6 +324,7 @@ void RendererCompositorRD::set_boot_image_with_stretch(const Ref<Image> &p_image
 RendererCompositorRD *RendererCompositorRD::singleton = nullptr;
 
 RendererCompositorRD::RendererCompositorRD() {
+	PipelineTraceRD::initialize();
 	uniform_set_cache = memnew(UniformSetCacheRD);
 	framebuffer_cache = memnew(FramebufferCacheRD);
 
@@ -405,6 +407,7 @@ RendererCompositorRD::RendererCompositorRD() {
 }
 
 RendererCompositorRD::~RendererCompositorRD() {
+	PipelineTraceRD::finish();
 	singleton = nullptr;
 	memdelete(uniform_set_cache);
 	memdelete(framebuffer_cache);
