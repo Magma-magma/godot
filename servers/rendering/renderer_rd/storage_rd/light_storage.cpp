@@ -47,6 +47,7 @@ LightStorage *LightStorage::get_singleton() {
 
 LightStorage::LightStorage() {
 	singleton = this;
+	prioritize_local_shadows = GLOBAL_GET("rendering/lights_and_shadows/positional_shadow/prioritize_nearby_lights");
 
 	TextureStorage *texture_storage = TextureStorage::get_singleton();
 
@@ -2469,6 +2470,10 @@ void LightStorage::shadow_atlas_set_size(RID p_atlas, int p_size, bool p_16_bits
 	shadow_atlas->shadow_owners.clear();
 
 	shadow_atlas->size = p_size;
+	shadow_atlas->ranked = false;
+	for (RID &preferred : shadow_atlas->preferred) {
+		preferred = RID();
+	}
 	shadow_atlas->use_16_bits = p_16_bits;
 }
 
@@ -2504,6 +2509,10 @@ void LightStorage::shadow_atlas_set_quadrant_subdivision(RID p_atlas, int p_quad
 	shadow_atlas->quadrants[p_quadrant].shadows.clear();
 	shadow_atlas->quadrants[p_quadrant].shadows.resize(subdiv * subdiv);
 	shadow_atlas->quadrants[p_quadrant].subdivision = subdiv;
+	shadow_atlas->ranked = false;
+	for (RID &preferred : shadow_atlas->preferred) {
+		preferred = RID();
+	}
 
 	//cache the smallest subdiv (for faster allocation in light update)
 
@@ -2661,6 +2670,142 @@ bool LightStorage::_shadow_atlas_find_omni_shadows(ShadowAtlas *shadow_atlas, in
 	return false;
 }
 
+void LightStorage::shadow_atlas_prioritize(RID p_atlas, const PagedArray<RID> &p_lights, const Transform3D &p_camera, const Projection &p_projection) {
+	if (!prioritize_local_shadows) {
+		return;
+	}
+	ShadowAtlas *atlas = shadow_atlas_owner.get_or_null(p_atlas);
+	ERR_FAIL_NULL(atlas);
+	atlas->ranked = p_lights.size() > 0 && atlas->size == 4096 && atlas->quadrants[0].subdivision == 2 &&
+			atlas->quadrants[1].subdivision == 4 && atlas->quadrants[2].subdivision == 4 && atlas->quadrants[3].subdivision == 4;
+	if (!atlas->ranked) {
+		return;
+	}
+
+	// Sample the near field without reading back depth. Each layer covers the same
+	// portion of the viewport at a different distance from the camera.
+	struct Probe {
+		Vector3 position;
+		float weight;
+	};
+	Probe probes[27];
+	const Vector2 half = p_projection.get_viewport_half_extents();
+	const bool orthogonal = p_projection.is_orthogonal();
+	const real_t near_plane = p_projection.get_z_near();
+	int probe_count = 0;
+	for (int z = 1; z <= 4; z *= 2) {
+		const real_t scale = orthogonal ? 1 : z / near_plane;
+		for (int x = -1; x <= 1; x++) {
+			for (int y = -1; y <= 1; y++) {
+				const Vector3 local(x * half.x * scale * 0.65, y * half.y * scale * 0.65, -z);
+				probes[probe_count++] = { p_camera.xform(local), float(1 / local.length()) };
+			}
+		}
+	}
+
+	// Each mask describes which of the four tiles a plan may use. Descending
+	// masks ensure a light is considered at most once per plan.
+	struct Plan {
+		float score = 0;
+		int retained = 0;
+		RID slots[4];
+	};
+	Plan best[16];
+	for (uint32_t i = 0; i < p_lights.size(); i++) {
+		const RID id = p_lights[i];
+		if (!light_instance_is_shadow_visible_at_position(id, p_camera.origin)) {
+			continue;
+		}
+		const LightInstance *instance = light_instance_owner.get_or_null(id);
+		const Light *light = light_owner.get_or_null(instance->light);
+		const float range = light->param[RSE::LIGHT_PARAM_RANGE];
+		float energy = Math::abs(light->param[RSE::LIGHT_PARAM_ENERGY]) * light->param[RSE::LIGHT_PARAM_SHADOW_OPACITY] * light->linear_color.get_luminance();
+		if (RendererSceneRenderRD::get_singleton()->is_using_physical_light_units()) {
+			const float solid_angle = light->type == RSE::LIGHT_OMNI ? 4.0f : (light->type == RSE::LIGHT_AREA ? 2.0f : 1.0f);
+			energy *= light->param[RSE::LIGHT_PARAM_INTENSITY] / (Math::PI * solid_angle);
+		}
+		if (range <= 0 || energy <= 0 || light->type == RSE::LIGHT_DIRECTIONAL) {
+			continue;
+		}
+		const bool omni = light->type == RSE::LIGHT_OMNI;
+		const Vector3 axis = -instance->transform.basis.get_column(2).normalized();
+		const float cutoff = light->type == RSE::LIGHT_SPOT ? Math::cos(Math::deg_to_rad(light->param[RSE::LIGHT_PARAM_SPOT_ANGLE])) : 0;
+		const float inv_range_squared = 1.0f / (range * range);
+		float score = 0;
+		for (const Probe &probe : probes) {
+			const Vector3 delta = probe.position - instance->transform.origin;
+			const float d2 = delta.length_squared();
+			const float normalized = d2 * inv_range_squared;
+			if (normalized >= 1 || (!omni && delta.dot(axis) <= cutoff * Math::sqrt(d2))) {
+				continue;
+			}
+			const float fade = 1 - normalized * normalized;
+			const float facing = light->type == RSE::LIGHT_AREA ? delta.dot(axis) / Math::sqrt(d2) : 1.0f;
+			score += probe.weight * facing * fade * fade / (0.25f + d2);
+		}
+		// A visible light can miss all near probes. Keep it eligible for an unused
+		// tile, with a continuous distance contribution across probe boundaries.
+		score += 0.01f / (1.0f + p_camera.origin.distance_squared_to(instance->transform.origin) * inv_range_squared);
+		// Broad sources cast softer edges. Estimate their radius with an equal-area disk.
+		const float radius = light->type == RSE::LIGHT_AREA ? Math::sqrt(MAX(0.0f, float(light->area_size.x * light->area_size.y / Math::PI))) : MAX(0.0f, light->param[RSE::LIGHT_PARAM_SIZE]);
+		score *= energy / (0.20f + radius);
+		const uint32_t *key = atlas->shadow_owners.getptr(id);
+		const bool incumbent = key && ((*key >> QUADRANT_SHIFT) & 3) == 0;
+		if (incumbent) {
+			score *= 1.25f; // Limit switching when lights have similar scores.
+		}
+
+		const int count = omni ? 2 : 1;
+		for (int mask = 15; mask > 0; mask--) {
+			for (int slot = 0; slot < 4; slot += count) {
+				const int tiles = (omni ? 3 : 1) << slot;
+				if ((mask & tiles) != tiles) {
+					continue;
+				}
+				const Plan &base = best[mask ^ tiles];
+				const float total = base.score + score;
+				// Keep an existing tile or pair in place on a tie to avoid a redraw.
+				const int retained = base.retained + (incumbent && int(*key & SHADOW_INDEX_MASK) == slot ? count : 0);
+				Plan &plan = best[mask];
+				if (total > plan.score || (total == plan.score && retained > plan.retained)) {
+					plan = base;
+					plan.score = total;
+					plan.retained = retained;
+					plan.slots[slot] = id;
+					if (omni) {
+						plan.slots[slot + 1] = id;
+					}
+				}
+			}
+		}
+	}
+
+	// Release displaced lights before the normal update loop can reuse their tiles.
+	const uint64_t tick = OS::get_singleton()->get_ticks_msec();
+	for (int i = 0; i < 4; i++) {
+		const auto &tile = atlas->quadrants[0].shadows[i];
+		if (tile.owner.is_valid() && tile.owner != best[15].slots[i] && tick - tile.alloc_tick <= shadow_atlas_realloc_tolerance_msec) {
+			// Keep the previous plan intact, including both halves of omni lights.
+			return;
+		}
+	}
+	for (int i = 0; i < 4; i++) {
+		const RID selected = best[15].slots[i];
+		atlas->preferred[i] = selected;
+		if (selected.is_valid() && atlas->quadrants[0].shadows[i].owner != selected) {
+			_shadow_atlas_invalidate_shadow(&atlas->quadrants[0].shadows.write[i], p_atlas, atlas, 0, i);
+			// Free the promoted light's old tiles now so a demoted light can
+			// claim them even when it appears first in the culling result.
+			const uint32_t *key = atlas->shadow_owners.getptr(selected);
+			if (key) {
+				const uint32_t quadrant = (*key >> QUADRANT_SHIFT) & 3;
+				const uint32_t index = *key & SHADOW_INDEX_MASK;
+				_shadow_atlas_invalidate_shadow(&atlas->quadrants[quadrant].shadows.write[index], p_atlas, atlas, quadrant, index);
+			}
+		}
+	}
+}
+
 bool LightStorage::shadow_atlas_update_light(RID p_atlas, RID p_light_instance, float p_coverage, uint64_t p_light_version) {
 	ShadowAtlas *shadow_atlas = shadow_atlas_owner.get_or_null(p_atlas);
 	ERR_FAIL_NULL_V(shadow_atlas, false);
@@ -2674,6 +2819,16 @@ bool LightStorage::shadow_atlas_update_light(RID p_atlas, RID p_light_instance, 
 
 	uint32_t quad_size = shadow_atlas->size >> 1;
 	int desired_fit = MIN(quad_size / shadow_atlas->smallest_subdiv, Math::next_power_of_2(uint32_t(quad_size * p_coverage)));
+	int preferred_slot = -1;
+	if (shadow_atlas->ranked) {
+		for (int i = 0; i < 4; i++) {
+			if (shadow_atlas->preferred[i] == p_light_instance) {
+				preferred_slot = i;
+				break;
+			}
+		}
+		desired_fit = quad_size / (preferred_slot == -1 ? 4 : 2);
+	}
 
 	int valid_quadrants[4];
 	int valid_quadrant_count = 0;
@@ -2736,7 +2891,11 @@ bool LightStorage::shadow_atlas_update_light(RID p_atlas, RID p_light_instance, 
 	int new_quadrant = -1;
 	int new_shadow = -1;
 
-	if (is_omni) {
+	if (preferred_slot >= 0) {
+		new_quadrant = 0;
+		new_shadow = preferred_slot;
+		found_shadow = true;
+	} else if (is_omni) {
 		found_shadow = _shadow_atlas_find_omni_shadows(shadow_atlas, valid_quadrants, valid_quadrant_count, old_subdivision, tick, new_quadrant, new_shadow);
 	} else {
 		found_shadow = _shadow_atlas_find_shadow(shadow_atlas, valid_quadrants, valid_quadrant_count, old_subdivision, tick, new_quadrant, new_shadow);

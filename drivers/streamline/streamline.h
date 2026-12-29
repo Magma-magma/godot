@@ -39,7 +39,6 @@
 
 class Streamline : public Object {
 	GDCLASS(Streamline, Object);
-	_THREAD_SAFE_CLASS_
 protected:
 	static void _bind_methods();
 	static Streamline *singleton;
@@ -47,6 +46,9 @@ protected:
 public:
 	static Streamline *get_singleton();
 	static void register_singleton();
+#ifdef STREAMLINE_ENABLED
+	static bool handle_latency_message(uint32_t p_message);
+#endif
 
 	void emit_marker(StreamlineMarkerType p_marker);
 	void set_parameter(StreamlineParameterType p_parameter_type, const Variant &p_value);
@@ -61,5 +63,5 @@ public:
 	virtual ~Streamline();
 };
 
-VARIANT_ENUM_CAST(StreamlineParameterType);
-VARIANT_ENUM_CAST(StreamlineCapabilityType);
+VARIANT_ENUM_CAST_EXT(StreamlineParameterType, Streamline::StreamlineParameterType);
+VARIANT_ENUM_CAST_EXT(StreamlineCapabilityType, Streamline::StreamlineCapabilityType);

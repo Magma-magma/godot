@@ -337,7 +337,7 @@ uint16_t SceneShaderForwardClustered::ShaderData::_get_shader_version(PipelineVe
 	}
 }
 
-void SceneShaderForwardClustered::ShaderData::_create_pipeline(PipelineKey p_pipeline_key) {
+RID SceneShaderForwardClustered::ShaderData::_create_pipeline(PipelineKey p_pipeline_key) {
 #if PRINT_PIPELINE_COMPILATION_KEYS
 	print_line(
 			"HASH:", p_pipeline_key.hash(),
@@ -521,12 +521,11 @@ void SceneShaderForwardClustered::ShaderData::_create_pipeline(PipelineKey p_pip
 	// Taking the version mutex here could block the workers needed to compile the next group.
 	const uint16_t variant = _get_shader_version(p_pipeline_key.version, p_pipeline_key.color_pass_flags, p_pipeline_key.ubershader);
 	const RID shader_rid = pipeline_shaders[variant].load(std::memory_order_acquire);
-	ERR_FAIL_COND(shader_rid.is_null());
+	ERR_FAIL_COND_V(shader_rid.is_null(), RID());
 
 	RID pipeline = RD::get_singleton()->render_pipeline_create(shader_rid, p_pipeline_key.framebuffer_format_id, p_pipeline_key.vertex_format_id, primitive_rd, raster_state, multisample_state, depth_stencil_state, blend_state, 0, 0, specialization_constants);
-	ERR_FAIL_COND(pipeline.is_null());
-
-	pipeline_hash_map.add_compiled_pipeline(p_pipeline_key, pipeline);
+	ERR_FAIL_COND_V(pipeline.is_null(), RID());
+	return pipeline;
 }
 
 RD::PolygonCullMode SceneShaderForwardClustered::ShaderData::get_cull_mode_from_cull_variant(CullVariant p_cull_variant) {

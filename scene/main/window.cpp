@@ -841,6 +841,10 @@ void Window::_clear_window() {
 
 	_update_from_window();
 
+	// Finish any queued draws before the display server frees the window's swapchain.
+	if (!RS::get_singleton()->is_on_render_thread()) {
+		RS::get_singleton()->sync();
+	}
 	DisplayServer::get_singleton()->delete_sub_window(window_id);
 	window_id = DisplayServerEnums::INVALID_WINDOW_ID;
 

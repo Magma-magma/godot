@@ -2494,7 +2494,7 @@ void RenderForwardMobile::_render_list_template(RenderingDevice::DrawListID p_dr
 	SceneShaderForwardMobile::ShaderData *shader = nullptr;
 	SceneShaderForwardMobile::ShaderData *prev_shader = nullptr;
 	SceneShaderForwardMobile::ShaderData::PipelineKey pipeline_key;
-	SceneShaderForwardMobile::ShaderData::PipelineKey prev_pipeline_key;
+	SceneShaderForwardMobile::ShaderData::PipelineKey prev_pipeline_key = {};
 
 	bool shadow_pass = (p_pass_mode == PASS_MODE_SHADOW) || (p_pass_mode == PASS_MODE_SHADOW_DP);
 

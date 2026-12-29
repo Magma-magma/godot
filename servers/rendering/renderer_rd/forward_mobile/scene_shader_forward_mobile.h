@@ -235,8 +235,8 @@ public:
 			}
 		};
 
-		void _create_pipeline(PipelineKey p_pipeline_key);
-		PipelineHashMapRD<PipelineKey, ShaderData, void (ShaderData::*)(PipelineKey)> pipeline_hash_map;
+		RID _create_pipeline(PipelineKey p_pipeline_key);
+		PipelineHashMapRD<PipelineKey, ShaderData, RID (ShaderData::*)(PipelineKey)> pipeline_hash_map;
 
 		RID version;
 

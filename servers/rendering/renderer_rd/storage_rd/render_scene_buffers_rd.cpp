@@ -79,6 +79,7 @@ void RenderSceneBuffersRD::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_texture_samples"), &RenderSceneBuffersRD::get_texture_samples);
 	ClassDB::bind_method(D_METHOD("get_screen_space_aa"), &RenderSceneBuffersRD::get_screen_space_aa);
 	ClassDB::bind_method(D_METHOD("get_use_taa"), &RenderSceneBuffersRD::get_use_taa);
+	ClassDB::bind_method(D_METHOD("get_frame_generation"), &RenderSceneBuffersRD::get_frame_generation);
 	ClassDB::bind_method(D_METHOD("get_use_debanding"), &RenderSceneBuffersRD::get_use_debanding);
 }
 
@@ -165,6 +166,7 @@ void RenderSceneBuffersRD::configure(const RenderSceneBuffersConfiguration *p_co
 	view_count = p_config->get_view_count();
 
 	scaling_3d_mode = p_config->get_scaling_3d_mode();
+	upscaler_ready = false;
 	msaa_3d = get_nearest_supported_msaa_3d(p_config->get_msaa_3d(), can_be_storage);
 	screen_space_aa = p_config->get_screen_space_aa();
 
@@ -223,6 +225,7 @@ void RenderSceneBuffersRD::configure_for_reflections(const Size2i p_reflection_s
 	internal_size = p_reflection_size;
 	render_target = RID();
 	scaling_3d_mode = RSE::VIEWPORT_SCALING_3D_MODE_OFF;
+	upscaler_ready = false;
 	fsr_sharpness = 0.0;
 	msaa_3d = RSE::VIEWPORT_MSAA_DISABLED;
 	screen_space_aa = RSE::VIEWPORT_SCREEN_SPACE_AA_DISABLED;
@@ -396,6 +399,9 @@ RID RenderSceneBuffersRD::get_texture(const StringName &p_context, const StringN
 }
 
 void RenderSceneBuffersRD::swap_textures(const StringName &p_context, const StringName &p_first, const StringName &p_second) {
+	if (p_first == p_second) {
+		return;
+	}
 	NamedTexture *first = named_textures.getptr(NTKey(p_context, p_first));
 	NamedTexture *second = named_textures.getptr(NTKey(p_context, p_second));
 	ERR_FAIL_NULL(first);
@@ -503,15 +509,17 @@ void RenderSceneBuffersRD::clear_context(const StringName &p_context) {
 
 // Allocate shared buffers
 void RenderSceneBuffersRD::allocate_blur_textures() {
+	const Size2i blur_size = upscaler_ready && RSE::scaling_3d_mode_type(scaling_3d_mode) == RSE::VIEWPORT_SCALING_3D_TYPE_TEMPORAL ? target_size : internal_size;
 	if (has_texture(RB_SCOPE_BUFFERS, RB_TEX_BLUR_0)) {
-		// already allocated...
-		return;
-	}
-
-	Size2i blur_size = internal_size;
-	if (RSE::scaling_3d_mode_type(scaling_3d_mode) == RSE::VIEWPORT_SCALING_3D_TYPE_TEMPORAL) {
-		// The blur texture should be as big as the target size when using an upscaler.
-		blur_size = target_size;
+		if (get_texture_slice_size(RB_SCOPE_BUFFERS, RB_TEX_BLUR_0, 0) == blur_size) {
+			return;
+		}
+		// DLSS can switch between internal and target resolution without a viewport resize.
+		for (const StringName &name : { RB_TEX_BLUR_0, RB_TEX_BLUR_1 }) {
+			const NTKey key(RB_SCOPE_BUFFERS, name);
+			free_named_texture(named_textures[key]);
+			named_textures.erase(key);
+		}
 	}
 
 	uint32_t mipmaps_required = Image::get_image_required_mipmaps(blur_size.x, blur_size.y, Image::FORMAT_RGBAH);

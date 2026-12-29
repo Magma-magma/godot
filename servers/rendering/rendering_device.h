@@ -359,6 +359,9 @@ public:
 	};
 
 	Error driver_callback_add(RDD::DriverCallback p_callback, void *p_userdata, VectorView<CallbackResource> p_resources);
+	void driver_callback_on_frame_complete(const Callable &p_callback);
+	// Record a dispatch inside a driver callback. The callback declares its resource usages to the graph.
+	void driver_callback_dispatch(RDD::CommandBufferID p_command_buffer, RID p_pipeline, RID p_uniform_set, uint32_t p_x_groups, uint32_t p_y_groups);
 
 	/*****************/
 	/**** TEXTURE ****/
@@ -516,6 +519,7 @@ public:
 	bool texture_is_shared(RID p_texture);
 	bool texture_is_valid(RID p_texture);
 	TextureFormat texture_get_format(RID p_texture);
+	RDD::TextureSubresourceRange texture_get_subresource_range(RID p_texture);
 	TextureSamples texture_get_nearest_supported_samples(const TextureFormat &p_format);
 	Size2i texture_size(RID p_texture);
 #ifndef DISABLE_DEPRECATED
@@ -1838,6 +1842,7 @@ private:
 			bool bound;
 		};
 		LocalVector<PendingBuffer> buffers_to_dispose_of;
+		LocalVector<Callable> frame_complete_callbacks;
 		LocalVector<PendingTexture> textures_to_dispose_of;
 		LocalVector<RDG::FramebufferCache *> framebuffers_to_dispose_of;
 		LocalVector<RDD::SamplerID> samplers_to_dispose_of;
@@ -2158,6 +2163,7 @@ VARIANT_ENUM_CAST(RenderingDevice::Limit)
 VARIANT_ENUM_CAST(RenderingDevice::MemoryType)
 VARIANT_ENUM_CAST(RenderingDevice::Features)
 VARIANT_ENUM_CAST(RenderingDevice::BreadcrumbMarker)
+VARIANT_ENUM_CAST(RenderingDevice::GpuHardwareTier)
 VARIANT_BITFIELD_CAST(RenderingDevice::DrawFlags);
 
 #ifndef DISABLE_DEPRECATED

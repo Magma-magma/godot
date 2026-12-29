@@ -1071,9 +1071,13 @@ float Environment::get_adjustment_saturation() const {
 }
 
 void Environment::set_adjustment_color_correction(Ref<Texture> p_color_correction) {
+	Ref<GradientTexture1D> previous = adjustment_color_correction;
+	if (previous.is_valid() && previous != adjustment_color_correction_secondary) {
+		previous->disconnect_changed(callable_mp(this, &Environment::_update_adjustment));
+	}
 	adjustment_color_correction = p_color_correction;
 	Ref<GradientTexture1D> grad_tex = p_color_correction;
-	if (grad_tex.is_valid()) {
+	if (grad_tex.is_valid() && grad_tex != adjustment_color_correction_secondary) {
 		grad_tex->connect_changed(callable_mp(this, &Environment::_update_adjustment));
 	}
 	Ref<Texture2D> adjustment_texture_2d = adjustment_color_correction;
@@ -1089,8 +1093,62 @@ Ref<Texture> Environment::get_adjustment_color_correction() const {
 	return adjustment_color_correction;
 }
 
+void Environment::set_adjustment_color_correction_intensity(float p_intensity) {
+	adjustment_color_correction_intensity = CLAMP(p_intensity, 0.0f, 1.0f);
+	_update_adjustment();
+}
+
+float Environment::get_adjustment_color_correction_intensity() const {
+	return adjustment_color_correction_intensity;
+}
+
+void Environment::set_adjustment_color_correction_secondary(Ref<Texture> p_color_correction) {
+	Ref<GradientTexture1D> previous = adjustment_color_correction_secondary;
+	if (previous.is_valid() && previous != adjustment_color_correction) {
+		previous->disconnect_changed(callable_mp(this, &Environment::_update_adjustment));
+	}
+	adjustment_color_correction_secondary = p_color_correction;
+	Ref<GradientTexture1D> gradient = p_color_correction;
+	if (gradient.is_valid() && gradient != adjustment_color_correction) {
+		gradient->connect_changed(callable_mp(this, &Environment::_update_adjustment));
+	}
+	_update_adjustment();
+}
+
+Ref<Texture> Environment::get_adjustment_color_correction_secondary() const {
+	return adjustment_color_correction_secondary;
+}
+
+void Environment::set_adjustment_color_correction_blend(float p_blend) {
+	adjustment_color_correction_blend = CLAMP(p_blend, 0.0f, 1.0f);
+	_update_adjustment();
+}
+
+float Environment::get_adjustment_color_correction_blend() const {
+	return adjustment_color_correction_blend;
+}
+
+void Environment::set_adjustment_sharpen(float p_sharpen) {
+	adjustment_sharpen = CLAMP(p_sharpen, 0.0f, 1.0f);
+	_update_adjustment();
+}
+
+float Environment::get_adjustment_sharpen() const {
+	return adjustment_sharpen;
+}
+
+void Environment::set_adjustment_local_exposure(float p_local_exposure) {
+	adjustment_local_exposure = CLAMP(p_local_exposure, 0.0f, 1.0f);
+	_update_adjustment();
+}
+
+float Environment::get_adjustment_local_exposure() const {
+	return adjustment_local_exposure;
+}
+
 void Environment::_update_adjustment() {
 	RID color_correction = adjustment_color_correction.is_valid() ? adjustment_color_correction->get_rid() : RID();
+	RID color_correction_secondary = adjustment_color_correction_secondary.is_valid() ? adjustment_color_correction_secondary->get_rid() : RID();
 
 	RS::get_singleton()->environment_set_adjustment(
 			environment,
@@ -1100,6 +1158,14 @@ void Environment::_update_adjustment() {
 			adjustment_saturation,
 			use_1d_color_correction,
 			color_correction);
+
+	RS::get_singleton()->environment_set_adjustment_grading(
+			environment,
+			adjustment_color_correction_intensity,
+			color_correction_secondary,
+			adjustment_color_correction_blend,
+			adjustment_sharpen,
+			adjustment_local_exposure);
 }
 
 // Private methods, constructor and destructor
@@ -1185,6 +1251,10 @@ void Environment::_validate_property(PropertyInfo &p_property) const {
 	}
 
 	if (OS::get_singleton()->get_current_rendering_method() != "forward_plus") {
+		if (p_property.name.begins_with("adjustment_color_correction_") || p_property.name == "adjustment_local_exposure" || p_property.name == "adjustment_sharpen") {
+			p_property.usage = PROPERTY_USAGE_NO_EDITOR;
+			return;
+		}
 		// Hide SSAO properties that only work in Forward+.
 		if (p_property.name.begins_with("ssao_")) {
 			if ((p_property.name != "ssao_enabled") && (p_property.name != "ssao_radius") && (p_property.name != "ssao_intensity")) {
@@ -1587,6 +1657,16 @@ void Environment::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_adjustment_saturation"), &Environment::get_adjustment_saturation);
 	ClassDB::bind_method(D_METHOD("set_adjustment_color_correction", "color_correction"), &Environment::set_adjustment_color_correction);
 	ClassDB::bind_method(D_METHOD("get_adjustment_color_correction"), &Environment::get_adjustment_color_correction);
+	ClassDB::bind_method(D_METHOD("set_adjustment_color_correction_intensity", "intensity"), &Environment::set_adjustment_color_correction_intensity);
+	ClassDB::bind_method(D_METHOD("get_adjustment_color_correction_intensity"), &Environment::get_adjustment_color_correction_intensity);
+	ClassDB::bind_method(D_METHOD("set_adjustment_color_correction_secondary", "color_correction"), &Environment::set_adjustment_color_correction_secondary);
+	ClassDB::bind_method(D_METHOD("get_adjustment_color_correction_secondary"), &Environment::get_adjustment_color_correction_secondary);
+	ClassDB::bind_method(D_METHOD("set_adjustment_color_correction_blend", "blend"), &Environment::set_adjustment_color_correction_blend);
+	ClassDB::bind_method(D_METHOD("get_adjustment_color_correction_blend"), &Environment::get_adjustment_color_correction_blend);
+	ClassDB::bind_method(D_METHOD("set_adjustment_sharpen", "sharpen"), &Environment::set_adjustment_sharpen);
+	ClassDB::bind_method(D_METHOD("get_adjustment_sharpen"), &Environment::get_adjustment_sharpen);
+	ClassDB::bind_method(D_METHOD("set_adjustment_local_exposure", "local_exposure"), &Environment::set_adjustment_local_exposure);
+	ClassDB::bind_method(D_METHOD("get_adjustment_local_exposure"), &Environment::get_adjustment_local_exposure);
 
 	ADD_GROUP("Adjustments", "adjustment_");
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "adjustment_enabled", PROPERTY_HINT_GROUP_ENABLE), "set_adjustment_enabled", "is_adjustment_enabled");
@@ -1594,6 +1674,11 @@ void Environment::_bind_methods() {
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "adjustment_contrast", PROPERTY_HINT_RANGE, "0.75,1.25,0.005,or_less,or_greater"), "set_adjustment_contrast", "get_adjustment_contrast");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "adjustment_saturation", PROPERTY_HINT_RANGE, "0.0,2.0,0.01,or_less,or_greater"), "set_adjustment_saturation", "get_adjustment_saturation");
 	ADD_PROPERTY(PropertyInfo(Variant::OBJECT, "adjustment_color_correction", PROPERTY_HINT_RESOURCE_TYPE, "Texture2D,Texture3D"), "set_adjustment_color_correction", "get_adjustment_color_correction");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "adjustment_color_correction_intensity", PROPERTY_HINT_RANGE, "0.0,1.0,0.01"), "set_adjustment_color_correction_intensity", "get_adjustment_color_correction_intensity");
+	ADD_PROPERTY(PropertyInfo(Variant::OBJECT, "adjustment_color_correction_secondary", PROPERTY_HINT_RESOURCE_TYPE, "Texture2D,Texture3D"), "set_adjustment_color_correction_secondary", "get_adjustment_color_correction_secondary");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "adjustment_color_correction_blend", PROPERTY_HINT_RANGE, "0.0,1.0,0.01"), "set_adjustment_color_correction_blend", "get_adjustment_color_correction_blend");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "adjustment_sharpen", PROPERTY_HINT_RANGE, "0.0,1.0,0.01"), "set_adjustment_sharpen", "get_adjustment_sharpen");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "adjustment_local_exposure", PROPERTY_HINT_RANGE, "0.0,1.0,0.01"), "set_adjustment_local_exposure", "get_adjustment_local_exposure");
 
 	// Constants
 

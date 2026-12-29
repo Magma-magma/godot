@@ -2701,13 +2701,8 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 	}
 #endif
 
-	// start streamline now that we know the API.
-	if (Streamline::get_singleton()) {
-		if (rendering_driver == "vulkan") {
-			Streamline::get_singleton()->emit_marker(STREAMLINE_MARKER_INITIALIZE_VULKAN);
-		} else if (rendering_driver == "d3d12") {
-			Streamline::get_singleton()->emit_marker(STREAMLINE_MARKER_INITIALIZE_D3D12);
-		}
+	if (display_driver != NULL_DISPLAY_DRIVER && rendering_method != "dummy" && rendering_driver == "vulkan") {
+		streamline->emit_marker(STREAMLINE_MARKER_INITIALIZE_VULKAN);
 	}
 
 	if (use_custom_res) {
@@ -5248,11 +5243,7 @@ bool Main::iteration() {
 #endif
 
 	if (fixed_fps != -1) {
-		// Streamline still needs the next frame's token, or DLSS never runs and
-		// --fixed-fps (and so --write-movie) draws the 3D view black.
-		if (Streamline::get_singleton()) {
-			Streamline::get_singleton()->emit_marker(STREAMLINE_MARKER_BEFORE_MESSAGE_LOOP);
-		}
+		streamline->emit_marker(STREAMLINE_MARKER_BEFORE_MESSAGE_LOOP);
 		return exit;
 	}
 

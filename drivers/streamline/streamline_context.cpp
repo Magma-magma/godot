@@ -33,6 +33,9 @@
 #ifdef STREAMLINE_ENABLED
 #ifdef _WIN32
 #include <windows.h>
+#include <wincrypt.h>
+#include <wintrust.h>
+#include <softpub.h>
 #endif
 
 #if defined(__clang__)
@@ -63,16 +66,93 @@
 
 #include "core/config/engine.h"
 #include "core/config/project_settings.h"
+#include "core/crypto/crypto_core.h"
+#include "core/os/os.h"
 
 StreamlineContext &StreamlineContext::get() {
 	static StreamlineContext _context;
 	return _context;
 }
 
+#ifdef _WIN32
+static bool verify_streamline_signature(const wchar_t *p_path, HANDLE p_file) {
+	WINTRUST_FILE_INFO file = {};
+	file.cbStruct = sizeof(file);
+	file.pcwszFilePath = p_path;
+	file.hFile = p_file;
+	GUID policy = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+	// The SDK also carries a secondary signature under a private NVIDIA root.
+	// Bind the publisher check to the primary signature verified by Windows.
+	WINTRUST_SIGNATURE_SETTINGS signature = {};
+	signature.cbStruct = sizeof(signature);
+	signature.dwFlags = WSS_VERIFY_SPECIFIC;
+	signature.dwIndex = 0;
+	WINTRUST_DATA trust = {};
+	trust.cbStruct = sizeof(trust);
+	trust.dwUIChoice = WTD_UI_NONE;
+	trust.fdwRevocationChecks = WTD_REVOKE_WHOLECHAIN;
+	trust.dwUnionChoice = WTD_CHOICE_FILE;
+	trust.pFile = &file;
+	trust.dwStateAction = WTD_STATEACTION_VERIFY;
+	trust.pSignatureSettings = &signature;
+	bool valid = false;
+	if (WinVerifyTrust(nullptr, &policy, &trust) == ERROR_SUCCESS && signature.dwVerifiedSigIndex == 0) {
+		CRYPT_PROVIDER_DATA *data = WTHelperProvDataFromStateData(trust.hWVTStateData);
+		CRYPT_PROVIDER_SGNR *signer = data ? WTHelperGetProvSignerFromChain(data, 0, FALSE, 0) : nullptr;
+		CRYPT_PROVIDER_CERT *leaf = signer ? WTHelperGetProvCertFromChain(signer, 0) : nullptr;
+		if (leaf && leaf->pCert && leaf->pCert->pCertInfo) {
+			// SHA-256 of the NVIDIA signing public key in Streamline 2.14.16 bin/x64/sl.interposer.dll.
+			const CRYPT_BIT_BLOB &key = leaf->pCert->pCertInfo->SubjectPublicKeyInfo.PublicKey;
+			uint8_t digest[32];
+			valid = key.pbData && key.cbData && CryptoCore::sha256(key.pbData, key.cbData, digest) == OK &&
+					String::hex_encode_buffer(digest, sizeof(digest)) == "d77de37df4eb62b8ba6ab7cb8bafb9b8209fd755cb26a864dca9f608904c702c";
+		}
+	}
+	trust.dwStateAction = WTD_STATEACTION_CLOSE;
+	WinVerifyTrust(nullptr, &policy, &trust);
+	return valid;
+}
+#endif
+
+void StreamlineContext::shutdown(bool p_unload_interposer) {
+	MutexLock lock(mutex);
+	if (slShutdown) {
+		slShutdown();
+	}
+	// Vulkan dispatch pointers can still refer to the interposer during device teardown.
+	void *module = interposer;
+	*this = StreamlineContext();
+	if (module && p_unload_interposer) {
+		FreeLibrary(static_cast<HMODULE>(module));
+	} else {
+		interposer = module;
+	}
+}
+
 void StreamlineContext::load_functions(bool d3d12) {
 #ifdef _WIN32
-	HMODULE streamline = LoadLibraryA("sl.interposer.dll");
+	const String path = OS::get_singleton()->get_executable_path().get_base_dir().path_join("sl.interposer.dll").replace_char('/', '\\');
+	const Char16String path_utf16 = path.utf16();
+	const wchar_t *filename = reinterpret_cast<const wchar_t *>(path_utf16.get_data());
+	HANDLE file = CreateFileW(filename, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+	if (file == INVALID_HANDLE_VALUE) {
+		const DWORD error = GetLastError();
+		if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) {
+			WARN_PRINT(vformat("Cannot open '%s' (Windows error %d). Disabling Streamline.", path, error));
+		}
+		return;
+	}
+	// Keep the verified file open without write or delete sharing until the loader maps it.
+	if (!verify_streamline_signature(filename, file)) {
+		CloseHandle(file);
+		WARN_PRINT(vformat("Signature verification failed for '%s'. Disabling Streamline.", path));
+		return;
+	}
+	HMODULE streamline = LoadLibraryExW(filename, nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+	const DWORD load_error = streamline == nullptr ? GetLastError() : ERROR_SUCCESS;
+	CloseHandle(file);
 	if (streamline == nullptr) {
+		WARN_PRINT(vformat("LoadLibraryExW failed for '%s' (Windows error %d). Disabling Streamline.", path, load_error));
 		return;
 	}
 #define SL_GETPROC(type, name) (type *)(void *)GetProcAddress(streamline, name)
@@ -87,9 +167,15 @@ void StreamlineContext::load_functions(bool d3d12) {
 	this->slAllocateResources = SL_GETPROC(PFun_slAllocateResources, "slAllocateResources");
 	this->slFreeResources = SL_GETPROC(PFun_slFreeResources, "slFreeResources");
 	this->slEvaluateFeature = SL_GETPROC(PFun_slEvaluateFeature, "slEvaluateFeature");
-	this->slSetTag = SL_GETPROC(PFun_slSetTag, "slSetTag");
+	this->slSetTagForFrame = SL_GETPROC(PFun_slSetTagForFrame, "slSetTagForFrame");
 	this->slSetConstants = SL_GETPROC(PFun_slSetConstants, "slSetConstants");
 #undef SL_GETPROC
+	if (!slInit || !slShutdown || !slGetFeatureFunction || !slIsFeatureSupported) {
+		*this = StreamlineContext();
+		FreeLibrary(streamline);
+		ERR_FAIL_MSG("Streamline is missing required entry points.");
+	}
+	interposer = streamline;
 
 #if STREAMLINE_ENABLED_D3D12
 	if (d3d12) {
@@ -111,6 +197,7 @@ void StreamlineContext::load_functions_post_init() {
 		slGetFeatureFunction(sl::kFeatureReflex, "slReflexGetState", (void *&)this->slReflexGetState);
 		slGetFeatureFunction(sl::kFeaturePCL, "slPCLSetMarker", (void *&)this->slPCLSetMarker);
 		slGetFeatureFunction(sl::kFeaturePCL, "slPCLSetOptions", (void *&)this->slPCLSetOptions);
+		slGetFeatureFunction(sl::kFeaturePCL, "slPCLGetState", (void *&)this->slPCLGetState);
 
 		slGetFeatureFunction(sl::kFeatureDLSS, "slDLSSGetOptimalSettings", (void *&)this->slDLSSGetOptimalSettings);
 		slGetFeatureFunction(sl::kFeatureDLSS, "slDLSSGetState", (void *&)this->slDLSSGetState);
@@ -126,6 +213,16 @@ void StreamlineContext::load_functions_post_init() {
 
 		slGetFeatureFunction(sl::kFeatureNIS, "slNISSetOptions", (void *&)this->slNISSetOptions);
 	}
+	const bool can_evaluate = slSetConstants && slSetTagForFrame && slEvaluateFeature && slGetNewFrameToken && slFreeResources;
+	auto &caps = streamline_capabilities;
+	caps.dlss_available = caps.dlss_available && can_evaluate && slDLSSGetOptimalSettings && slDLSSSetOptions;
+	caps.dlss_rr_available = caps.dlss_rr_available && can_evaluate && slDLSSDGetOptimalSettings && slDLSSDSetOptions;
+	caps.reflex_available = caps.reflex_available && slGetNewFrameToken && slReflexSetOptions && slReflexGetState && slReflexSleep;
+	caps.pcl_available = caps.pcl_available && slGetNewFrameToken && slPCLSetMarker && slPCLGetState && slPCLSetOptions;
+	caps.dlss_g_available = caps.dlss_g_available && caps.reflex_available && caps.pcl_available && slDLSSGSetOptions && slDLSSGGetState && slFreeResources;
+	caps.nis_available = caps.nis_available && can_evaluate && slNISSetOptions;
+	pcl_options_dirty = caps.pcl_available;
+	reflex_options_dirty = caps.reflex_available;
 }
 
 static void _enumerate_support(StreamlineContext *self, sl::AdapterInfo &adapterInfo, StreamlineCapabilities &outSupport) {
@@ -172,9 +269,10 @@ void StreamlineContext::init_device_d3d12(void *d3d12_device) {
 	if (!is_game) \
 		return;
 
-bool StreamlineContext::dlss_clamp_render_size(int p_target_width, int p_target_height, int &r_render_width, int &r_render_height) {
+Error StreamlineContext::dlss_clamp_render_size(int p_target_width, int p_target_height, int &r_render_width, int &r_render_height) {
+	MutexLock lock(mutex);
 	if (slDLSSGetOptimalSettings == nullptr || !streamline_capabilities.dlss_available) {
-		return false;
+		return ERR_UNAVAILABLE;
 	}
 
 	// Ordered from the highest render resolution to the lowest.
@@ -189,12 +287,16 @@ bool StreamlineContext::dlss_clamp_render_size(int p_target_width, int p_target_
 		options.outputWidth = p_target_width;
 		options.outputHeight = p_target_height;
 		options.mode = modes[i];
-		valid[i] = slDLSSGetOptimalSettings(options, settings[i]) == sl::Result::eOk && settings[i].optimalRenderWidth > 0 && settings[i].optimalRenderHeight > 0;
+		const auto &s = settings[i];
+		valid[i] = slDLSSGetOptimalSettings(options, settings[i]) == sl::Result::eOk &&
+				s.renderWidthMin > 0 && s.renderHeightMin > 0 &&
+				s.optimalRenderWidth >= s.renderWidthMin && s.optimalRenderWidth <= MIN(s.renderWidthMax, uint32_t(p_target_width)) &&
+				s.optimalRenderHeight >= s.renderHeightMin && s.optimalRenderHeight <= MIN(s.renderHeightMax, uint32_t(p_target_height));
 
 		if (valid[i] &&
 				r_render_width >= (int)settings[i].renderWidthMin && r_render_width <= (int)settings[i].renderWidthMax &&
 				r_render_height >= (int)settings[i].renderHeightMin && r_render_height <= (int)settings[i].renderHeightMax) {
-			return false; // A mode already accepts this size; leave it alone.
+			return OK;
 		}
 	}
 
@@ -203,7 +305,7 @@ bool StreamlineContext::dlss_clamp_render_size(int p_target_width, int p_target_
 	// lowering the resolution scale never makes the frame more expensive.
 	int chosen = -1;
 	for (int i = 0; i < mode_count; i++) {
-		if (valid[i] && (int)settings[i].optimalRenderWidth <= r_render_width) {
+		if (valid[i] && (int)settings[i].optimalRenderWidth <= r_render_width && (int)settings[i].optimalRenderHeight <= r_render_height) {
 			chosen = i;
 			break;
 		}
@@ -220,38 +322,80 @@ bool StreamlineContext::dlss_clamp_render_size(int p_target_width, int p_target_
 	}
 
 	if (chosen == -1) {
-		return false;
+		return ERR_UNAVAILABLE;
 	}
 
 	r_render_width = (int)settings[chosen].optimalRenderWidth;
 	r_render_height = (int)settings[chosen].optimalRenderHeight;
-	return true;
+	return OK;
+}
+
+void StreamlineContext::dlssg_release(sl::ViewportHandle p_viewport) {
+	if (dlssg_requested_viewport == p_viewport || dlssg_viewport == p_viewport) {
+		dlssg_disable();
+	}
+}
+
+void StreamlineContext::dlssg_update(sl::ViewportHandle p_viewport, bool p_enabled) {
+	if (!is_game || !streamline_capabilities.dlss_g_available || !slDLSSGSetOptions) {
+		return;
+	}
+	if (!p_enabled) {
+		dlssg_release(p_viewport);
+		return;
+	}
+	if (!streamline_capabilities.reflex_available || !streamline_capabilities.pcl_available) {
+		WARN_PRINT_ONCE("DLSS Frame Generation requires Reflex and PCL.");
+		return;
+	}
+	if (uint32_t(dlssg_requested_viewport) != UINT_MAX && dlssg_requested_viewport != p_viewport) {
+		return;
+	}
+	// Reflex starts on the main thread. Keep the requesting viewport until activation or teardown.
+	dlssg_requested_viewport = p_viewport;
+	reflex_set_required_by_dlssg(true);
+	if (dlssg_delay > 0 || !reflex_is_running()) {
+		return;
+	}
+	if (!dlssg_active()) {
+		sl::DLSSGOptions options{};
+		options.mode = sl::DLSSGMode::eOn;
+		options.numFramesToGenerate = 1;
+		sl::Result result = slDLSSGSetOptions(p_viewport, options);
+		if (result != sl::Result::eOk) {
+			dlssg_disable();
+			ERR_FAIL_MSG(result_to_string(result));
+		}
+		dlssg_viewport = p_viewport;
+	}
+	dlssg_report_status(p_viewport);
 }
 
 void StreamlineContext::dlssg_disable() {
 	STREAMLINE_GAME_ONLY; // Disable DLSS-G for editor or project settings.
 
-	dlssg_delay = 10;
-	dlssg_last_status = 0;
-	reflex_set_required_by_dlssg(false);
-
 	if (slDLSSGSetOptions && (uint32_t)dlssg_viewport != UINT_MAX) {
-		WARN_PRINT("Force disabling DLSS-G on viewport: " + itos((unsigned int)StreamlineContext::get().dlssg_viewport));
-
 		sl::DLSSGOptions dlssGOptions{};
 		dlssGOptions.mode = sl::DLSSGMode::eOff;
-		slDLSSGSetOptions(dlssg_viewport, dlssGOptions);
+		sl::Result result = slDLSSGSetOptions(dlssg_viewport, dlssGOptions);
+		if (result != sl::Result::eOk) {
+			ERR_PRINT(result_to_string(result));
+		}
 
 		dlssg_viewport = sl::ViewportHandle(-1);
 	}
+	dlssg_delay = 10;
+	dlssg_last_status = 0;
+	dlssg_requested_viewport = sl::ViewportHandle(-1);
+	reflex_set_required_by_dlssg(false);
 }
 
 void StreamlineContext::reflex_set_options(const sl::ReflexOptions &opts) {
 	STREAMLINE_GAME_ONLY; // Disable reflex for editor or project settings.
 
 	reflex_options = opts;
-	reflex_options_dirty = false;
 	sl::Result result = this->slReflexSetOptions ? this->slReflexSetOptions(opts) : sl::Result::eOk;
+	reflex_options_dirty = result != sl::Result::eOk;
 	ERR_FAIL_COND_MSG(result != sl::Result::eOk, StreamlineContext::result_to_string(result));
 }
 
@@ -342,6 +486,8 @@ void StreamlineContext::pcl_set_options(const sl::PCLOptions &opts) {
 	pcl_options = opts;
 	pcl_options_dirty = false;
 	sl::Result result = this->slPCLSetOptions ? this->slPCLSetOptions(opts) : sl::Result::eOk;
+	sl::PCLState state{};
+	latency_message = result == sl::Result::eOk && slPCLGetState && slPCLGetState(state) == sl::Result::eOk ? state.statsWindowMessage : 0;
 	ERR_FAIL_COND_MSG(result != sl::Result::eOk, StreamlineContext::result_to_string(result));
 }
 
@@ -371,6 +517,7 @@ void StreamlineContext::reflex_get_state(sl::ReflexState &reflexState) {
 }
 
 sl::FrameToken *StreamlineContext::get_new_frame_token() {
+	last_token = nullptr;
 	sl::Result result = this->slGetNewFrameToken ? this->slGetNewFrameToken(last_token, nullptr) : sl::Result::eOk;
 	ERR_FAIL_COND_V_MSG(result != sl::Result::eOk, nullptr, StreamlineContext::result_to_string(result));
 	return last_token;
@@ -485,7 +632,11 @@ void StreamlineContext::initialize(bool d3d12) {
 	if (StreamlineContext::get().is_game) {
 		featuresToLoad.push_back(sl::kFeaturePCL);
 		featuresToLoad.push_back(sl::kFeatureReflex);
-		featuresToLoad.push_back(sl::kFeatureDLSS_G);
+		// DLSS-G intercepts swapchain creation even when frame generation is off.
+		// Native subwindows need independent Vulkan swapchains.
+		if (bool(GLOBAL_GET("display/window/subwindows/embed_subwindows"))) {
+			featuresToLoad.push_back(sl::kFeatureDLSS_G);
+		}
 
 		if (bool(GLOBAL_GET("rendering/streamline/streamline_imgui"))) {
 			featuresToLoad.push_back(sl::kFeatureImGUI);
@@ -499,8 +650,8 @@ void StreamlineContext::initialize(bool d3d12) {
 	pref.numFeaturesToLoad = featuresToLoad.size();
 
 	pref.renderAPI = d3d12 ? sl::RenderAPI::eD3D12 : sl::RenderAPI::eVulkan;
-	pref.applicationId = 0x90d07004;
-	pref.flags = sl::PreferenceFlags::eAllowOTA | sl::PreferenceFlags::eLoadDownloadedPlugins | sl::PreferenceFlags::eDisableCLStateTracking;
+	pref.applicationId = CLAMP(int64_t(GLOBAL_GET("rendering/streamline/application_id")), 0, int64_t(UINT32_MAX));
+	pref.flags = sl::PreferenceFlags::eUseFrameBasedResourceTagging | sl::PreferenceFlags::eDisableCLStateTracking;
 
 	if (bool(GLOBAL_GET("rendering/streamline/streamline_log"))) {
 		pref.logLevel = sl::LogLevel::eVerbose;
@@ -510,7 +661,13 @@ void StreamlineContext::initialize(bool d3d12) {
 		pref.showConsole = false;
 	}
 	sl::Result result = StreamlineContext::get().slInit(pref, sl::kSDKVersion);
-	ERR_FAIL_COND_MSG(result != sl::Result::eOk, StreamlineContext::result_to_string(result));
+	if (result != sl::Result::eOk) {
+#ifdef _WIN32
+		FreeLibrary(static_cast<HMODULE>(StreamlineContext::get().interposer));
+#endif
+		StreamlineContext::get() = StreamlineContext();
+		ERR_FAIL_MSG(StreamlineContext::result_to_string(result));
+	}
 }
 
 #endif

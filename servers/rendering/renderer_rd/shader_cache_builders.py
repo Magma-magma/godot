@@ -10,6 +10,8 @@ def compiler_digest(env):
     root = Path(env.Dir("#").abspath)
     files = [
         "modules/glslang/SCsub",
+        "servers/rendering/renderer_rd/shader_cache_builders.py",
+        "servers/rendering/rendering_device_commons.h",
         "servers/rendering/renderer_rd/shader_rd.cpp",
         "servers/rendering/renderer_rd/shader_rd.h",
         "servers/rendering/rendering_shader_container.cpp",

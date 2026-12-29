@@ -375,6 +375,8 @@ public:
 	// ----- QUEUE FAMILY -----
 
 	virtual CommandQueueFamilyID command_queue_family_get(BitField<CommandQueueFamilyBits> p_cmd_queue_family_bits, RenderingContextDriver::SurfaceID p_surface = 0) override final;
+	virtual CommandQueueFamilyID async_compute_family_get() override final;
+	virtual void configure_resource_sharing(CommandQueueFamilyID p_main, CommandQueueFamilyID p_transfer, CommandQueueFamilyID p_compute) override final;
 
 	// ----- QUEUE -----
 private:
