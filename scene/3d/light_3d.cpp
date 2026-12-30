@@ -354,9 +354,6 @@ void Light3D::_validate_property(PropertyInfo &p_property) const {
 		p_property.usage = PROPERTY_USAGE_NONE;
 	} else if (get_light_type() == RSE::LIGHT_AREA && p_property.name == "light_projector") {
 		p_property.usage = PROPERTY_USAGE_NONE;
-	} else if (get_light_type() != RSE::LIGHT_DIRECTIONAL && (p_property.name == "shadow_contact_shadows_allow" || p_property.name == "shadow_contact_shadows_blur")) {
-		// Contact shadows are currently only supported on DirectionalLight3D.
-		p_property.usage = PROPERTY_USAGE_NONE;
 	}
 }
 
@@ -504,6 +501,7 @@ Light3D::Light3D(RSE::LightType p_type) {
 
 	set_color(Color(1, 1, 1, 1));
 	set_shadow(false);
+	set_allow_contact_shadows(p_type == RSE::LIGHT_DIRECTIONAL);
 	set_negative(false);
 	set_cull_mask(0xFFFFFFFF);
 

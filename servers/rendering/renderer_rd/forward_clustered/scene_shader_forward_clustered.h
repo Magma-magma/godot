@@ -355,7 +355,7 @@ public:
 		RID get_shader_variant(PipelineVersion p_pipeline_version, uint32_t p_color_pass_flags, bool p_ubershader) const;
 		uint64_t get_vertex_input_mask(PipelineVersion p_pipeline_version, uint32_t p_color_pass_flags, bool p_ubershader);
 		RD::PolygonCullMode get_cull_mode_from_cull_variant(CullVariant p_cull_variant);
-		bool is_valid() const;
+		bool is_valid(bool p_allow_refresh = true) const;
 
 		SelfList<ShaderData> shader_list_element;
 		ShaderData();

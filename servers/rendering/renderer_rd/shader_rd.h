@@ -237,7 +237,8 @@ public:
 		return version->variants[p_variant];
 	}
 
-	bool version_is_valid(RID p_version);
+	// Refreshing a changed version frees its old shaders, which only the render thread can do.
+	bool version_is_valid(RID p_version, bool p_allow_refresh = true);
 
 	bool version_free(RID p_version);
 

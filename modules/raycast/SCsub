@@ -78,17 +78,29 @@ if env["builtin_embree"]:
     env_thirdparty = env_raycast.Clone()
     env_thirdparty.force_optimization_on_debug()
     env_thirdparty.disable_warnings()
-    env_thirdparty.add_source_files(thirdparty_obj, thirdparty_sources)
+
+    if env["use_avx2"] and env["arch"] == "x86_64":
+        # Embree's base objects are the lowest-ISA dispatch layer. Strip global AVX2/FMA
+        # flags so Embree's template instantiation guards stay on the validated SSE4.2 profile.
+        for flag in ["/arch:AVX2", "-mavx2", "-mfma", "-mf16c"]:
+            if flag in env_thirdparty["CCFLAGS"]:
+                env_thirdparty["CCFLAGS"].remove(flag)
+            if flag in env_thirdparty["CXXFLAGS"]:
+                env_thirdparty["CXXFLAGS"].remove(flag)
+        if env.msvc and not env["use_llvm"]:
+            env_thirdparty.Append(CCFLAGS=["/d2archSSE42"])
+        else:
+            env_thirdparty.Append(CCFLAGS=["-msse4.2", "-mpopcnt"])
 
     # Set x86 CPU instruction sets to use when building Embree's own intrinsics.
     # Keep this in sync with Godot's main SConstruct file.
-    # This is only needed on MSVC, as GCC/Clang will set those defines automatically
+    # This is only needed on MSVC (not clang-cl), as GCC/Clang will set those defines automatically
     # according to compiler instruction set flags.
-    if env["arch"] != "x86_64" or env.msvc:
+    if env["arch"] != "x86_64" or (env.msvc and not env["use_llvm"]):
         # Embree needs those; it will automatically use SSE2NEON in ARM.
         env_thirdparty.Append(CPPDEFINES=["__SSE__", "__SSE2__"])
 
-    if env["arch"] == "x86_64" and env.msvc:
+    if env["arch"] == "x86_64" and env.msvc and not env["use_llvm"]:
         env_thirdparty.Append(CPPDEFINES=["__SSE3__", "__SSSE3__", "__SSE4_1__", "__SSE4_2__"])
 
     if env["platform"] == "web":
@@ -111,6 +123,8 @@ if env["builtin_embree"]:
                 "-fvisibility-inlines-hidden",
             ]
         )
+
+    env_thirdparty.add_source_files(thirdparty_obj, thirdparty_sources)
 
     env.modules_sources += thirdparty_obj
 

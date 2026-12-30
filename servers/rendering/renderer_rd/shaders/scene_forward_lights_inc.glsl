@@ -309,6 +309,55 @@ float quick_hash(vec2 pos) {
 	return fract(magic.z * fract(dot(pos, magic.xy)));
 }
 
+// Receiver plane depth bias (Isidoro, GDC 2006): reconstructs the receiving triangle's
+// shadow-space plane from 2x2 screen derivatives so soft-shadow PCF taps compare at the
+// plane's depth under each tap instead of self-shadowing grazing faces. Slope clamped 10:1.
+vec3 directional_receiver_plane(mat4 p_matrix, vec3 p_vertex_ddx, vec3 p_vertex_ddy, vec2 p_texel, vec3 p_light_dir) {
+	vec3 du = (p_matrix * vec4(p_vertex_ddx, 0.0)).xyz;
+	vec3 dv = (p_matrix * vec4(p_vertex_ddy, 0.0)).xyz;
+	float det = du.x * dv.y - du.y * dv.x;
+	if (abs(det) < 1e-24) {
+		return vec3(0.0);
+	}
+	vec2 g = vec2(dv.y * du.z - du.y * dv.z, du.x * dv.z - dv.x * du.z) / det;
+	float uv_per_m = length(vec3(p_matrix[0].x, p_matrix[1].x, p_matrix[2].x));
+	float z_per_m = length(vec3(p_matrix[0].z, p_matrix[1].z, p_matrix[2].z));
+	float g_max = 10.0 * z_per_m / max(uv_per_m, 1e-12);
+	float g_len = length(g);
+	if (g_len > g_max) {
+		g *= g_max / g_len;
+	}
+	float towards_light = (p_matrix * vec4(p_light_dir, 0.0)).z >= 0.0 ? 1.0 : -1.0;
+	return vec3(g, towards_light * dot(p_texel, abs(g)));
+}
+
+half sample_directional_pcf_shadow_rp(texture2D shadow, vec2 shadow_pixel_size, vec4 coord, float taa_frame_count, vec3 p_plane) {
+	vec2 pos = coord.xy;
+	float depth = coord.z + p_plane.z;
+
+	if (sc_directional_soft_shadow_samples() == 0) {
+		return half(textureProj(sampler2DShadow(shadow, shadow_sampler), vec4(pos, depth, 1.0)));
+	}
+
+	mat2 disk_rotation;
+	{
+		float r = quick_hash(gl_FragCoord.xy + vec2(taa_frame_count * 5.588238)) * 2.0 * M_PI;
+		float sr = sin(r);
+		float cr = cos(r);
+		disk_rotation = mat2(vec2(cr, -sr), vec2(sr, cr));
+	}
+
+	float avg = 0.0;
+
+	SPEC_CONSTANT_LOOP_ANNOTATION
+	for (uint i = 0; i < sc_directional_soft_shadow_samples(); i++) {
+		vec2 offset = shadow_pixel_size * (disk_rotation * scene_data_block.data.directional_soft_shadow_kernel[i].xy);
+		avg += textureProj(sampler2DShadow(shadow, shadow_sampler), vec4(pos + offset, depth + dot(p_plane.xy, offset), 1.0));
+	}
+
+	return half(avg * (1.0 / float(sc_directional_soft_shadow_samples())));
+}
+
 half sample_directional_pcf_shadow(texture2D shadow, vec2 shadow_pixel_size, vec4 coord, float taa_frame_count) {
 	vec2 pos = coord.xy;
 	float depth = coord.z;
@@ -660,6 +709,9 @@ void light_process_omni(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 			depth = 1.0 - depth;
 			shadow = mix(half(1.0), sample_omni_pcf_shadow(shadow_atlas, omni_lights.data[idx].soft_shadow_scale / shadow_sample.z, pos, uv_rect, flip_offset, depth, taa_frame_count), half(omni_lights.data[idx].shadow_opacity));
 		}
+#ifdef USE_POSITIONAL_CONTACT_SHADOWS
+		shadow = min(shadow, positional_contact_shadow(omni_lights.data[idx].sscs_index, screen_uv, omni_lights.data[idx].shadow_opacity));
+#endif
 	}
 #ifdef CAN_SKIP_ZERO_LIGHT
 	if (shadow <= HALF_FLT_MIN) {
@@ -947,6 +999,9 @@ void light_process_spot(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 			vec3 shadow_uv = vec3(splane.xy * spot_lights.data[idx].atlas_rect.zw + spot_lights.data[idx].atlas_rect.xy, splane.z);
 			shadow = mix(half(1.0), sample_pcf_shadow(shadow_atlas, spot_lights.data[idx].soft_shadow_scale * scene_data_block.data.shadow_atlas_pixel_size, shadow_uv, taa_frame_count), half(spot_lights.data[idx].shadow_opacity));
 		}
+#ifdef USE_POSITIONAL_CONTACT_SHADOWS
+		shadow = min(shadow, positional_contact_shadow(spot_lights.data[idx].sscs_index, screen_uv, spot_lights.data[idx].shadow_opacity));
+#endif
 	}
 #ifdef CAN_SKIP_ZERO_LIGHT
 	if (shadow <= HALF_FLT_MIN) {
@@ -1223,6 +1278,9 @@ void light_process_area(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 			depth = 1.0 - depth;
 			shadow = mix(half(1.0), sample_omni_pcf_shadow(shadow_atlas, area_lights.data[idx].soft_shadow_scale / shadow_sample.z, pos, uv_rect, vec2(0), depth, taa_frame_count), half(area_lights.data[idx].shadow_opacity));
 		}
+#ifdef USE_POSITIONAL_CONTACT_SHADOWS
+		shadow = min(shadow, positional_contact_shadow(area_lights.data[idx].sscs_index, screen_uv, area_lights.data[idx].shadow_opacity));
+#endif
 	}
 #endif
 	light_attenuation_ltc = light_attenuation_ltc * shadow;

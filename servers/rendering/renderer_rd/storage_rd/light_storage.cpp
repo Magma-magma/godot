@@ -142,6 +142,7 @@ ForwardIDType LightStorage::_light_type_to_forward_id_type(RSE::LightType p_type
 void LightStorage::_light_initialize(RID p_light, RSE::LightType p_type) {
 	Light light;
 	light.type = p_type;
+	light.allow_contact_shadows = (p_type == RSE::LIGHT_DIRECTIONAL);
 
 	light.param[RSE::LIGHT_PARAM_ENERGY] = 1.0;
 	light.param[RSE::LIGHT_PARAM_INDIRECT_ENERGY] = 1.0;
@@ -706,6 +707,50 @@ void LightStorage::free_light_data() {
 	}
 }
 
+void LightStorage::_sort_lights_by_depth(LightInstanceDepthSort *p_lights, uint32_t p_count) {
+	if (p_count < 64) {
+		if (p_count > 1) {
+			SortArray<LightInstanceDepthSort> sorter;
+			sorter.sort(p_lights, p_count);
+		}
+		return;
+	}
+	// The key: the depth's bits (a float that is never negative orders as an
+	// unsigned integer) above the light's index. Four 8-bit passes over the
+	// depth bits; each pass is stable, so equal depths keep the cull's order.
+	light_sort_keys[0].resize(p_count);
+	light_sort_keys[1].resize(p_count);
+	uint64_t *keys = light_sort_keys[0].ptr();
+	uint64_t *other = light_sort_keys[1].ptr();
+	for (uint32_t i = 0; i < p_count; i++) {
+		const float depth = MAX(p_lights[i].depth, 0.0f); // Also turns -0.0 into 0.0.
+		uint32_t bits;
+		memcpy(&bits, &depth, sizeof(bits));
+		keys[i] = (uint64_t(bits) << 32) | i;
+	}
+	for (uint32_t shift = 32; shift < 64; shift += 8) {
+		uint32_t offsets[256] = {};
+		for (uint32_t i = 0; i < p_count; i++) {
+			offsets[(keys[i] >> shift) & 0xff]++;
+		}
+		uint32_t total = 0;
+		for (uint32_t &offset : offsets) {
+			const uint32_t count = offset;
+			offset = total;
+			total += count;
+		}
+		for (uint32_t i = 0; i < p_count; i++) {
+			other[offsets[(keys[i] >> shift) & 0xff]++] = keys[i];
+		}
+		SWAP(keys, other);
+	}
+	light_sort_scratch.resize(p_count);
+	for (uint32_t i = 0; i < p_count; i++) {
+		light_sort_scratch[i] = p_lights[keys[i] & 0xffffffff];
+	}
+	memcpy(p_lights, light_sort_scratch.ptr(), p_count * sizeof(LightInstanceDepthSort));
+}
+
 void LightStorage::set_max_lights(const uint32_t p_max_lights) {
 	max_lights = p_max_lights;
 
@@ -965,20 +1010,9 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 		light_instance->last_pass = RSG::rasterizer->get_frame_number();
 	}
 
-	if (omni_light_count) {
-		SortArray<LightInstanceDepthSort> sorter;
-		sorter.sort(omni_light_sort, omni_light_count);
-	}
-
-	if (spot_light_count) {
-		SortArray<LightInstanceDepthSort> sorter;
-		sorter.sort(spot_light_sort, spot_light_count);
-	}
-
-	if (area_light_count) {
-		SortArray<LightInstanceDepthSort> sorter;
-		sorter.sort(area_light_sort, area_light_count);
-	}
+	_sort_lights_by_depth(omni_light_sort, omni_light_count);
+	_sort_lights_by_depth(spot_light_sort, spot_light_count);
+	_sort_lights_by_depth(area_light_sort, area_light_count);
 
 	bool using_forward_ids = forward_id_storage->uses_forward_ids();
 
@@ -1255,6 +1289,10 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 		} else {
 			light_data.shadow_opacity = 0.0;
 		}
+
+		light_data.sscs_index = (light_instance->contact_shadow_pass == contact_shadow_pass && light_data.shadow_opacity > 0.0f)
+				? light_instance->contact_shadow_layer
+				: 0xFFFFFFFF;
 
 		light_instance->cull_mask = light->cull_mask;
 

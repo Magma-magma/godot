@@ -209,6 +209,13 @@ opts.Add(BoolVariable("d3d12", "Enable the Direct3D 12 rendering driver on suppo
 opts.Add(BoolVariable("metal", "Enable the Metal rendering driver on supported platforms (Apple arm64 only)", False))
 opts.Add(BoolVariable("use_volk", "Use the volk library to load the Vulkan loader dynamically", True))
 opts.Add(BoolVariable("use_streamline", "Enable Streamline support", True))
+opts.Add(
+    BoolVariable(
+        "use_avx2",
+        "Enable AVX2, FMA, and F16C instruction sets on x86_64 desktop builds (requires Haswell / Excavator or newer CPU)",
+        False,
+    )
+)
 opts.Add(BoolVariable("accesskit", "Enable the AccessKit driver for screen reader support", True))
 opts.Add(BoolVariable("angle", "Enable the ANGLE rendering driver for OpenGL ES 3.0 on supported platforms", True))
 opts.Add(BoolVariable("sdl", "Enable the SDL3 input driver", True))
@@ -244,6 +251,13 @@ opts.Add((
     "The broadcast IP address used for announcing the profiler application. In Tracy this configures TRACY_CLIENT_ADDRESS.",
     "",
 ))
+opts.Add(
+    BoolVariable(
+        "profiler_localhost",
+        "Bind the profiler's listener to the loopback interface only and skip the discovery broadcast (Tracy: TRACY_ONLY_LOCALHOST + TRACY_NO_BROADCAST). Keeps Windows Firewall from prompting for every new binary; the viewer connects to 127.0.0.1.",
+        True,
+    )
+)
 
 
 # Advanced options
@@ -811,15 +825,23 @@ elif env.msvc:
 
 # Set x86 CPU instruction sets to use by the compiler's autovectorization.
 if env["arch"] == "x86_64":
-    # On 64-bit x86, enable SSE 4.2 and prior instruction sets (SSE3/SSSE3/SSE4/SSE4.1) to improve performance.
-    # This is supported on most CPUs released after 2009-2011 (Intel Nehalem, AMD Bulldozer).
-    # AVX and AVX2 aren't enabled because they aren't available on more recent low-end Intel CPUs.
-    if env.msvc and not methods.using_clang(env):
-        # https://stackoverflow.com/questions/64053597/how-do-i-enable-sse4-1-and-sse3-but-not-avx-in-msvc/69328426
-        env.Append(CCFLAGS=["/d2archSSE42"])
+    if env["use_avx2"]:
+        # Desktop x86_64 AVX2/FMA/F16C profile (checked at startup on Windows via cpu_feature_validation.c).
+        env.Append(CPPDEFINES=["GODOT_AVX2_REQUIRED"])
+        if env.msvc and not methods.using_clang(env):
+            env.Append(CCFLAGS=["/arch:AVX2"])
+        else:
+            env.Append(CCFLAGS=["-mavx2", "-mfma", "-mf16c", "-mpopcnt"])
     else:
-        # `-msse2` is implied when compiling for x86_64.
-        env.Append(CCFLAGS=["-msse4.2", "-mpopcnt"])
+        # On 64-bit x86, enable SSE 4.2 and prior instruction sets (SSE3/SSSE3/SSE4/SSE4.1) to improve performance.
+        # This is supported on most CPUs released after 2009-2011 (Intel Nehalem, AMD Bulldozer).
+        # AVX and AVX2 aren't enabled because they aren't available on more recent low-end Intel CPUs.
+        if env.msvc and not methods.using_clang(env):
+            # https://stackoverflow.com/questions/64053597/how-do-i-enable-sse4-1-and-sse3-but-not-avx-in-msvc/69328426
+            env.Append(CCFLAGS=["/d2archSSE42"])
+        else:
+            # `-msse2` is implied when compiling for x86_64.
+            env.Append(CCFLAGS=["-msse4.2", "-mpopcnt"])
 elif env["arch"] == "x86_32":
     # Be more conservative with instruction sets on 32-bit x86 to improve compatibility.
     # SSE and SSE2 are present on all CPUs that support 64-bit, even if running a 32-bit OS.

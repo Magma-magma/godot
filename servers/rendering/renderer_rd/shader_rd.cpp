@@ -874,13 +874,16 @@ void ShaderRD::version_set_raytracing_code(RID p_version, const HashMap<String, 
 	_version_set(version, p_code, p_custom_defines);
 }
 
-bool ShaderRD::version_is_valid(RID p_version) {
+bool ShaderRD::version_is_valid(RID p_version, bool p_allow_refresh) {
 	Version *version = version_owner.get_or_null(p_version);
 	ERR_FAIL_NULL_V(version, false);
 
 	MutexLock lock(version->mutex);
 
 	if (version->dirty) {
+		if (!p_allow_refresh) {
+			return false;
+		}
 		_compile_enabled_groups(version);
 	}
 
