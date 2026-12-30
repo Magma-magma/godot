@@ -1397,6 +1397,10 @@ private:
 		};
 
 		LocalVector<InstanceBuffer> instance_buffers;
+
+		uint64_t get_owned_scratch_size(RenderingDeviceDriver *p_driver) const {
+			return scratch_buffer ? p_driver->buffer_get_allocation_size(scratch_buffer) : 0;
+		}
 	};
 
 	Error _acceleration_structure_scratch_buffer_create(AccelerationStructure *p_acceleration_structure);

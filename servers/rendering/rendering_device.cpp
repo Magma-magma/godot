@@ -507,9 +507,7 @@ uint64_t RenderingDevice::blas_get_allocation_size(RID p_blas) {
 	if (bytes == 0) {
 		return 0;
 	}
-	if (blas->scratch_buffer) {
-		bytes += driver->buffer_get_allocation_size(blas->scratch_buffer);
-	}
+	bytes += blas->get_owned_scratch_size(driver);
 	// Multiple geometries can reference the same input buffer. Count each allocation once.
 	const HashSet<RID> *inputs = reverse_dependency_map.getptr(p_blas);
 	if (inputs) {
