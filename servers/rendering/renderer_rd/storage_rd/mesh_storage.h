@@ -444,13 +444,12 @@ public:
 		Mesh *mesh = mesh_owner.get_or_null(p_mesh);
 		ERR_FAIL_NULL_V(mesh, RID());
 
-		if (mesh->shadow_mesh.is_valid()) {
-			return mesh->shadow_mesh;
-		}
-		if (mesh->auto_shadow_mesh.is_valid()) {
-			Mesh *sm = mesh_owner.get_or_null(mesh->auto_shadow_mesh);
+		// Surface indices must stay valid even if the source mesh was edited after assignment.
+		const RID shadow = mesh->shadow_mesh.is_valid() ? mesh->shadow_mesh : mesh->auto_shadow_mesh;
+		if (shadow.is_valid()) {
+			Mesh *sm = mesh_owner.get_or_null(shadow);
 			if (sm != nullptr && sm->surface_count == mesh->surface_count) {
-				return mesh->auto_shadow_mesh;
+				return shadow;
 			}
 		}
 		return RID();

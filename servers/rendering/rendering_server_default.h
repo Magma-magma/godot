@@ -422,6 +422,16 @@ public:
 
 	FUNC2(mesh_surface_remove, RID, int)
 	FUNC1(mesh_clear, RID)
+	void mesh_request_pipeline_precompile(RID p_mesh) override {
+		// Keep the request ordered with individual surface writes and free_rid().
+		// Worker-side loaders must never join a pipeline job on this path.
+		if (Thread::get_caller_id() == server_thread) {
+			command_queue.flush_if_pending();
+			RSG::scene->mesh_generate_pipelines(p_mesh, true);
+		} else {
+			command_queue.push(RSG::scene, &RenderingMethod::mesh_generate_pipelines, p_mesh, true);
+		}
+	}
 
 	FUNC2RC(RID, mesh_surface_get_vertex_buffer_rd_rid, RID, int)
 	FUNC2RC(RID, mesh_surface_get_attribute_buffer_rd_rid, RID, int)

@@ -32,6 +32,7 @@
 
 #include "core/config/project_settings.h"
 #include "core/math/math_defs.h"
+#include "core/profiling/profiling.h"
 #include "servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h"
 #include "servers/rendering/renderer_rd/renderer_compositor_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
@@ -522,6 +523,20 @@ RID SceneShaderForwardClustered::ShaderData::_create_pipeline(PipelineKey p_pipe
 	const uint16_t variant = _get_shader_version(p_pipeline_key.version, p_pipeline_key.color_pass_flags, p_pipeline_key.ubershader);
 	const RID shader_rid = pipeline_shaders[variant].load(std::memory_order_acquire);
 	ERR_FAIL_COND_V(shader_rid.is_null(), RID());
+	if (PipelineTraceRD::Record *trace = PipelineTraceRD::worker()) {
+		trace->shader = shader_rid.get_id();
+		trace->vertex = p_pipeline_key.vertex_format_id;
+		trace->framebuffer = p_pipeline_key.framebuffer_format_id;
+		trace->pass = p_pipeline_key.version;
+		trace->flags = p_pipeline_key.color_pass_flags;
+		trace->primitive = p_pipeline_key.primitive_type;
+		trace->cull = p_pipeline_key.cull_mode;
+		trace->wireframe = p_pipeline_key.wireframe;
+		trace->uber = p_pipeline_key.ubershader;
+		trace->spec0 = p_pipeline_key.shader_specialization.packed_0;
+		trace->spec1 = p_pipeline_key.shader_specialization.packed_1;
+		trace->spec2 = p_pipeline_key.shader_specialization.packed_2;
+	}
 
 	RID pipeline = RD::get_singleton()->render_pipeline_create(shader_rid, p_pipeline_key.framebuffer_format_id, p_pipeline_key.vertex_format_id, primitive_rd, raster_state, multisample_state, depth_stencil_state, blend_state, 0, 0, specialization_constants);
 	ERR_FAIL_COND_V(pipeline.is_null(), RID());
@@ -563,6 +578,7 @@ uint64_t SceneShaderForwardClustered::ShaderData::get_vertex_input_mask(Pipeline
 	uint16_t shader_version = _get_shader_version(p_pipeline_version, p_color_pass_flags, p_ubershader);
 	uint64_t input_mask = vertex_input_masks[shader_version].load(std::memory_order_acquire);
 	if (input_mask == 0) {
+		GodotProfileZone("Forward+ resolve shader variant");
 		RID shader_rid = _get_shader_variant(shader_version);
 		ERR_FAIL_COND_V(shader_rid.is_null(), 0);
 

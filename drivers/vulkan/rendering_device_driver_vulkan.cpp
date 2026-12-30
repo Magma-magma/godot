@@ -33,6 +33,8 @@
 #include "core/config/engine.h"
 #include "core/config/project_settings.h"
 #include "core/os/os.h"
+#include "core/profiling/profiling.h"
+#include "servers/rendering/renderer_rd/pipeline_trace_rd.h"
 #include "core/templates/fixed_vector.h"
 #include "drivers/vulkan/vulkan_hooks.h"
 
@@ -6614,8 +6616,14 @@ RDD::PipelineID RenderingDeviceDriverVulkan::render_pipeline_create(
 	specialization_entries.clear();
 
 	Vector<PackedByteArray> specialized;
+	PipelineTraceRD::Record *trace = PipelineTraceRD::worker();
 	if (p_specialization_constants.size() && shader_info->specialization) {
+		GodotProfileZone("Vulkan specialize shader");
+		const uint64_t start = trace ? PipelineTraceRD::now() : 0;
 		specialized = shader_info->specialization->specialize(Span(p_specialization_constants.ptr(), p_specialization_constants.size()));
+		if (trace) {
+			trace->specialize_us += PipelineTraceRD::now() - start;
+		}
 	}
 
 	for (uint32_t i = 0; i < shader_info->vk_stages_create_info.size(); i++) {
@@ -6694,7 +6702,15 @@ RDD::PipelineID RenderingDeviceDriverVulkan::render_pipeline_create(
 	VkPipeline vk_pipeline = VK_NULL_HANDLE;
 
 	POWERVR_ROGUE_SHADER_CRASH_WORKAROUND_MUTEX_LOCK
-	VkResult err = vkCreateGraphicsPipelines(vk_device, pipelines_cache.vk_cache, 1, &pipeline_create_info, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_PIPELINE), &vk_pipeline);
+	VkResult err;
+	{
+		GodotProfileZone("vkCreateGraphicsPipelines");
+		const uint64_t start = trace ? PipelineTraceRD::now() : 0;
+		err = vkCreateGraphicsPipelines(vk_device, pipelines_cache.vk_cache, 1, &pipeline_create_info, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_PIPELINE), &vk_pipeline);
+		if (trace) {
+			trace->driver_us += PipelineTraceRD::now() - start;
+		}
+	}
 	POWERVR_ROGUE_SHADER_CRASH_WORKAROUND_MUTEX_UNLOCK
 
 	// Release temporary modules even when pipeline creation failed.

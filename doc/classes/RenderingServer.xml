@@ -2569,6 +2569,13 @@
 				Returns a mesh's number of surfaces.
 			</description>
 		</method>
+		<method name="mesh_request_pipeline_precompile">
+			<return type="void" />
+			<param index="0" name="mesh" type="RID" />
+			<description>
+				Requests background pipeline compilation for a mesh built with [method mesh_add_surface]. Call once after installing all surfaces and their materials. The renderer can skip unsupported or unready materials. This does not wait for pipeline compilation or guarantee coverage of instance material overrides.
+			</description>
+		</method>
 		<method name="mesh_set_blend_shape_mode">
 			<return type="void" />
 			<param index="0" name="mesh" type="RID" />

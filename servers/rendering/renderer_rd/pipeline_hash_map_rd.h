@@ -32,9 +32,11 @@
 
 #include "core/object/worker_thread_pool.h"
 #include "core/os/mutex.h"
+#include "core/profiling/profiling.h"
 #include "core/templates/a_hash_map.h"
 #include "core/templates/local_vector.h"
 #include "core/templates/rid.h"
+#include "pipeline_trace_rd.h"
 #include "servers/rendering/rendering_device.h"
 #include "servers/rendering/rendering_server_enums.h"
 
@@ -51,7 +53,11 @@ private:
 	// local_mutex, so a published key can retire from the pending map.
 	AHashMap<Key, RID> hash_map;
 	LocalVector<Pair<Key, RID>> compiled_queue;
-	AHashMap<Key, WorkerThreadPool::TaskID> compilation_tasks;
+	struct Pending {
+		WorkerThreadPool::TaskID task;
+		uint32_t trace;
+	};
+	AHashMap<Key, Pending> compilation_tasks;
 	Mutex local_mutex;
 	bool clearing = false;
 	LocalVector<WorkerThreadPool::TaskID> published_tasks;
@@ -61,6 +67,18 @@ private:
 		const RID pipeline = (creation_object->*creation_function)(p_key);
 		MutexLock lock(local_mutex);
 		compiled_queue.push_back({ p_key, pipeline });
+	}
+
+	void _compile_traced(Pair<Key, uint32_t> p_job) {
+		RID pipeline;
+		{
+			PipelineTraceRD::Record record;
+			PipelineTraceRD::Compilation scope(p_job.second, record);
+			pipeline = (creation_object->*creation_function)(p_job.first);
+			record.valid = pipeline.is_valid();
+		}
+		MutexLock lock(local_mutex);
+		compiled_queue.push_back({ p_job.first, pipeline });
 	}
 
 	bool _add_new_pipelines_to_map() {
@@ -78,7 +96,11 @@ private:
 
 		for (const Pair<Key, RID> &pair : compiled_queue) {
 			hash_map[pair.first] = pair.second;
-			WorkerThreadPool::TaskID task = compilation_tasks.get(pair.first);
+			const Pending &pending = compilation_tasks.get(pair.first);
+			if (pending.trace) {
+				PipelineTraceRD::publish(pending.trace);
+			}
+			WorkerThreadPool::TaskID task = pending.task;
 			if (task != WorkerThreadPool::INVALID_TASK_ID) {
 				if (pool->is_task_completed(task)) {
 					pool->wait_for_task_completion(task);
@@ -103,10 +125,10 @@ private:
 			MutexLock local_lock(local_mutex);
 			clearing = true;
 			SWAP(tasks_to_wait, published_tasks);
-			for (KeyValue<Key, WorkerThreadPool::TaskID> &entry : compilation_tasks) {
-				if (entry.value != WorkerThreadPool::INVALID_TASK_ID) {
-					tasks_to_wait.push_back(entry.value);
-					entry.value = WorkerThreadPool::INVALID_TASK_ID;
+			for (KeyValue<Key, Pending> &entry : compilation_tasks) {
+				if (entry.value.task != WorkerThreadPool::INVALID_TASK_ID) {
+					tasks_to_wait.push_back(entry.value.task);
+					entry.value.task = WorkerThreadPool::INVALID_TASK_ID;
 				}
 			}
 		}
@@ -122,8 +144,14 @@ public:
 		DEV_ASSERT((creation_object != nullptr) && (creation_function != nullptr) && "Creation object and function was not set before attempting to compile a pipeline.");
 
 		MutexLock local_lock(local_mutex);
-		if (clearing || hash_map.has(p_key) || compilation_tasks.has(p_key)) {
-			// Check if the pipeline was already submitted.
+		if (clearing) {
+			return;
+		}
+		const RID *cached = hash_map.getptr(p_key);
+		if (cached || compilation_tasks.has(p_key)) {
+			if (PipelineTraceRD::active()) {
+				PipelineTraceRD::hit(p_source, cached);
+			}
 			return;
 		}
 
@@ -156,34 +184,51 @@ public:
 #endif
 
 		// Queue a background compilation task.
-		WorkerThreadPool::TaskID task_id = WorkerThreadPool::get_singleton()->add_template_task(this, &PipelineHashMapRD::_compile, p_key, p_high_priority, "PipelineCompilation");
-		compilation_tasks.insert(p_key, task_id);
+		const uint32_t trace = PipelineTraceRD::active() ? PipelineTraceRD::enqueue(p_source) : 0;
+		WorkerThreadPool *pool = WorkerThreadPool::get_singleton();
+		const WorkerThreadPool::TaskID task_id = trace ?
+				pool->add_template_task(this, &PipelineHashMapRD::_compile_traced, Pair<Key, uint32_t>(p_key, trace), p_high_priority, "PipelineCompilation") :
+				pool->add_template_task(this, &PipelineHashMapRD::_compile, p_key, p_high_priority, "PipelineCompilation");
+		compilation_tasks.insert(p_key, Pending{ task_id, trace });
 	}
 
-	void wait_for_pipeline(const Key &p_key) {
+	void wait_for_pipeline(const Key &p_key, RSE::PipelineSource p_source = RSE::PIPELINE_SOURCE_MESH, const PipelineTraceRD::Draw &p_draw = {}) {
 		WorkerThreadPool::TaskID task_id_to_wait = WorkerThreadPool::INVALID_TASK_ID;
+		uint32_t trace = 0;
 
 		{
 			MutexLock local_lock(local_mutex);
-			if (WorkerThreadPool::TaskID *task = compilation_tasks.getptr(p_key)) {
-				task_id_to_wait = *task;
-				*task = WorkerThreadPool::INVALID_TASK_ID;
+			if (Pending *pending = compilation_tasks.getptr(p_key)) {
+				task_id_to_wait = pending->task;
+				trace = pending->trace;
+				pending->task = WorkerThreadPool::INVALID_TASK_ID;
 			}
 		}
 
 		if (task_id_to_wait != WorkerThreadPool::INVALID_TASK_ID) {
+			GodotProfileZone("Wait for graphics pipeline");
+			const uint64_t start = trace ? PipelineTraceRD::now() : 0;
 			WorkerThreadPool::get_singleton()->wait_for_task_completion(task_id_to_wait);
+			if (trace) {
+				PipelineTraceRD::waited(trace, p_source, start, PipelineTraceRD::now(), p_draw);
+			}
 		}
 	}
 
 	// A deferred draw queues its fallback at the same priority as a blocking
 	// request, but lets the caller submit other work before waiting.
-	RID get_pipeline(const Key &p_key, bool p_wait_for_compilation, RSE::PipelineSource p_source, bool p_defer_wait = false) {
+	RID get_pipeline(const Key &p_key, bool p_wait_for_compilation, RSE::PipelineSource p_source, bool p_defer_wait = false, const PipelineTraceRD::Draw &p_draw = {}) {
 		if (const RID *pipeline = hash_map.getptr(p_key)) {
+			if (PipelineTraceRD::active()) {
+				PipelineTraceRD::hit(p_source, pipeline);
+			}
 			return *pipeline;
 		}
 		if (_add_new_pipelines_to_map()) {
 			if (const RID *pipeline = hash_map.getptr(p_key)) {
+				if (PipelineTraceRD::active()) {
+					PipelineTraceRD::hit(p_source, pipeline);
+				}
 				return *pipeline;
 			}
 		}
@@ -193,7 +238,7 @@ public:
 			return RID();
 		}
 
-		wait_for_pipeline(p_key);
+		wait_for_pipeline(p_key, p_source, p_draw);
 		_add_new_pipelines_to_map();
 		if (const RID *pipeline = hash_map.getptr(p_key)) {
 			return *pipeline;
