@@ -86,6 +86,7 @@ struct JoltCollisionTrace::MeshPool {
 	struct Entry {
 		JPH::ShapeRefC ref;
 		uint8_t digest[32];
+		uint8_t settings[SETTINGS_BYTES];
 		int bytes;
 		List<int64_t>::Element *position;
 	};
@@ -107,7 +108,9 @@ PackedByteArray JoltCollisionTrace::bake_mesh(RID p_rid) {
 	if (faces.is_empty() || faces.size() > 3840 || faces.size() % 3) {
 		return {};
 	}
-	JPH::ShapeRefC built = shape->try_build();
+	// A previously built RID may still hold a tree from before a settings change.
+	MutexLock lock(shape->jolt_ref_mutex);
+	JPH::ShapeRefC built = shape->_build();
 	if (built == nullptr || built->GetSubType() != JPH::EShapeSubType::Mesh) {
 		return {};
 	}
@@ -124,6 +127,11 @@ int JoltCollisionTrace::prepare_mesh(RID p_rid, int64_t p_key, const PackedByteA
 	JoltShape3D *shape = lookup(p_rid);
 	if (!active() || !shape || !shape->ref_counts_by_owner.is_empty() || shape->get_jolt_ref() ||
 			p_blob.is_empty() != p_pin.is_empty() || p_blob.size() > MAX_BYTES) {
+		return -1;
+	}
+	uint8_t settings[SETTINGS_BYTES];
+	encode_mesh_settings(settings);
+	if (!p_blob.is_empty() && (p_blob.size() <= SETTINGS_BYTES + 13 || memcmp(settings, p_blob.ptr(), SETTINGS_BYTES) != 0)) {
 		return -1;
 	}
 	// Every window owns a separate pool. A part key cannot authorize different coordinates.
@@ -143,6 +151,13 @@ int JoltCollisionTrace::prepare_mesh(RID p_rid, int64_t p_key, const PackedByteA
 	}
 	if (p_key >= 0 && pool) {
 		MeshPool::Entry *hit = pool->slots.getptr(p_key);
+		if (hit && memcmp(hit->settings, settings, SETTINGS_BYTES) != 0) {
+			pool->used -= hit->bytes;
+			pool->lru.erase(hit->position);
+			pool->slots.erase(p_key);
+			pool->evictions++;
+			hit = nullptr;
+		}
 		if (hit) {
 			if (memcmp(hash, hit->digest, 32) != 0) {
 				return -1;
@@ -158,11 +173,6 @@ int JoltCollisionTrace::prepare_mesh(RID p_rid, int64_t p_key, const PackedByteA
 	if (!p_blob.is_empty()) {
 		// Only the private, locked Converter catalog supplies the face+state pin. Check
 		// the exact type, user-data and byte count before Jolt allocates the packed tree.
-		uint8_t settings[SETTINGS_BYTES];
-		encode_mesh_settings(settings);
-		if (p_blob.size() <= SETTINGS_BYTES + 13 || memcmp(settings, p_blob.ptr(), SETTINGS_BYTES) != 0) {
-			return -1;
-		}
 		const uint8_t *state = p_blob.ptr() + SETTINGS_BYTES;
 		if (state[0] != uint8_t(JPH::EShapeSubType::Mesh) ||
 				decode_uint64(state + 1) != 0 || decode_uint32(state + 9) != uint32_t(p_blob.size() - SETTINGS_BYTES - 13)) {
@@ -174,10 +184,9 @@ int JoltCollisionTrace::prepare_mesh(RID p_rid, int64_t p_key, const PackedByteA
 			return -1;
 		}
 		built = result.Get();
-		MutexLock lock(shape->jolt_ref_mutex);
-		shape->jolt_ref = built;
 	} else {
-		built = shape->try_build();
+		MutexLock lock(shape->jolt_ref_mutex);
+		built = shape->_build();
 		if (built == nullptr) {
 			return -1;
 		}
@@ -203,14 +212,18 @@ int JoltCollisionTrace::prepare_mesh(RID p_rid, int64_t p_key, const PackedByteA
 		entry.ref = built;
 		entry.bytes = bytes;
 		memcpy(entry.digest, hash, 32);
+		memcpy(entry.settings, settings, SETTINGS_BYTES);
 		entry.position = pool->lru.push_back(p_key);
 		pool->used += bytes;
 		pool->peak = MAX(pool->used, pool->peak);
 	}
+	MutexLock lock(shape->jolt_ref_mutex);
+	shape->jolt_ref = built;
 	return p_blob.is_empty() ? 0 : 2;
 }
 
 PackedInt64Array JoltCollisionTrace::release_meshes() {
+	ERR_FAIL_COND_V_MSG(!Thread::is_main_thread(), PackedInt64Array(), "Release prepared collision meshes on the main thread.");
 	PackedInt64Array stats;
 	if (pool) {
 		stats.push_back(pool->hits);

@@ -3098,6 +3098,12 @@
 			If [code]true[/code], renders [VoxelGI] and SDFGI ([member Environment.sdfgi_enabled]) buffers at halved resolution (e.g. 960×540 when the viewport size is 1920×1080). This improves performance significantly when VoxelGI or SDFGI is enabled, at the cost of artifacts that may be visible on polygon edges. The loss in quality becomes less noticeable as the viewport resolution increases. [LightmapGI] rendering is not affected by this setting.
 			[b]Note:[/b] This property is only read when the project starts. To set half-resolution GI at run-time, call [method RenderingServer.gi_set_use_half_resolution] instead.
 		</member>
+		<member name="rendering/global_illumination/external_gi/enabled" type="bool" setter="" getter="" default="false">
+			Enables the Forward+ prepass and buffers for a compositor effect that supplies indirect lighting when SDFGI and VoxelGI are inactive.
+		</member>
+		<member name="rendering/global_illumination/sdfgi/exclude_shadow_proxies" type="bool" setter="" getter="" default="false">
+			Excludes shadow-only geometry from SDFGI region updates.
+		</member>
 		<member name="rendering/global_illumination/sdfgi/frames_to_converge" type="int" setter="" getter="" default="5">
 			The number of frames to use for converging signed distance field global illumination. Higher values lead to a less noisy result, at the cost of taking a longer time to fully converge. This means the scene's global illumination will be too dark for a longer period of time, especially when the camera moves fast. The actual convergence speed depends on rendered framerate. For example, with the default setting of 30 frames, rendering at 60 FPS will make SDFGI fully converge after 0.5 seconds. See also [member rendering/global_illumination/sdfgi/frames_to_update_lights] and [member rendering/global_illumination/sdfgi/probe_ray_count].
 			[b]Note:[/b] This property is only read when the project starts. To control SDFGI convergence speed at runtime, call [method RenderingServer.environment_set_sdfgi_frames_to_converge] instead.
@@ -3228,6 +3234,10 @@
 		</member>
 		<member name="rendering/lights_and_shadows/positional_shadow/atlas_size.mobile" type="int" setter="" getter="" default="2048">
 			Lower-end override for [member rendering/lights_and_shadows/positional_shadow/atlas_size] on mobile devices, due to performance concerns or driver support.
+		</member>
+		<member name="rendering/lights_and_shadows/positional_shadow/prioritize_nearby_lights" type="bool" setter="" getter="" default="false">
+			With a 4096-pixel positional shadow atlas and 4, 16, 16, 16 shadows per quadrant, assigns the four largest tiles to lights estimated to contribute the most near the camera. Omni lights require two adjacent tiles. Other atlas layouts use the normal coverage-based allocation.
+			[b]Note:[/b] Only applies to RenderingDevice renderers. The feature tag [code]ranked_positional_shadows[/code] indicates support.
 		</member>
 		<member name="rendering/lights_and_shadows/positional_shadow/soft_shadow_filter_quality" type="int" setter="" getter="" default="2">
 			Quality setting for shadows cast by [OmniLight3D]s and [SpotLight3D]s. Higher quality settings use more samples when reading from shadow maps and are thus slower. Low quality settings may result in shadows looking grainy.
@@ -3482,6 +3492,9 @@
 		<member name="rendering/shader_compiler/shader_cache/enabled" type="bool" setter="" getter="" default="true">
 			Enable the shader cache, which stores compiled shaders to disk to prevent stuttering from shader compilation the next time the shader is needed.
 		</member>
+		<member name="rendering/shader_compiler/shader_cache/reuse_across_builds" type="bool" setter="" getter="" default="false">
+			If [code]true[/code], Vulkan builds with the bundled GLSL compiler reuse local shader bytecode across engine revisions. The cache key includes the engine version, compiler and container sources, expanded shader stages, defines, and material code. Exported shader files retain their original keys.
+		</member>
 		<member name="rendering/shader_compiler/shader_cache/strip_debug" type="bool" setter="" getter="" default="false">
 		</member>
 		<member name="rendering/shader_compiler/shader_cache/strip_debug.release" type="bool" setter="" getter="" default="true">
@@ -3496,6 +3509,9 @@
 		</member>
 		<member name="rendering/shading/overrides/force_vertex_shading" type="bool" setter="" getter="" default="false">
 			If [code]true[/code], forces vertex shading for all rendering. This can increase performance a lot, but also reduces quality immensely. Can be used to optimize performance on low-end mobile devices.
+		</member>
+		<member name="rendering/streamline/application_id" type="int" setter="" getter="" default="2429579268">
+			The application ID passed to NVIDIA Streamline during startup on Windows with Vulkan. Set this to the ID assigned to your project.
 		</member>
 		<member name="rendering/textures/basis_universal/rdo_dict_size" type="int" setter="" getter="" default="1024">
 			The dictionary size for Rate-Distortion Optimization (RDO) when importing textures as Basis Universal and when RDO is enabled, ranging from [code]64[/code] to [code]65536[/code]. Higher values reduce the file sizes further, but make encoding times significantly longer.

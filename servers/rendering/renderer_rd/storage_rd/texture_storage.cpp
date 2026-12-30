@@ -3483,8 +3483,9 @@ void TextureStorage::area_light_atlas_mark_dirty_on_texture(RID p_texture) {
 }
 
 void TextureStorage::area_light_atlas_remove_texture(RID p_texture) {
-	if (area_light_atlas.textures.has(p_texture)) {
-		area_light_atlas.textures.erase(p_texture);
+	if (area_light_atlas.textures.erase(p_texture) && area_light_atlas.textures.is_empty()) {
+		// Release a large atlas when the scene returns to untextured lights.
+		area_light_atlas.dirty = true;
 	}
 }
 
@@ -3732,14 +3733,9 @@ void TextureStorage::update_area_light_atlas() {
 }
 
 void TextureStorage::texture_add_to_area_light_atlas(RID p_texture) {
-	if (!area_light_atlas.textures.has(p_texture)) {
-		AreaLightAtlas::Texture t;
-		t.users = 1;
-		area_light_atlas.textures[p_texture] = t;
+	AreaLightAtlas::Texture &entry = area_light_atlas.textures[p_texture];
+	if (entry.users++ == 0) {
 		area_light_atlas.dirty = true;
-	} else {
-		AreaLightAtlas::Texture *t = area_light_atlas.textures.getptr(p_texture);
-		t->users++;
 	}
 }
 
@@ -3748,7 +3744,7 @@ void TextureStorage::texture_remove_from_area_light_atlas(RID p_texture) {
 	ERR_FAIL_NULL(t);
 	t->users--;
 	if (t->users == 0) {
-		area_light_atlas.textures.erase(p_texture);
+		area_light_atlas_remove_texture(p_texture);
 	}
 }
 

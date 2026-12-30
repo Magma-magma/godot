@@ -3,6 +3,14 @@ from misc.utility.scons_hints import *
 
 Import("env")
 
+import shader_cache_builders
+
+env.CommandNoCache(
+    "shader_cache_version.gen.h",
+    env.Value(shader_cache_builders.compiler_digest(env) if env["vulkan"] and env["builtin_glslang"] else ""),
+    env.Run(shader_cache_builders.make_version),
+)
+
 env.add_source_files(env.servers_sources, "*.cpp")
 
 SConscript("effects/SCsub")

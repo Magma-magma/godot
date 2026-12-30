@@ -2354,6 +2354,35 @@ String OS_Windows::get_model_name() const {
 	return OS::get_model_name();
 }
 
+int OS_Windows::get_processor_count() const {
+	DWORD_PTR available = 0;
+	DWORD_PTR system = 0;
+	if (!GetProcessAffinityMask(GetCurrentProcess(), &available, &system) || !available || available == system) {
+		// A full mask can represent a single group on a multi-group host. A zero
+		// mask can mean the process spans several groups.
+		USHORT groups[64];
+		USHORT count = 64;
+		if (GetProcessGroupAffinity(GetCurrentProcess(), &count, groups)) {
+			int processors = 0;
+			for (USHORT i = 0; i < count; i++) {
+				processors += GetActiveProcessorCount(groups[i]);
+			}
+			if (processors > 0) {
+				return processors;
+			}
+		}
+		return MAX(1, OS::get_processor_count());
+	}
+
+	// The launcher may restrict the process to a noncontiguous subset of the machine.
+	int count = 0;
+	while (available) {
+		available &= available - 1;
+		count++;
+	}
+	return count;
+}
+
 String OS_Windows::get_processor_name() const {
 	const String id = "Hardware\\Description\\System\\CentralProcessor\\0";
 

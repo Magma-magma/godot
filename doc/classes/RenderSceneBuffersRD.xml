@@ -90,6 +90,12 @@
 				If [param msaa] is [code]true[/code] and MSAA is enabled, this returns the MSAA variant of the buffer.
 			</description>
 		</method>
+		<method name="get_frame_generation" qualifiers="const">
+			<return type="bool" />
+			<description>
+				Returns whether frame generation was requested in the current buffer configuration.
+			</description>
+		</method>
 		<method name="get_fsr_sharpness" qualifiers="const">
 			<return type="float" />
 			<description>

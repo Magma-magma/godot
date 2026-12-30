@@ -449,6 +449,9 @@ def configure_msvc(env: "SConsEnvironment"):
     if env.debug_features:
         LIBS += ["psapi", "dbghelp"]
 
+    if env["use_streamline"]:
+        LIBS += ["wintrust"]
+
     if env["accesskit"]:
         if os.path.exists(env["accesskit_sdk_path"]):
             if check_accesskit_version(env["accesskit_sdk_path"]):
@@ -898,6 +901,9 @@ def configure_mingw(env: "SConsEnvironment"):
 
     if env.debug_features:
         env.Append(LIBS=["psapi", "dbghelp"])
+
+    if env["use_streamline"]:
+        env.Append(LIBS=["wintrust"])
 
     if env["vulkan"]:
         env.Append(CPPDEFINES=["VULKAN_ENABLED"])

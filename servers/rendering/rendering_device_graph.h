@@ -124,7 +124,7 @@ public:
 		};
 
 		Type type = TYPE_NONE;
-		int32_t adjacent_command_list_index = -1;
+		uint32_t dependency_level = 0;
 		RDD::MemoryAccessBarrier memory_barrier;
 		int32_t normalization_barrier_index = -1;
 		int normalization_barrier_count = 0;
@@ -152,7 +152,7 @@ public:
 		RDD::BufferTextureCopyRegion region;
 	};
 
-	enum ResourceUsage {
+	enum ResourceUsage : uint8_t {
 		RESOURCE_USAGE_NONE,
 		RESOURCE_USAGE_COPY_FROM,
 		RESOURCE_USAGE_COPY_TO,
@@ -181,7 +181,7 @@ public:
 	};
 
 	struct ResourceTracker {
-		uint32_t reference_count = 0;
+		// Keep the indices reset on first access in a new frame together.
 		int64_t command_frame = -1;
 		int32_t command_index = -1;
 		uint32_t usage_index = UINT32_MAX;
@@ -191,11 +191,12 @@ public:
 		int32_t read_slice_command_list_index = -1;
 		int32_t write_command_or_list_index = -1;
 		int32_t draw_list_index = -1;
-		ResourceUsage draw_list_usage = RESOURCE_USAGE_NONE;
 		int32_t compute_list_index = -1;
 		int32_t raytracing_list_index = -1;
-		ResourceUsage compute_list_usage = RESOURCE_USAGE_NONE;
-		ResourceUsage raytracing_list_usage = RESOURCE_USAGE_NONE;
+		int32_t texture_slice_command_index = -1;
+		bool write_command_list_enabled = false;
+		bool in_parent_dirty_list = false;
+		bool is_discardable = false;
 		ResourceUsage usage = RESOURCE_USAGE_NONE;
 		BitField<RDD::BarrierAccessBits> usage_access = {};
 		RDD::BufferID buffer_driver_id;
@@ -204,14 +205,16 @@ public:
 		RDD::TextureSubresourceRange texture_subresources;
 		Size2i texture_size;
 		uint32_t texture_usage = 0;
-		int32_t texture_slice_command_index = -1;
+		uint32_t reference_count = 0;
 		ResourceTracker *parent = nullptr;
 		ResourceTracker *dirty_shared_list = nullptr;
 		ResourceTracker *next_shared = nullptr;
 		Rect2i texture_slice_or_dirty_rect;
-		bool in_parent_dirty_list = false;
-		bool write_command_list_enabled = false;
-		bool is_discardable = false;
+#ifdef DEV_ENABLED
+		ResourceUsage draw_list_usage = RESOURCE_USAGE_NONE;
+		ResourceUsage compute_list_usage = RESOURCE_USAGE_NONE;
+		ResourceUsage raytracing_list_usage = RESOURCE_USAGE_NONE;
+#endif
 
 		_FORCE_INLINE_ void reset_if_outdated(int64_t new_command_frame) {
 			if (new_command_frame != command_frame) {
@@ -274,18 +277,22 @@ public:
 
 private:
 	struct InstructionList {
+		// Each graph owns a contiguous stream per list type. Recorded commands
+		// keep byte ranges, so growth cannot invalidate earlier commands.
 		LocalVector<uint8_t> data;
+		uint32_t data_offset = 0;
 		LocalVector<ResourceTracker *> command_trackers;
 		LocalVector<ResourceUsage> command_tracker_usages;
 		BitField<RDD::PipelineStageBits> stages = {};
 		int32_t index = 0;
 
-		void clear() {
+		void reset() {
 			data.clear();
-			command_trackers.clear();
-			command_tracker_usages.clear();
-			stages.clear();
+			data_offset = 0;
+			index = 0;
 		}
+
+		void begin();
 	};
 
 	struct ComputeInstructionList : InstructionList {
@@ -397,36 +404,31 @@ private:
 		void *userdata = nullptr;
 	};
 
-	struct RecordedRaytracingListCommand : RecordedCommand {
+	struct RecordedListCommand : RecordedCommand {
+		uint32_t instruction_data_offset = 0;
 		uint32_t instruction_data_size = 0;
 
-		_FORCE_INLINE_ uint8_t *instruction_data() {
-			return reinterpret_cast<uint8_t *>(&this[1]);
+		void record_instructions(const InstructionList &p_list) {
+			instruction_data_offset = p_list.data_offset;
+			instruction_data_size = p_list.data.size() - p_list.data_offset;
 		}
 
-		_FORCE_INLINE_ const uint8_t *instruction_data() const {
-			return reinterpret_cast<const uint8_t *>(&this[1]);
+		const uint8_t *instruction_data(const InstructionList &p_list) const {
+			DEV_ASSERT(instruction_data_offset + instruction_data_size <= p_list.data.size());
+			return instruction_data_size ? p_list.data.ptr() + instruction_data_offset : nullptr;
 		}
 	};
 
-	struct RecordedComputeListCommand : RecordedCommand {
-		uint32_t instruction_data_size = 0;
+	struct RecordedRaytracingListCommand : RecordedListCommand {};
+
+	struct RecordedComputeListCommand : RecordedListCommand {
 		uint32_t breadcrumb = 0;
-
-		_FORCE_INLINE_ uint8_t *instruction_data() {
-			return reinterpret_cast<uint8_t *>(&this[1]);
-		}
-
-		_FORCE_INLINE_ const uint8_t *instruction_data() const {
-			return reinterpret_cast<const uint8_t *>(&this[1]);
-		}
 	};
 
-	struct RecordedDrawListCommand : RecordedCommand {
+	struct RecordedDrawListCommand : RecordedListCommand {
 		FramebufferCache *framebuffer_cache = nullptr;
 		RDD::FramebufferID framebuffer;
 		RDD::RenderPassID render_pass;
-		uint32_t instruction_data_size = 0;
 		RDD::CommandBufferType command_buffer_type;
 		Rect2i region;
 		uint32_t clear_values_count = 0;
@@ -467,14 +469,6 @@ private:
 
 		_FORCE_INLINE_ const RDD::AttachmentStoreOp *store_ops() const {
 			return reinterpret_cast<const RDD::AttachmentStoreOp *>(&load_ops()[trackers_count]);
-		}
-
-		_FORCE_INLINE_ uint8_t *instruction_data() {
-			return reinterpret_cast<uint8_t *>(&store_ops()[trackers_count]);
-		}
-
-		_FORCE_INLINE_ const uint8_t *instruction_data() const {
-			return reinterpret_cast<const uint8_t *>(&store_ops()[trackers_count]);
 		}
 	};
 
@@ -920,7 +914,7 @@ public:
 	void add_compute_list_begin(RDD::BreadcrumbMarker p_phase = RDD::BreadcrumbMarker::NONE, uint32_t p_breadcrumb_data = 0);
 	void add_compute_list_bind_pipeline(RDD::PipelineID p_pipeline);
 	void add_compute_list_bind_uniform_set(RDD::ShaderID p_shader, RDD::UniformSetID p_uniform_set, uint32_t set_index);
-	void add_compute_list_bind_uniform_sets(RDD::ShaderID p_shader, VectorView<RDD::UniformSetID> p_uniform_set, uint32_t p_first_set_index, uint32_t p_set_count);
+	void add_compute_list_bind_uniform_sets(RDD::ShaderID p_shader, VectorView<RDD::UniformSetID> p_uniform_set, uint32_t p_first_set_index, uint32_t p_set_count, bool p_has_dynamic_buffers = true);
 	void add_compute_list_dispatch(uint32_t p_x_groups, uint32_t p_y_groups, uint32_t p_z_groups);
 	void add_compute_list_dispatch_indirect(RDD::BufferID p_buffer, uint32_t p_offset);
 	void add_compute_list_set_push_constant(RDD::ShaderID p_shader, const void *p_data, uint32_t p_data_size);
@@ -933,8 +927,8 @@ public:
 	void add_draw_list_bind_index_buffer(RDD::BufferID p_buffer, RDD::IndexBufferFormat p_format, uint32_t p_offset);
 	void add_draw_list_bind_pipeline(RDD::PipelineID p_pipeline, BitField<RDD::PipelineStageBits> p_pipeline_stage_bits);
 	void add_draw_list_bind_uniform_set(RDD::ShaderID p_shader, RDD::UniformSetID p_uniform_set, uint32_t set_index);
-	void add_draw_list_bind_uniform_sets(RDD::ShaderID p_shader, VectorView<RDD::UniformSetID> p_uniform_set, uint32_t p_first_index, uint32_t p_set_count);
-	void add_draw_list_bind_vertex_buffers(Span<RDD::BufferID> p_vertex_buffers, Span<uint64_t> p_vertex_buffer_offsets);
+	void add_draw_list_bind_uniform_sets(RDD::ShaderID p_shader, VectorView<RDD::UniformSetID> p_uniform_set, uint32_t p_first_index, uint32_t p_set_count, bool p_has_dynamic_buffers = true);
+	void add_draw_list_bind_vertex_buffers(Span<RDD::BufferID> p_vertex_buffers, Span<uint64_t> p_vertex_buffer_offsets, bool p_has_dynamic_buffers);
 	void add_draw_list_clear_attachments(VectorView<RDD::AttachmentClear> p_attachments_clear, VectorView<Rect2i> p_attachments_clear_rect);
 	void add_draw_list_draw(uint32_t p_vertex_count, uint32_t p_instance_count);
 	void add_draw_list_draw_indexed(uint32_t p_index_count, uint32_t p_instance_count, uint32_t p_first_index);

@@ -44,10 +44,18 @@ private:
 
 public:
 	enum ShaderGroup {
-		SHADER_GROUP_BASE, // Always compiled at the beginning.
-		SHADER_GROUP_ADVANCED,
+		SHADER_GROUP_BASE, // Variant zero provides the material uniform set layout.
+		SHADER_GROUP_MOTION,
 		SHADER_GROUP_MULTIVIEW,
 		SHADER_GROUP_ADVANCED_MULTIVIEW,
+		SHADER_GROUP_SPECULAR,
+		SHADER_GROUP_LIGHTMAP,
+		SHADER_GROUP_VOXEL_GI,
+		SHADER_GROUP_MATERIAL,
+		SHADER_GROUP_SDF,
+		SHADER_GROUP_DEPTH,
+		SHADER_GROUP_NORMAL_ROUGHNESS,
+		SHADER_GROUP_COLOR,
 	};
 
 	// Not an enum because these values are constants that are processed as numbers
@@ -134,13 +142,17 @@ public:
 				uint32_t cluster_has_area_light : 1;
 				uint32_t use_lightmap_specular : 1;
 				uint32_t material_feedback : 1;
-				uint32_t use_external_gi_opaque : 1;
+				uint32_t : 1; // Keep the remaining offsets in sync with scene_forward_clustered_inc.glsl.
 				uint32_t cluster_has_decal : 1;
 				uint32_t cluster_has_omni_light : 1;
 				uint32_t cluster_has_spot_light : 1;
 				uint32_t cluster_has_reflection_probe : 1;
 				uint32_t use_volumetric_fog : 1;
 				uint32_t fast_depth_normals : 1;
+				uint32_t : 1; // Keep the remaining specialization bits aligned with GLSL.
+				uint32_t fast_depth_skip_fragment : 1;
+				uint32_t use_tiered_shadow_filter : 1;
+				uint32_t plain_area_lights : 1;
 			};
 		};
 
@@ -212,6 +224,16 @@ public:
 			uint32_t wireframe = false;
 			uint32_t ubershader = false;
 
+			bool operator==(const PipelineKey &p_other) const {
+				return vertex_format_id == p_other.vertex_format_id && cull_mode == p_other.cull_mode &&
+						primitive_type == p_other.primitive_type && version == p_other.version &&
+						color_pass_flags == p_other.color_pass_flags && ubershader == p_other.ubershader &&
+						shader_specialization.packed_0 == p_other.shader_specialization.packed_0 &&
+						shader_specialization.packed_1 == p_other.shader_specialization.packed_1 &&
+						shader_specialization.packed_2 == p_other.shader_specialization.packed_2 &&
+						framebuffer_format_id == p_other.framebuffer_format_id && wireframe == p_other.wireframe;
+			}
+
 			uint32_t hash() const {
 				uint32_t h = hash_murmur3_one_64(vertex_format_id);
 				h = hash_murmur3_one_32(framebuffer_format_id, h);
@@ -228,13 +250,14 @@ public:
 			}
 		};
 
-		void _create_pipeline(PipelineKey p_pipeline_key);
-		PipelineHashMapRD<PipelineKey, ShaderData, void (ShaderData::*)(PipelineKey)> pipeline_hash_map;
+		RID _create_pipeline(PipelineKey p_pipeline_key);
+		PipelineHashMapRD<PipelineKey, ShaderData, RID (ShaderData::*)(PipelineKey)> pipeline_hash_map;
 
 		RID version;
 
 		static const uint32_t VERTEX_INPUT_MASKS_SIZE = ShaderVersion::SHADER_VERSION_COLOR_PASS * 2 + SHADER_COLOR_PASS_FLAG_COUNT;
 		std::atomic<uint64_t> vertex_input_masks[VERTEX_INPUT_MASKS_SIZE] = {};
+		std::atomic<RID> pipeline_shaders[VERTEX_INPUT_MASKS_SIZE] = {};
 
 		Vector<ShaderCompiler::GeneratedCode::Texture> texture_uniforms;
 
@@ -270,6 +293,7 @@ public:
 
 		bool unshaded = false;
 		bool uses_vertex = false;
+		bool shadow_far_static = false;
 		bool uses_position = false;
 		bool uses_sss = false;
 		bool uses_transmittance = false;
@@ -281,6 +305,7 @@ public:
 		bool uses_fragment_time = false;
 		bool writes_modelview_or_projection = false;
 		bool uses_world_coordinates = false;
+		bool uses_skip_vertex_transform = false;
 		bool uses_screen_texture_mipmaps = false;
 		bool uses_z_clip_scale = false;
 		RSE::CullMode cull_mode = RSE::CULL_MODE_DISABLED;
@@ -310,8 +335,12 @@ public:
 		}
 
 		_FORCE_INLINE_ bool uses_shared_shadow_material() const {
-			bool backface_culling = cull_mode == RSE::CULL_MODE_BACK;
-			return !uses_particle_trails && !writes_modelview_or_projection && !uses_vertex && !uses_position && !uses_discard && !uses_depth_prepass_alpha && !uses_alpha_clip && !uses_alpha_antialiasing && backface_culling && !uses_point_size && !uses_world_coordinates && !wireframe && !uses_z_clip_scale && !stencil_enabled;
+			return !uses_vertex && uses_shared_shadow_material_far();
+		}
+
+		_FORCE_INLINE_ bool uses_shared_shadow_material_far() const {
+			bool valid_cull = cull_mode == RSE::CULL_MODE_BACK || cull_mode == RSE::CULL_MODE_DISABLED;
+			return (!uses_vertex || shadow_far_static) && !uses_particle_trails && !writes_modelview_or_projection && !uses_skip_vertex_transform && !uses_position && !uses_discard && !uses_depth_prepass_alpha && !uses_alpha_clip && !uses_alpha_antialiasing && valid_cull && !uses_point_size && !uses_world_coordinates && !wireframe && !uses_z_clip_scale && !stencil_enabled;
 		}
 
 		virtual void set_code(const String &p_Code);
@@ -322,7 +351,7 @@ public:
 		virtual Pair<ShaderRD *, RID> get_native_shader_and_version() const;
 		uint16_t _get_shader_version(PipelineVersion p_pipeline_version, uint32_t p_color_pass_flags, bool p_ubershader) const;
 		RID _get_shader_variant(uint16_t p_shader_version) const;
-		void _clear_vertex_input_mask_cache();
+		void _clear_pipeline_shader_cache();
 		RID get_shader_variant(PipelineVersion p_pipeline_version, uint32_t p_color_pass_flags, bool p_ubershader) const;
 		uint64_t get_vertex_input_mask(PipelineVersion p_pipeline_version, uint32_t p_color_pass_flags, bool p_ubershader);
 		RD::PolygonCullMode get_cull_mode_from_cull_variant(CullVariant p_cull_variant);
@@ -400,9 +429,7 @@ public:
 	void init(const String p_defines);
 	void set_default_specialization(const ShaderSpecialization &p_specialization);
 	void enable_multiview_shader_group();
-	void enable_advanced_shader_group(bool p_needs_multiview = false);
 	bool is_multiview_shader_group_enabled() const;
-	bool is_advanced_shader_group_enabled(bool p_multiview) const;
 	uint32_t get_pipeline_compilations(RSE::PipelineSource p_source);
 	RID get_default_shader_rd(bool p_is_multiview = false);
 };

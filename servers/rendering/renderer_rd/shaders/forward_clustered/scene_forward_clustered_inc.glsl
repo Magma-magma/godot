@@ -154,10 +154,6 @@ bool sc_material_feedback() {
 	return ((sc_packed_1() >> 7) & 1U) != 0;
 }
 
-bool sc_use_external_gi_opaque() {
-	return ((sc_packed_1() >> 8) & 1U) != 0;
-}
-
 bool sc_cluster_has_decal() {
 	return ((sc_packed_1() >> 9) & 1U) != 0;
 }
@@ -180,6 +176,18 @@ bool sc_use_volumetric_fog() {
 
 bool sc_fast_depth_normals() {
 	return ((sc_packed_1() >> 14) & 1U) != 0;
+}
+
+bool sc_fast_depth_skip_fragment() {
+	return ((sc_packed_1() >> 16) & 1U) != 0;
+}
+
+bool sc_use_tiered_shadow_filter() {
+	return ((sc_packed_1() >> 17) & 1U) != 0;
+}
+
+bool sc_plain_area_lights() {
+	return ((sc_packed_1() >> 18) & 1U) != 0;
 }
 
 float sc_luminance_multiplier() {

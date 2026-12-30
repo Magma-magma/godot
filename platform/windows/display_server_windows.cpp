@@ -63,6 +63,10 @@
 #include "drivers/sdl/joypad_sdl.h"
 #endif
 
+#ifdef STREAMLINE_ENABLED
+#include "drivers/streamline/streamline.h"
+#endif
+
 #if defined(VULKAN_ENABLED)
 #include "rendering_context_driver_vulkan_windows.h"
 #endif
@@ -4628,18 +4632,18 @@ void DisplayServerWindows::process_events() {
 		}
 		return ret;
 	};
-	if (has_touch_events || wd.ime_active) {
-		// Process all messages.
-		while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
-			TranslateMessage(&msg);
-			DispatchMessageW(&msg);
+	const bool process_all = has_touch_events || wd.ime_active;
+	while (process_all ? PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE) : peek_discrete()) {
+#ifdef STREAMLINE_ENABLED
+		// Thread messages have no window procedure. Handle PCL pings before dispatch.
+		if (Streamline::handle_latency_message(msg.message)) {
+			continue;
 		}
-	} else {
-		// Process non-mouse move messages.
-		while (peek_discrete()) {
-			TranslateMessage(&msg);
-			DispatchMessageW(&msg);
-		}
+#endif
+		TranslateMessage(&msg);
+		DispatchMessageW(&msg);
+	}
+	if (!process_all) {
 		if (PeekMessageW(&msg, nullptr, WM_MOUSEMOVE, WM_MOUSEMOVE, PM_REMOVE)) {
 			TranslateMessage(&msg);
 			DispatchMessageW(&msg);
@@ -7690,7 +7694,7 @@ Error DisplayServerWindows::_create_rendering_context_window(DisplayServerEnums:
 #ifdef VULKAN_ENABLED
 	if (p_rendering_driver == "vulkan") {
 		wpd.vulkan.window = wd.hWnd;
-		wpd.vulkan.instance = hInstance;
+		wpd.vulkan.instance = hInstance ? hInstance : GetModuleHandle(nullptr);
 	}
 #endif
 #ifdef D3D12_ENABLED

@@ -222,6 +222,7 @@ public:
 	virtual String get_locale() const override;
 	virtual Vector<String> get_preferred_locales() const override;
 
+	virtual int get_processor_count() const override;
 	virtual String get_processor_name() const override;
 
 	virtual String get_model_name() const override;

@@ -435,11 +435,15 @@ public:
 	// The requested command queue family must support all specified bits or it'll fail to return a valid family otherwise. If a valid surface is specified, the queue must support presenting to it.
 	// It is valid to specify no bits and a valid surface: in this case, the dedicated presentation queue family will be the preferred option.
 	virtual CommandQueueFamilyID command_queue_family_get(BitField<CommandQueueFamilyBits> p_cmd_queue_family_bits, RenderingContextDriver::SurfaceID p_surface = 0) = 0;
+	// A separate family alone does not imply the driver can record compute-only barriers.
+	virtual CommandQueueFamilyID async_compute_family_get() { return CommandQueueFamilyID(); }
+	virtual void configure_resource_sharing(CommandQueueFamilyID p_main, CommandQueueFamilyID p_transfer, CommandQueueFamilyID p_compute) {}
 
 	// ----- QUEUE -----
 
 	struct CommandQueueSubmit {
 		VectorView<SemaphoreID> wait_semaphores;
+		// Missing stage masks default to ALL_COMMANDS.
 		VectorView<BitField<PipelineStageBits>> wait_stages;
 		VectorView<CommandBufferID> cmd_buffers;
 		VectorView<SemaphoreID> signal_semaphores;
@@ -448,6 +452,9 @@ public:
 	virtual CommandQueueID command_queue_create(CommandQueueFamilyID p_cmd_queue_family, bool p_identify_as_main_queue = false) = 0;
 	virtual Error command_queue_execute_and_present(CommandQueueID p_cmd_queue, VectorView<SemaphoreID> p_wait_semaphores, VectorView<CommandBufferID> p_cmd_buffers, VectorView<SemaphoreID> p_cmd_semaphores, FenceID p_cmd_fence, VectorView<SwapChainID> p_swap_chains) = 0;
 	virtual Error command_queue_execute_batched(CommandQueueID p_cmd_queue, VectorView<CommandQueueSubmit> p_submits, FenceID p_cmd_fence, VectorView<SwapChainID> p_swap_chains) {
+		if (p_submits.size() == 0) {
+			return command_queue_execute_and_present(p_cmd_queue, {}, {}, {}, p_cmd_fence, p_swap_chains);
+		}
 		for (uint32_t i = 0; i < p_submits.size(); i++) {
 			const bool is_last = (i + 1 == p_submits.size());
 			Error err = command_queue_execute_and_present(
@@ -975,6 +982,7 @@ public:
 	virtual uint64_t get_resource_native_handle(DriverResource p_type, ID p_driver_id) = 0;
 	virtual uint64_t get_total_memory_used() = 0;
 	virtual uint64_t get_lazily_memory_used() = 0;
+	virtual uint64_t get_device_local_memory_bytes() const { return 0; }
 	virtual uint64_t limit_get(Limit p_limit) = 0;
 	virtual uint64_t api_trait_get(ApiTrait p_trait);
 	virtual bool has_feature(Features p_feature) = 0;

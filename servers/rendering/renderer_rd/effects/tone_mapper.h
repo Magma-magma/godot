@@ -122,7 +122,10 @@ private:
 		float luminance_multiplier; //  4 - 96
 
 		float tonemapper_params[4]; //  16 - 112
+		float grading_params[4]; //  16 - 128 (x=lut_intensity, y=lut_blend, z=sharpen, w=local_exposure)
 	};
+
+	static_assert(sizeof(TonemapPushConstant) <= 128);
 
 	struct TonemapPushConstantMobile {
 		float bcs[3]; // 12 - 12
@@ -193,6 +196,11 @@ public:
 		bool use_color_correction = false;
 		bool use_1d_color_correction = false;
 		RID color_correction_texture;
+		float color_correction_intensity = 1.0f;
+		RID color_correction_secondary_texture;
+		float color_correction_blend = 0.0f;
+		float sharpen_strength = 0.0f;
+		float local_exposure_strength = 0.0f;
 
 		bool use_fxaa = false;
 		enum DebandingMode {

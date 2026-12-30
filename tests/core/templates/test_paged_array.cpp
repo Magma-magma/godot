@@ -196,4 +196,53 @@ TEST_CASE("[PagedArray] Extensive merge_unordered() test") {
 	}
 }
 
+TEST_CASE("[PagedArray] Merge two partial pages containing strings") {
+	PagedArrayPool<String> pool(4);
+	PagedArray<String> first;
+	PagedArray<String> second;
+	first.set_page_pool(&pool);
+	second.set_page_pool(&pool);
+	for (int i = 0; i < 3; i++) {
+		first.push_back("first");
+		second.push_back("second");
+	}
+	first.merge_unordered(second);
+	REQUIRE(first.size() == 6);
+	CHECK(second.size() == 0);
+	int count = 0;
+	for (uint32_t i = 0; i < first.size(); i++) {
+		count += first[i] == "first";
+	}
+	CHECK(count == 3);
+	first.reset();
+	second.reset();
+}
+
+TEST_CASE("[PagedArray] Reuse worker pages after merging pointer arrays") {
+	PagedArrayPool<uint32_t *> pool(512);
+	PagedArray<uint32_t *> result;
+	PagedArray<uint32_t *> worker;
+	result.set_page_pool(&pool);
+	worker.set_page_pool(&pool);
+
+	uint32_t visits[1031] = {};
+	uint32_t next = 0;
+	for (uint32_t count : { 17u, 0u, 496u, 512u, 6u }) {
+		for (uint32_t i = 0; i < count; ++i) {
+			worker.push_back(&visits[next++]);
+		}
+		result.merge_unordered(worker);
+		CHECK(worker.size() == 0);
+		REQUIRE(result.size() == next);
+	}
+	for (uint32_t i = 0; i < result.size(); ++i) {
+		REQUIRE(result[i] >= visits);
+		REQUIRE(result[i] < visits + next);
+		(*result[i])++;
+	}
+	for (uint32_t count : visits) {
+		CHECK(count == 1);
+	}
+}
+
 } // namespace TestPagedArray

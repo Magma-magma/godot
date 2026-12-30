@@ -35,6 +35,7 @@
 #include "core/math/geometry_3d.h"
 #include "core/object/callable_mp.h"
 #include "core/object/worker_thread_pool.h"
+#include "core/profiling/profiling.h"
 #include "servers/rendering/rendering_light_culler.h"
 #include "servers/rendering/rendering_server.h"
 #include "servers/rendering/rendering_server_default.h"
@@ -43,10 +44,9 @@
 #include "servers/xr/xr_interface.h"
 #endif
 
-//#define DEBUG_CULL_TIME
-#ifdef DEBUG_CULL_TIME
 #include "core/os/os.h"
-#endif
+
+//#define DEBUG_CULL_TIME
 
 /* HALTON SEQUENCE */
 
@@ -2224,7 +2224,8 @@ void RendererSceneCull::_light_instance_setup_directional_shadow(int p_shadow_in
 	float soft_shadow_angle = RSG::light_storage->light_get_param(p_instance->base, RSE::LIGHT_PARAM_SIZE);
 
 	cull.shadow_count = p_shadow_index + 1;
-	cull.shadows[p_shadow_index].cascade_count = splits;
+	cull.shadows[p_shadow_index].cascade_count = 0;
+	const bool full_overlap = soft_shadow_angle > 0.0f || OS::get_singleton()->get_current_rendering_method() == "gl_compatibility";
 	cull.shadows[p_shadow_index].light_instance = light->instance;
 	cull.shadows[p_shadow_index].caster_mask = RSG::light_storage->light_get_shadow_caster_mask(p_instance->base);
 
@@ -2239,7 +2240,10 @@ void RendererSceneCull::_light_instance_setup_directional_shadow(int p_shadow_in
 		// so tightening cascade i>0 near plane to 0.88 * d_i avoids redundant 100%-split caster overlap.
 		real_t split_near = distances[i];
 		if (i > 0 && overlap) {
-			split_near = soft_shadow_angle > 0.0f ? distances[i - 1] : MAX(distances[i - 1], distances[i] * real_t(0.88));
+			split_near = full_overlap ? distances[i - 1] : MAX(distances[i - 1], distances[i] * real_t(0.88));
+		}
+		if (distances[i + 1] <= split_near || texture_size <= 0) {
+			break;
 		}
 
 		if (p_cam_orthogonal) {
@@ -2256,7 +2260,7 @@ void RendererSceneCull::_light_instance_setup_directional_shadow(int p_shadow_in
 		//obtain the frustum endpoints
 		Vector3 endpoints[8]; // frustum plane endpoints
 		bool res = camera_matrix.get_endpoints(p_cam_transform, endpoints);
-		ERR_CONTINUE(!res);
+		ERR_FAIL_COND(!res);
 
 		light_culler->prepare_directional_light_cascade(p_shadow_index, i, receiver_frustum_planes, endpoints);
 
@@ -2315,6 +2319,9 @@ void RendererSceneCull::_light_instance_setup_directional_shadow(int p_shadow_in
 		real_t radius = 0;
 		real_t soft_shadow_expand = 0;
 		Vector3 center;
+		bool use_static_csm_box = false;
+		real_t static_csm_half_ext = 0;
+		real_t static_csm_z_max = 0;
 
 		{
 			//camera viewport stuff
@@ -2354,31 +2361,51 @@ void RendererSceneCull::_light_instance_setup_directional_shadow(int p_shadow_in
 
 			// This trick here is what stabilizes the shadow (make potential jaggies to not move)
 			// at the cost of some wasted resolution. Still, the quality increase is very well worth it.
-			const real_t unit = (radius + soft_shadow_expand) * 4.0 / texture_size;
-			x_max_cam = Math::snapped(x_vec.dot(center) + radius + soft_shadow_expand, unit);
-			x_min_cam = Math::snapped(x_vec.dot(center) - radius - soft_shadow_expand, unit);
-			y_max_cam = Math::snapped(y_vec.dot(center) + radius + soft_shadow_expand, unit);
-			y_min_cam = Math::snapped(y_vec.dot(center) - radius - soft_shadow_expand, unit);
+			const real_t base_half = radius + soft_shadow_expand;
+			const real_t unit = base_half * 4.0 / texture_size;
+			use_static_csm_box = splits == 4 && i >= 2 && unit > 0 && scene_render->uses_static_csm_box();
+			if (use_static_csm_box) {
+				// CRYENGINE ShadowCache (e_GsmCached) inspired world-snapped oversized ortho box for far cascades C2/C3:
+				// snap box center to an integer multiple of texel `unit` (~25% cascade span) and pad half-extent by 0.5*step
+				// so normal walking and camera rotation stay inside the cached box without re-rasterizing C2/C3.
+				const real_t snap_step = MAX(unit, Math::floor((base_half * real_t(0.25)) / unit) * unit);
+				const real_t half_ext = Math::ceil((base_half + real_t(0.5) * snap_step) / unit) * unit;
+				const real_t cx = Math::snapped(x_vec.dot(center), snap_step);
+				const real_t cy = Math::snapped(y_vec.dot(center), snap_step);
+				const real_t cz = Math::snapped(z_vec.dot(center), snap_step);
+				x_min_cam = cx - half_ext;
+				x_max_cam = cx + half_ext;
+				y_min_cam = cy - half_ext;
+				y_max_cam = cy + half_ext;
+				z_min_cam = cz - radius - real_t(0.5) * snap_step;
+				static_csm_z_max = cz + radius + real_t(0.5) * snap_step + pancake_size;
+				static_csm_half_ext = half_ext;
+				x_min = MIN(x_min, x_min_cam);
+				x_max = MAX(x_max, x_max_cam);
+				y_min = MIN(y_min, y_min_cam);
+				y_max = MAX(y_max, y_max_cam);
+				z_min = MIN(z_min, z_min_cam);
+			} else {
+				x_max_cam = Math::snapped(x_vec.dot(center) + base_half, unit);
+				x_min_cam = Math::snapped(x_vec.dot(center) - base_half, unit);
+				y_max_cam = Math::snapped(y_vec.dot(center) + base_half, unit);
+				y_min_cam = Math::snapped(y_vec.dot(center) - base_half, unit);
+			}
 		}
 
 		//now that we know all ranges, we can proceed to make the light frustum planes, for culling octree
 
-		Vector<Plane> light_frustum_planes;
-		light_frustum_planes.resize(6);
-
-		//right/left
-		light_frustum_planes.write[0] = Plane(x_vec, x_max);
-		light_frustum_planes.write[1] = Plane(-x_vec, -x_min);
-		//top/bottom
-		light_frustum_planes.write[2] = Plane(y_vec, y_max);
-		light_frustum_planes.write[3] = Plane(-y_vec, -y_min);
-		//near/far
-		light_frustum_planes.write[4] = Plane(z_vec, z_max + 1e6);
-		light_frustum_planes.write[5] = Plane(-z_vec, -z_min); // z_min is ok, since casters further than far-light plane are not needed
+		Frustum &light_frustum = cull.shadows[p_shadow_index].cascades[i].frustum;
+		light_frustum.set_plane(0, Plane(x_vec, x_max));
+		light_frustum.set_plane(1, Plane(-x_vec, -x_min));
+		light_frustum.set_plane(2, Plane(y_vec, y_max));
+		light_frustum.set_plane(3, Plane(-y_vec, -y_min));
+		light_frustum.set_plane(4, Plane(z_vec, z_max + 1e6));
+		light_frustum.set_plane(5, Plane(-z_vec, -z_min)); // Casters beyond the far plane are not needed.
 
 		// a pre pass will need to be needed to determine the actual z-near to be used
 
-		z_max = z_vec.dot(center) + radius + pancake_size;
+		z_max = use_static_csm_box ? static_csm_z_max : (z_vec.dot(center) + radius + pancake_size);
 
 		{
 			Projection ortho_camera;
@@ -2393,15 +2420,16 @@ void RendererSceneCull::_light_instance_setup_directional_shadow(int p_shadow_in
 			ortho_transform.basis = transform.basis;
 			ortho_transform.origin = x_vec * (x_min_cam + half_x) + y_vec * (y_min_cam + half_y) + z_vec * z_max;
 
-			cull.shadows[p_shadow_index].cascades[i].frustum = Frustum(light_frustum_planes);
 			cull.shadows[p_shadow_index].cascades[i].projection = ortho_camera;
 			cull.shadows[p_shadow_index].cascades[i].transform = ortho_transform;
 			cull.shadows[p_shadow_index].cascades[i].zfar = z_max - z_min_cam;
 			cull.shadows[p_shadow_index].cascades[i].split = distances[i + 1];
-			cull.shadows[p_shadow_index].cascades[i].shadow_texel_size = radius * 2.0 / texture_size;
+			cull.shadows[p_shadow_index].cascades[i].shadow_texel_size = (use_static_csm_box ? static_csm_half_ext : radius) * 2.0 / texture_size;
 			cull.shadows[p_shadow_index].cascades[i].bias_scale = (z_max - z_min_cam);
 			cull.shadows[p_shadow_index].cascades[i].range_begin = z_max - z_vec.dot(p_cam_transform.origin);
 			cull.shadows[p_shadow_index].cascades[i].uv_scale = uv_scale;
+			cull.shadows[p_shadow_index].cascades[i].static_box = use_static_csm_box;
+			cull.shadows[p_shadow_index].cascade_count++;
 		}
 	}
 }
@@ -2924,12 +2952,13 @@ void RendererSceneCull::_scene_cull_threaded(uint32_t p_thread, CullData *cull_d
 }
 
 void RendererSceneCull::_scene_cull(CullData &cull_data, InstanceCullResult &cull_result, uint64_t p_from, uint64_t p_to) {
+	GodotProfileZone("Cull scene instances");
 	uint64_t frame_number = RSG::rasterizer->get_frame_number();
 	float lightmap_probe_update_speed = RSG::light_storage->lightmap_get_probe_capture_update_speed() * RSG::rasterizer->get_frame_delta_time();
 
 	uint32_t sdfgi_last_light_index = 0xFFFFFFFF;
 	uint32_t sdfgi_last_light_cascade = 0xFFFFFFFF;
-	const bool exclude_shadow_proxies = cull_data.cull->sdfgi.region_count > 0 && bool(GLOBAL_GET("rendering/global_illumination/sdfgi/exclude_shadow_proxies"));
+	const bool exclude_shadow_proxies = cull_data.cull->sdfgi.region_count > 0 && GLOBAL_GET_CACHED(bool, "rendering/global_illumination/sdfgi/exclude_shadow_proxies");
 
 	RID instance_pair_buffer[MAX_INSTANCE_PAIRS];
 
@@ -3272,20 +3301,27 @@ void RendererSceneCull::_scene_cull(CullData &cull_data, InstanceCullResult &cul
 				}
 			}
 
-			for (uint32_t j = 0; j < cull_data.cull->shadow_count; j++) {
-				for (uint32_t k = 0; k < cull_data.cull->shadows[j].cascade_count; k++) {
-					if (!light_culler->cull_directional_light(cull_data.scenario->instance_aabbs[i], j, k)) { // pass the cascade index
+			const uint32_t base_type = idata.flags & InstanceData::FLAG_BASE_TYPE_MASK;
+			const bool casts = (idata.flags & InstanceData::FLAG_CAST_SHADOWS) && ((1u << base_type) & RSE::INSTANCE_GEOMETRY_MASK);
+			const uint32_t caster_layers = casts ? LAYER_CHECK : 0;
+			for (uint32_t j = 0; j < cull_data.cull->shadow_count && visibility_check != 0; j++) {
+				const auto &shadow = cull_data.cull->shadows[j];
+				const bool casts_for_light = caster_layers & shadow.caster_mask;
+				// A range check also updates the viewport hysteresis for off-camera
+				// instances. Keep the first intersecting cascade for that update.
+				if (!casts_for_light && (visibility_check >= 0 || visibility_flags != InstanceData::FLAG_VISIBILITY_DEPENDENCY_NEEDS_CHECK || idata.visibility_index == -1)) {
+					continue;
+				}
+				const InstanceBounds &bounds = cull_data.scenario->instance_aabbs[i];
+				for (uint32_t k = 0; k < shadow.cascade_count; k++) {
+					if (!bounds.in_frustum(shadow.cascades[k].frustum) || (!shadow.cascades[k].static_box && !light_culler->cull_directional_light(bounds, j, k))) {
 						continue;
 					}
-					if (IN_FRUSTUM(cull_data.cull->shadows[j].cascades[k].frustum) && VIS_CHECK) {
-						uint32_t base_type = idata.flags & InstanceData::FLAG_BASE_TYPE_MASK;
-
-						const bool is_inactive_particle = (base_type == RSE::INSTANCE_PARTICLES) && RSG::particles_storage->particles_is_inactive(idata.base_rid);
-						if (((1 << base_type) & RSE::INSTANCE_GEOMETRY_MASK) && idata.flags & InstanceData::FLAG_CAST_SHADOWS && (LAYER_CHECK & cull_data.cull->shadows[j].caster_mask) && !is_inactive_particle) {
-							cull_result.directional_shadows[j].cascade_geometry_instances[k].push_back(idata.instance_geometry);
-							mesh_visible = true;
-						}
+					if (!VIS_CHECK || !casts_for_light || (base_type == RSE::INSTANCE_PARTICLES && RSG::particles_storage->particles_is_inactive(idata.base_rid))) {
+						break;
 					}
+					cull_result.directional_shadows[j].cascade_geometry_instances[k].push_back(idata.instance_geometry);
+					mesh_visible = true;
 				}
 			}
 		}
@@ -3386,8 +3422,11 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 
 	/* STEP 2 - CULL */
 
-	Vector<Plane> planes = p_camera_data->main_projection.get_projection_planes(p_camera_data->main_transform);
-	cull.frustum = Frustum(planes);
+	const Vector<Plane> planes = p_camera_data->main_projection.get_projection_planes(p_camera_data->main_transform);
+	DEV_ASSERT(planes.size() == Frustum::PLANE_COUNT);
+	for (int i = 0; i < Frustum::PLANE_COUNT; i++) {
+		cull.frustum.set_plane(i, planes[i]);
+	}
 
 	Vector<RID> directional_lights;
 	// directional lights
@@ -3453,6 +3492,7 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 	scene_cull_result.clear();
 
 	{
+		GodotProfileZone("Cull scene and merge results");
 		uint64_t cull_from = 0;
 		uint64_t cull_to = scenario->instance_data.size();
 
@@ -3467,22 +3507,24 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 		cull_data.render_reflection_probe = render_reflection_probe;
 		cull_data.occlusion_buffer = RendererSceneOcclusionCull::get_singleton()->buffer_get_ptr(p_viewport);
 		cull_data.camera_matrix = &p_camera_data->main_projection;
-		cull_data.visibility_viewport_mask = scenario->viewport_visibility_masks.has(p_viewport) ? scenario->viewport_visibility_masks[p_viewport] : 0;
+		const uint64_t *viewport_mask = scenario->viewport_visibility_masks.getptr(p_viewport);
+		cull_data.visibility_viewport_mask = viewport_mask ? *viewport_mask : 0;
 #ifdef DEBUG_CULL_TIME
 		uint64_t time_from = OS::get_singleton()->get_ticks_usec();
 #endif
 
 		if (cull_to > thread_cull_threshold) {
-			//multiple threads
-			for (InstanceCullResult &thread : scene_cull_result_threads) {
-				thread.clear();
+			{
+				GodotProfileZone("Schedule and join scene culling");
+				WorkerThreadPool::GroupID group_task = WorkerThreadPool::get_singleton()->add_template_group_task(this, &RendererSceneCull::_scene_cull_threaded, &cull_data, scene_cull_result_threads.size(), -1, true, SNAME("RenderCullInstances"));
+				WorkerThreadPool::get_singleton()->wait_for_group_task_completion(group_task);
 			}
 
-			WorkerThreadPool::GroupID group_task = WorkerThreadPool::get_singleton()->add_template_group_task(this, &RendererSceneCull::_scene_cull_threaded, &cull_data, scene_cull_result_threads.size(), -1, true, SNAME("RenderCullInstances"));
-			WorkerThreadPool::get_singleton()->wait_for_group_task_completion(group_task);
-
+			// merge_unordered consumes each populated worker array. The other
+			// directional lights and SDFGI regions received no entries this pass.
+			GodotProfileZone("Merge scene culling");
 			for (InstanceCullResult &thread : scene_cull_result_threads) {
-				scene_cull_result.append_from(thread);
+				scene_cull_result.append_from(thread, cull.shadow_count, cull.sdfgi.region_count);
 			}
 
 		} else {
@@ -3530,6 +3572,9 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 		}
 
 		// Positional Shadows
+		if (p_shadow_atlas.is_valid()) {
+			RSG::light_storage->shadow_atlas_prioritize(p_shadow_atlas, scene_cull_result.light_instances, p_camera_data->main_transform, p_camera_data->main_projection);
+		}
 		for (uint32_t i = 0; i < (uint32_t)scene_cull_result.lights.size(); i++) {
 			Instance *ins = scene_cull_result.lights[i];
 

@@ -319,6 +319,7 @@ public:
 	virtual void environment_set_sdfgi_frames_to_update_light(RSE::EnvironmentSDFGIFramesToUpdateLight p_update) = 0;
 
 	virtual void environment_set_adjustment(RID p_env, bool p_enable, float p_brightness, float p_contrast, float p_saturation, bool p_use_1d_color_correction, RID p_color_correction) = 0;
+	virtual void environment_set_adjustment_grading(RID p_env, float p_lut_intensity, RID p_secondary_lut, float p_lut_blend, float p_sharpen, float p_local_exposure) = 0;
 
 	virtual bool environment_get_adjustments_enabled(RID p_env) const = 0;
 	virtual float environment_get_adjustments_brightness(RID p_env) const = 0;
@@ -326,6 +327,11 @@ public:
 	virtual float environment_get_adjustments_saturation(RID p_env) const = 0;
 	virtual bool environment_get_use_1d_color_correction(RID p_env) const = 0;
 	virtual RID environment_get_color_correction(RID p_env) const = 0;
+	virtual float environment_get_color_correction_intensity(RID p_env) const = 0;
+	virtual RID environment_get_color_correction_secondary(RID p_env) const = 0;
+	virtual float environment_get_color_correction_blend(RID p_env) const = 0;
+	virtual float environment_get_adjustments_sharpen(RID p_env) const = 0;
+	virtual float environment_get_adjustments_local_exposure(RID p_env) const = 0;
 
 	virtual Ref<Image> environment_bake_panorama(RID p_env, bool p_bake_irradiance, const Size2i &p_size) = 0;
 
