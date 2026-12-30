@@ -1860,7 +1860,7 @@ void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, boo
 		// (distance to the light's range), one screen-space pass each.
 		light_storage->contact_shadows_begin();
 		p_render_data->positional_contact_shadows.clear();
-		if (p_use_sscs && rb_data.is_valid() && ss_effects && p_render_data->lights) {
+		if (p_use_sscs && rb_data.is_valid() && ss_effects && p_render_data->lights && light_storage->owns_shadow_atlas(p_render_data->shadow_atlas)) {
 			constexpr uint32_t MAX_POSITIONAL_CONTACT_SHADOWS = 8;
 			struct Candidate {
 				RID instance;
@@ -1872,11 +1872,21 @@ void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, boo
 			for (uint64_t k = 0; k < p_render_data->lights->size(); k++) {
 				RID li = (*p_render_data->lights)[k];
 				RID base = light_storage->light_instance_get_base_light(li);
-				if (light_storage->light_get_type(base) == RSE::LIGHT_DIRECTIONAL || !light_storage->light_has_shadow(base) || !light_storage->light_get_allow_contact_shadows(base) ||
+				if (light_storage->light_get_type(base) == RSE::LIGHT_DIRECTIONAL || !light_storage->light_get_allow_contact_shadows(base) ||
+						!light_storage->light_has_shadow(base) || !light_storage->shadow_atlas_owns_light_instance(p_render_data->shadow_atlas, li) ||
 						light_storage->light_get_param(base, RSE::LIGHT_PARAM_ENERGY) <= 0.0f || light_storage->light_get_param(base, RSE::LIGHT_PARAM_SHADOW_OPACITY) <= 0.0f) {
 					continue;
 				}
-				float distance = light_storage->light_instance_get_base_transform(li).origin.distance_to(camera_position);
+				const float distance = light_storage->light_instance_get_base_transform(li).origin.distance_to(camera_position);
+				if (distance <= CMP_EPSILON) {
+					continue;
+				}
+				if (light_storage->light_is_distance_fade_enabled(base)) {
+					const float fade_start = MIN(light_storage->light_get_distance_fade_begin(base), light_storage->light_get_distance_fade_shadow(base));
+					if (distance >= fade_start + light_storage->light_get_distance_fade_length(base)) {
+						continue;
+					}
+				}
 				candidates.push_back({ li, distance - light_storage->light_get_param(base, RSE::LIGHT_PARAM_RANGE) });
 			}
 			candidates.sort();

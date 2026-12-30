@@ -1836,7 +1836,12 @@ void SSEffects::screen_space_contact_shadows(Ref<RenderSceneBuffersRD> p_render_
 					projected_light.y * p_sscs_buffers.size.height * 0.5,
 					projected_light.z,
 					0);
-			light = light / MAX(Math::abs(light.x), Math::abs(light.y));
+			const real_t projected_extent = MAX(Math::abs(light.x), Math::abs(light.y));
+			if (projected_extent <= CMP_EPSILON) {
+				// A light at the eye has no screen-space ray. Keep the cleared, fully lit layer.
+				continue;
+			}
+			light /= projected_extent;
 
 			bound_start = Vector2i(
 					light.x > 0 && light.x < Math::abs(light.y) ? -1 : 0,

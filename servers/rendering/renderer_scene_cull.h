@@ -155,10 +155,11 @@ public:
 		static constexpr int PLANE_COUNT = 6;
 		BoundPlane planes[PLANE_COUNT];
 #ifdef GODOT_SCENE_CULL_AVX2
-		alignas(32) float simd_nx[8] = {};
-		alignas(32) float simd_ny[8] = {};
-		alignas(32) float simd_nz[8] = {};
-		alignas(32) float simd_neg_d[8] = {};
+		// RendererSceneCull uses the default allocator. Load these with unaligned AVX loads.
+		float simd_nx[8] = {};
+		float simd_ny[8] = {};
+		float simd_nz[8] = {};
+		float simd_neg_d[8] = {};
 #endif
 
 		_ALWAYS_INLINE_ void set_plane(int p_index, const Plane &p_plane) {

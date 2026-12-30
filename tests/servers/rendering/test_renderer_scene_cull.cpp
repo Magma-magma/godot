@@ -37,6 +37,8 @@ TEST_FORCE_LINK(test_renderer_scene_cull)
 
 namespace TestRendererSceneCull {
 
+static_assert(alignof(RendererSceneCull::Frustum) <= Memory::MAX_ALIGN, "Frustum must fit the renderer's default heap alignment.");
+
 RendererSceneCull::Frustum make_frustum(const Plane (&p_planes)[6]) {
 	RendererSceneCull::Frustum frustum;
 	for (int i = 0; i < RendererSceneCull::Frustum::PLANE_COUNT; i++) {
