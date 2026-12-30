@@ -6227,11 +6227,11 @@ void RenderForwardClustered::mesh_generate_pipelines(RID p_mesh, bool p_backgrou
 	RendererRD::MeshStorage *mesh_storage = RendererRD::MeshStorage::get_singleton();
 	RID shadow_mesh = mesh_storage->mesh_get_shadow_mesh(p_mesh);
 	uint32_t surface_count = 0;
+	uint32_t submitted_surfaces = 0;
 	const RID *materials = mesh_storage->mesh_get_surface_count_and_materials(p_mesh, surface_count);
 	Vector<ShaderPipelinePair> pipeline_pairs;
 	for (uint32_t i = 0; i < surface_count; i++) {
 		if (materials[i].is_null()) {
-			PipelineTraceRD::skipped_mesh_surface();
 			continue;
 		}
 
@@ -6239,7 +6239,6 @@ void RenderForwardClustered::mesh_generate_pipelines(RID p_mesh, bool p_backgrou
 		void *mesh_surface_shadow = mesh_surface;
 		SceneShaderForwardClustered::MaterialData *material = static_cast<SceneShaderForwardClustered::MaterialData *>(material_storage->material_get_data(materials[i], RendererRD::MaterialStorage::SHADER_TYPE_3D));
 		if (material == nullptr || !material->shader_data->is_valid()) {
-			PipelineTraceRD::skipped_mesh_surface();
 			continue;
 		}
 
@@ -6275,12 +6274,16 @@ void RenderForwardClustered::mesh_generate_pipelines(RID p_mesh, bool p_backgrou
 		surface.can_use_lightmap = mesh_storage->mesh_surface_get_format(mesh_surface) & RSE::ARRAY_FORMAT_TEX_UV2;
 		_precompile_surface_shaders(surface.shader, surface.shader_shadow, surface.uses_depth);
 		if (PipelineTraceRD::active()) {
+			submitted_surfaces++;
 			PipelineTraceRD::origin = { 0, p_mesh.get_local_index(), i, materials[i].get_local_index() };
 		}
 		_mesh_compile_pipelines_for_surface(surface, global_pipeline_data_required, RSE::PIPELINE_SOURCE_MESH, p_background_compilation ? nullptr : &pipeline_pairs);
 		if (PipelineTraceRD::active()) {
 			PipelineTraceRD::origin = {};
 		}
+	}
+	if (PipelineTraceRD::active() && submitted_surfaces < surface_count) {
+		PipelineTraceRD::count_skipped_surfaces(surface_count - submitted_surfaces);
 	}
 
 	// Wait for all the pipelines that were compiled. This will force the loader to wait on all ubershader pipelines to be ready.

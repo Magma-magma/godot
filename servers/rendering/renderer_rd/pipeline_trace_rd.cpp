@@ -86,6 +86,7 @@ void PipelineTraceRD::finish() {
 		item["source"] = i;
 		item["ready"] = ready[i].exchange(0);
 		item["pending"] = pending[i].exchange(0);
+		item["failed"] = failed[i].exchange(0);
 		counts.push_back(item);
 	}
 	summary["lookups"] = counts;

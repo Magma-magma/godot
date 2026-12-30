@@ -147,10 +147,10 @@ public:
 		if (clearing) {
 			return;
 		}
-		const bool ready = hash_map.has(p_key);
-		if (ready || compilation_tasks.has(p_key)) {
+		const RID *cached = hash_map.getptr(p_key);
+		if (cached || compilation_tasks.has(p_key)) {
 			if (PipelineTraceRD::active()) {
-				PipelineTraceRD::hit(p_source, ready);
+				PipelineTraceRD::hit(p_source, cached);
 			}
 			return;
 		}
@@ -220,14 +220,14 @@ public:
 	RID get_pipeline(const Key &p_key, bool p_wait_for_compilation, RSE::PipelineSource p_source, bool p_defer_wait = false, const PipelineTraceRD::Draw &p_draw = {}) {
 		if (const RID *pipeline = hash_map.getptr(p_key)) {
 			if (PipelineTraceRD::active()) {
-				PipelineTraceRD::hit(p_source, true);
+				PipelineTraceRD::hit(p_source, pipeline);
 			}
 			return *pipeline;
 		}
 		if (_add_new_pipelines_to_map()) {
 			if (const RID *pipeline = hash_map.getptr(p_key)) {
 				if (PipelineTraceRD::active()) {
-					PipelineTraceRD::hit(p_source, true);
+					PipelineTraceRD::hit(p_source, pipeline);
 				}
 				return *pipeline;
 			}

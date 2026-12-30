@@ -3,6 +3,7 @@
 #include "core/os/os.h"
 #include "core/os/mutex.h"
 #include "core/templates/local_vector.h"
+#include "core/templates/rid.h"
 #include "servers/rendering/rendering_server_enums.h"
 
 #include <atomic>
@@ -35,19 +36,24 @@ private:
 	static inline uint32_t dropped = 0;
 	static inline std::atomic<uint64_t> ready[RSE::PIPELINE_SOURCE_MAX] = {};
 	static inline std::atomic<uint64_t> pending[RSE::PIPELINE_SOURCE_MAX] = {};
+	static inline std::atomic<uint64_t> failed[RSE::PIPELINE_SOURCE_MAX] = {};
 	static inline std::atomic<uint64_t> skipped_mesh_surfaces = 0;
 
 public:
 	static void initialize();
 	static void finish();
 	static thread_local Draw origin;
-	static void skipped_mesh_surface() {
-		if (active()) {
-			skipped_mesh_surfaces.fetch_add(1, std::memory_order_relaxed);
-		}
+	static void count_skipped_surfaces(uint32_t p_count) {
+		skipped_mesh_surfaces.fetch_add(p_count, std::memory_order_relaxed);
 	}
-	static void hit(int p_source, bool p_ready) {
-		(p_ready ? ready : pending)[p_source].fetch_add(1, std::memory_order_relaxed);
+	static void hit(int p_source, const RID *p_cached) {
+		if (!p_cached) {
+			pending[p_source].fetch_add(1, std::memory_order_relaxed);
+		} else if (p_cached->is_valid()) {
+			ready[p_source].fetch_add(1, std::memory_order_relaxed);
+		} else {
+			failed[p_source].fetch_add(1, std::memory_order_relaxed);
+		}
 	}
 	static _FORCE_INLINE_ bool active() { return enabled; }
 	static _FORCE_INLINE_ uint64_t now() { return OS::get_singleton()->get_ticks_usec(); }
