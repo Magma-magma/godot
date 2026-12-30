@@ -1405,6 +1405,11 @@ private:
 		};
 
 		LocalVector<InstanceBuffer> instance_buffers;
+
+		uint64_t get_owned_scratch_size(RenderingDeviceDriver *p_driver) const {
+			// Queue scratch is already counted in device buffer memory.
+			return 0;
+		}
 	};
 
 	struct AccelerationStructureScratch {
