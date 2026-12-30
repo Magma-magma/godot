@@ -1397,6 +1397,10 @@ private:
 		};
 
 		LocalVector<InstanceBuffer> instance_buffers;
+
+		uint64_t get_owned_scratch_size(RenderingDeviceDriver *p_driver) const {
+			return scratch_buffer ? p_driver->buffer_get_allocation_size(scratch_buffer) : 0;
+		}
 	};
 
 	Error _acceleration_structure_scratch_buffer_create(AccelerationStructure *p_acceleration_structure);
@@ -1433,6 +1437,7 @@ public:
 	};
 
 	Error blas_build(RID p_blas);
+	uint64_t blas_get_allocation_size(RID p_blas);
 	Error tlas_build(RID p_tlas, Span<AccelerationStructureInstance> p_instances);
 
 private:
@@ -2099,7 +2104,9 @@ private:
 	Error _buffer_update_bind(RID p_buffer, uint32_t p_offset, uint32_t p_size, const Vector<uint8_t> &p_data);
 
 	RID _blas_create(const TypedArray<RDAccelerationStructureGeometry> &p_geometries, BitField<AccelerationStructureFlagBits> p_flags);
+	RID _blas_create_triangles(RID p_vertex_buffer, uint32_t p_vertex_offset, uint32_t p_vertex_stride, uint32_t p_vertex_count, DataFormat p_vertex_format, BitField<AccelerationStructureGeometryFlagBits> p_geom_flags, BitField<AccelerationStructureFlagBits> p_as_flags);
 	Error _tlas_build(RID p_tlas, const TypedArray<RDAccelerationStructureInstance> &p_instances);
+	Error _tlas_build_packed(RID p_tlas, const Vector<float> &p_xforms, const Vector<int64_t> &p_blases, const Vector<int32_t> &p_flags, HitShaderBindingTableRange p_hit_sbt_range, uint32_t p_mask = 0xFF);
 
 	Error _hit_sbt_range_update(RID p_hit_sbt, HitShaderBindingTableRange p_range, uint32_t p_offset, const Vector<int32_t> &p_hit_group_indices);
 
