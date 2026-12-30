@@ -44,6 +44,8 @@
 class JoltShapedObject3D;
 
 class JoltShape3D {
+	friend class JoltCollisionTrace;
+
 protected:
 	HashMap<JoltShapedObject3D *, int> ref_counts_by_owner;
 	Mutex jolt_ref_mutex;

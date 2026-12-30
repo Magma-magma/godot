@@ -30,12 +30,14 @@
 
 #include "register_types.h"
 
+#include "jolt_collision_trace.h"
 #include "jolt_globals.h"
 #include "jolt_physics_server_3d.h"
 #include "jolt_project_settings.h"
 
 #include "core/config/project_settings.h"
 #include "core/object/callable_mp.h"
+#include "core/object/class_db.h"
 #include "servers/physics_3d/physics_server_3d_manager.h"
 #include "servers/physics_3d/physics_server_3d_wrap_mt.h"
 
@@ -57,6 +59,9 @@ void initialize_jolt_physics_module(ModuleInitializationLevel p_level) {
 	}
 
 	jolt_initialize();
+#ifdef WINDOWS_ENABLED
+	GDREGISTER_CLASS(JoltCollisionTrace);
+#endif
 	PhysicsServer3DManager::get_singleton()->register_server(PhysicsServer3DManager::JOLT_PHYSICS_NAME, callable_mp_static(&create_jolt_physics_server));
 	JoltProjectSettings::register_settings();
 }
@@ -67,4 +72,7 @@ void uninitialize_jolt_physics_module(ModuleInitializationLevel p_level) {
 	}
 
 	jolt_deinitialize();
+#ifdef WINDOWS_ENABLED
+	JoltCollisionTrace::finish();
+#endif
 }

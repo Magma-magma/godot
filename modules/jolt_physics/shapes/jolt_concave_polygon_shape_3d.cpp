@@ -30,9 +30,11 @@
 
 #include "jolt_concave_polygon_shape_3d.h"
 
+#include "../jolt_collision_trace.h"
 #include "../jolt_project_settings.h"
 #include "../misc/jolt_type_conversions.h"
 
+#include <Jolt/Core/StreamOut.h>
 #include <Jolt/Physics/Collision/Shape/MeshShape.h>
 
 JPH::ShapeRefC JoltConcavePolygonShape3D::_build() const {
@@ -55,6 +57,10 @@ JPH::ShapeRefC JoltConcavePolygonShape3D::_build() const {
 
 JPH::ShapeSettings::ShapeResult JoltConcavePolygonShape3D::_create_mesh() const {
 	const int vertex_count = (int)faces.size();
+#ifdef WINDOWS_ENABLED
+	const int face_count = vertex_count / 3;
+	JoltCollisionTrace::record(JoltCollisionTrace::BUILD, face_count);
+#endif
 	JPH::TriangleList jolt_faces;
 	jolt_faces.reserve((size_t)vertex_count / 3);
 
@@ -76,11 +82,33 @@ JPH::ShapeSettings::ShapeResult JoltConcavePolygonShape3D::_create_mesh() const 
 				triangle_index++);
 	}
 
+#ifdef WINDOWS_ENABLED
+	JoltCollisionTrace::record(JoltCollisionTrace::SETTINGS, face_count);
+#endif
 	JPH::MeshShapeSettings shape_settings(jolt_faces);
 	shape_settings.mActiveEdgeCosThresholdAngle = JoltProjectSettings::active_edge_threshold_cos;
 	shape_settings.mPerTriangleUserData = JoltProjectSettings::enable_ray_cast_face_index;
 
+#ifdef WINDOWS_ENABLED
+	JoltCollisionTrace::record(JoltCollisionTrace::CREATE, face_count);
+	const JPH::ShapeSettings::ShapeResult shape_result = shape_settings.Create();
+	JoltCollisionTrace::record(JoltCollisionTrace::CREATED, face_count);
+	if (JoltCollisionTrace::active()) {
+		// MeshShape writes the tree in one block. Count lengths without copying the payload.
+		struct Measure : JPH::StreamOut {
+			size_t bytes = 0;
+			void WriteBytes(const void *, size_t p_size) override { bytes += p_size; }
+			bool IsFailed() const override { return false; }
+		} measure;
+		if (!shape_result.HasError()) {
+			shape_result.Get()->SaveBinaryState(measure);
+		}
+		JoltCollisionTrace::record(JoltCollisionTrace::BUILT, int(measure.bytes));
+	}
+	return shape_result;
+#else
 	return shape_settings.Create();
+#endif
 }
 
 void JoltConcavePolygonShape3D::prepare_mesh() {
