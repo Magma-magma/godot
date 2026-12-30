@@ -33,6 +33,8 @@
 #include "core/object/worker_thread_pool.h"
 #include "core/os/condition_variable.h"
 #include "core/os/thread_safe.h"
+#include "core/templates/a_hash_map.h"
+#include "core/templates/fixed_vector.h"
 #include "core/templates/local_vector.h"
 #include "core/templates/rb_map.h"
 #include "core/templates/rb_set.h"
@@ -120,8 +122,22 @@ public:
 	};
 
 private:
-	HashMap<RID, HashSet<RID>> dependency_map; // IDs to IDs that depend on it.
-	HashMap<RID, HashSet<RID>> reverse_dependency_map; // Same as above, but in reverse.
+	// An index array has one dependency. Most vertex arrays have only a few.
+	// Reserve hash table storage for resources shared by more than four peers.
+	struct DependencySet {
+		FixedVector<RID, 4> inline_ids;
+		HashSet<RID> hashed_ids;
+
+		void insert(RID p_id);
+		bool erase(RID p_id);
+		bool is_empty() const { return inline_ids.is_empty() && hashed_ids.is_empty(); }
+		HashSet<RID>::Iterator begin() const _LIFETIME_BOUND_ {
+			return inline_ids.is_empty() ? hashed_ids.begin() : HashSet<RID>::Iterator(inline_ids.ptr(), inline_ids.size(), 0);
+		}
+		HashSet<RID>::Iterator end() const { return {}; }
+	};
+	HashMap<RID, DependencySet> dependency_map; // IDs to IDs that depend on it.
+	HashMap<RID, DependencySet> reverse_dependency_map; // Same as above, but in reverse.
 
 	void _add_dependency(RID p_id, RID p_depends_on);
 	void _remove_dependency(RID p_id, RID p_depends_on);
@@ -173,22 +189,24 @@ private:
 		uint32_t block_size = 0;
 		uint64_t max_size = 0;
 		BitField<RDD::BufferUsageBits> usage_bits = {};
-		bool used = false;
+		uint32_t blocks_used = 0;
 	};
 
 	Error _staging_buffer_allocate(StagingBuffers &p_staging_buffers, uint32_t p_amount, uint32_t p_required_align, uint32_t &r_alloc_offset, uint32_t &r_alloc_size, StagingRequiredAction &r_required_action, bool p_can_segment = true);
 	void _staging_buffer_execute_required_action(StagingBuffers &p_staging_buffers, StagingRequiredAction p_required_action);
 	Error _insert_staging_block(StagingBuffers &p_staging_buffers);
+	void _trim_upload_staging_blocks();
 
 	StagingBuffers upload_staging_buffers;
 	StagingBuffers download_staging_buffers;
+	uint32_t upload_peak_blocks = 0;
+	uint32_t upload_frame_count = 0;
 
 	struct Buffer {
 		RDD::BufferID driver_id;
-		uint32_t size = 0;
 		BitField<RDD::BufferUsageBits> usage = {};
-		RDD::MemoryAllocationType alloc_type = {};
 		RDG::ResourceTracker *draw_tracker = nullptr;
+		uint32_t size = 0;
 		int32_t transfer_worker_index = -1;
 		uint64_t transfer_worker_operation = 0;
 	};
@@ -196,11 +214,16 @@ private:
 	RDD::MemoryAllocationType _get_buffer_alloc_type(bool p_has_initial_data, Thread::ID p_thread_id) const;
 
 	Buffer *_get_buffer_from_owner(RID p_buffer);
-	Error _buffer_initialize(Buffer *p_buffer, Span<uint8_t> p_data, uint32_t p_required_align = 32);
+	Error _buffer_initialize(Buffer *p_buffer, Span<uint8_t> p_data, RDD::MemoryAllocationType p_alloc_type, uint32_t p_required_align = 32);
 
 	void update_perf_report();
 	// Flag for batching descriptor sets.
 	bool descriptor_set_batching = true;
+	bool driver_honors_barriers = false;
+	RDD::ShaderChangeInvalidation shader_change_invalidation = RDD::SHADER_CHANGE_INVALIDATION_ALL_BOUND_UNIFORM_SETS;
+#ifdef DEBUG_ENABLED
+	uint32_t max_bound_uniform_sets = 0;
+#endif
 	// When true, the final draw call that copies our offscreen result into the Swapchain is put into its
 	// own cmd buffer, so that the whole rendering can start early instead of having to wait for the
 	// swapchain semaphore to be signaled (which causes bubbles).
@@ -270,6 +293,14 @@ public:
 	 */
 	Error buffer_update(RID p_buffer, uint32_t p_offset, uint32_t p_size, const void *p_data, bool p_skip_check = false);
 	Error buffer_clear(RID p_buffer, uint32_t p_offset, uint32_t p_size);
+	// Synchronous native reads. Output vectors must stay alive until the call returns.
+	struct BufferReadback {
+		RID buffer;
+		Vector<uint8_t> *data = nullptr;
+		uint32_t offset = 0;
+		uint32_t size = 0;
+	};
+	Error buffer_get_data_batch(Span<BufferReadback> p_reads);
 	Vector<uint8_t> buffer_get_data(RID p_buffer, uint32_t p_offset = 0, uint32_t p_size = 0); // This causes stall, only use to retrieve large buffers for saving.
 	Error buffer_get_data_async(RID p_buffer, const Callable &p_callback, uint32_t p_offset = 0, uint32_t p_size = 0);
 	uint64_t buffer_get_device_address(RID p_buffer);
@@ -322,6 +353,9 @@ public:
 	};
 
 	Error driver_callback_add(RDD::DriverCallback p_callback, void *p_userdata, VectorView<CallbackResource> p_resources);
+	void driver_callback_on_frame_complete(const Callable &p_callback);
+	// Record a dispatch inside a driver callback. The callback declares its resource usages to the graph.
+	void driver_callback_dispatch(RDD::CommandBufferID p_command_buffer, RID p_pipeline, RID p_uniform_set, uint32_t p_x_groups, uint32_t p_y_groups);
 
 	/*****************/
 	/**** TEXTURE ****/
@@ -342,11 +376,11 @@ public:
 	struct Texture {
 		struct SharedFallback {
 			uint32_t revision = 1;
+			bool raw_reinterpretation = false;
 			RDD::TextureID texture;
 			RDG::ResourceTracker *texture_tracker = nullptr;
 			RDD::BufferID buffer;
 			RDG::ResourceTracker *buffer_tracker = nullptr;
-			bool raw_reinterpretation = false;
 		};
 
 		RDD::TextureID driver_id;
@@ -372,10 +406,10 @@ public:
 		bool is_subsampled = false;
 		bool has_initial_data = false;
 		bool pending_clear = false;
+		bool bound = false; // Bound to framebuffer.
 
 		BitField<RDD::TextureAspectBits> read_aspect_flags = {};
 		BitField<RDD::TextureAspectBits> barrier_aspect_flags = {};
-		bool bound = false; // Bound to framebuffer.
 		RID owner;
 
 		RDG::ResourceTracker *draw_tracker = nullptr;
@@ -421,7 +455,7 @@ public:
 	Error _texture_initialize(RID p_texture, uint32_t p_layer, const Vector<uint8_t> &p_data, RDD::TextureLayout p_dst_layout, bool p_immediate_flush);
 	void _texture_check_shared_fallback(Texture *p_texture);
 	void _texture_update_shared_fallback(RID p_texture_rid, Texture *p_texture, bool p_for_writing);
-	void _texture_free_shared_fallback(Texture *p_texture);
+	void _texture_free_shared_fallback(Texture::SharedFallback *p_fallback);
 	void _texture_copy_shared(RID p_src_texture_rid, Texture *p_src_texture, RID p_dst_texture_rid, Texture *p_dst_texture);
 	void _texture_create_reinterpret_buffer(Texture *p_texture);
 	void _texture_check_pending_clear(RID p_texture_rid, Texture *p_texture);
@@ -478,6 +512,7 @@ public:
 	bool texture_is_shared(RID p_texture);
 	bool texture_is_valid(RID p_texture);
 	TextureFormat texture_get_format(RID p_texture);
+	RDD::TextureSubresourceRange texture_get_subresource_range(RID p_texture);
 	TextureSamples texture_get_nearest_supported_samples(const TextureFormat &p_format);
 	Size2i texture_size(RID p_texture);
 #ifndef DISABLE_DEPRECATED
@@ -822,17 +857,19 @@ private:
 	HashMap<VertexFormatID, VertexDescriptionCache> vertex_formats;
 
 	struct VertexArray {
-		RID buffer;
 		VertexFormatID description;
 		int vertex_count = 0;
 		uint32_t max_instances_allowed = 0;
+		bool has_dynamic_buffers = false;
 
 		Vector<RDD::BufferID> buffers; // Not owned, just referenced.
 		Vector<RDG::ResourceTracker *> draw_trackers; // Not owned, just referenced.
 		Vector<uint64_t> offsets;
-		Vector<int32_t> transfer_worker_indices;
-		Vector<uint64_t> transfer_worker_operations;
-		HashSet<RID> untracked_buffers;
+		struct PendingTransfer {
+			uint32_t worker_index;
+			uint64_t operation;
+		};
+		Vector<PendingTransfer> pending_transfers;
 	};
 
 	RID_Owner<VertexArray, true> vertex_array_owner;
@@ -847,7 +884,6 @@ private:
 	RID_Owner<IndexBuffer, true> index_buffer_owner;
 
 	struct IndexArray {
-		uint32_t max_index = 0; // Remember the maximum index here too, for validation.
 		RDD::BufferID driver_id; // Not owned, inherited from index buffer.
 		RDG::ResourceTracker *draw_tracker = nullptr; // Not owned, inherited from index buffer.
 		uint32_t offset = 0;
@@ -1140,7 +1176,6 @@ public:
 	RID shader_create_from_bytecode_with_samplers(const Vector<uint8_t> &p_shader_binary, RID p_placeholder = RID(), const Vector<PipelineImmutableSampler> &p_immutable_samplers = Vector<PipelineImmutableSampler>());
 
 private:
-	static const uint32_t MAX_UNIFORM_SETS = 16;
 	static const uint32_t MAX_PUSH_CONSTANT_SIZE = 128;
 
 	// This structure contains the descriptor set. They _need_ to be allocated
@@ -1153,8 +1188,7 @@ private:
 
 	struct UniformSet {
 		uint32_t format = 0;
-		RID shader_id;
-		uint32_t shader_set = 0;
+		uint32_t dynamic_buffer_count = 0;
 		RDD::UniformSetID driver_id;
 		struct AttachableTexture {
 			uint32_t bind = 0;
@@ -1166,18 +1200,20 @@ private:
 			RID texture;
 		};
 
-		LocalVector<AttachableTexture> attachable_textures; // Used for validation.
 		Vector<RDG::ResourceTracker *> draw_trackers;
 		Vector<RDG::ResourceUsage> draw_trackers_usage;
-		HashMap<RID, RDG::ResourceUsage> untracked_usage;
+		LocalVector<AttachableTexture> attachable_textures; // Used for validation.
 		LocalVector<SharedTexture> shared_textures_to_update;
 		LocalVector<RID> pending_clear_textures;
+		AHashMap<RID, RDG::ResourceUsage> untracked_usage;
 		Vector<RID> acceleration_structures; // Used for validation.
 		InvalidationCallback invalidated_callback = nullptr;
 		void *invalidated_callback_userdata = nullptr;
 
 		// Stored for uniform set re-creation during texture replacement.
 		LocalVector<Uniform> bound_uniforms;
+		RID shader_id;
+		uint32_t shader_set = 0;
 		bool is_linear_pool = false;
 	};
 
@@ -1224,7 +1260,6 @@ private:
 		struct Validation {
 			FramebufferFormatID framebuffer_format;
 			uint32_t render_pass = 0;
-			uint32_t dynamic_state = 0;
 			VertexFormatID vertex_format;
 			bool uses_restart_indices = false;
 			uint32_t primitive_minimum = 0;
@@ -1244,6 +1279,7 @@ private:
 	RID_Owner<RenderPipeline, true> render_pipeline_owner;
 
 	bool pipeline_cache_enabled = false;
+	BinaryMutex pipeline_cache_mutex;
 	size_t pipeline_cache_size = 0;
 	String pipeline_cache_file_path;
 	WorkerThreadPool::TaskID pipeline_cache_save_task = WorkerThreadPool::INVALID_TASK_ID;
@@ -1349,7 +1385,6 @@ private:
 
 		// --- Bottom Level ---
 		Vector<RDG::ResourceTracker *> draw_trackers;
-		HashSet<RID> untracked_buffers;
 
 		// --- Top Level ---
 		uint32_t max_instance_count = 0;
@@ -1444,32 +1479,37 @@ public:
 	/*************************/
 
 private:
-	// Draw list contains both the command buffer
-	// used for drawing as well as a LOT of
-	// information used for validation. This
-	// validation is cheap so most of it can
-	// also run in release builds.
-
-	struct DrawList {
-		Rect2i viewport;
-		bool active = false;
-
+	struct ListBindings {
 		struct SetState {
 			uint32_t pipeline_expected_format = 0;
 			uint32_t uniform_set_format = 0;
 			RDD::UniformSetID uniform_set_driver_id;
 			RID uniform_set;
-			bool bound = false;
 		};
 
-		struct State {
-			SetState sets[MAX_UNIFORM_SETS];
-			uint32_t set_count = 0;
-			RID pipeline;
-			RID pipeline_shader;
-			RDD::ShaderID pipeline_shader_driver_id;
-			uint32_t pipeline_shader_layout_hash = 0;
-			uint32_t pipeline_push_constant_size = 0;
+		static_assert(MAX_UNIFORM_SETS < 32);
+		SetState sets[MAX_UNIFORM_SETS];
+		uint32_t set_count = 0;
+		uint32_t required_sets = 0;
+		uint32_t bound_sets = 0;
+		RID pipeline;
+		RID pipeline_shader;
+		RDD::ShaderID pipeline_shader_driver_id;
+		uint32_t pipeline_shader_layout_hash = 0;
+		uint32_t pipeline_push_constant_size = 0;
+	};
+
+	template <typename Pipeline>
+	void _update_list_bindings(ListBindings &r_state, const Pipeline &p_pipeline);
+	template <bool p_compute>
+	bool _bind_uniform_sets(ListBindings &r_state);
+	void _draw_list_bind_uniform_set(const UniformSet *uniform_set, RID p_uniform_set, uint32_t p_index);
+
+	struct DrawList {
+		Rect2i viewport;
+		bool active = false;
+
+		struct State : public ListBindings {
 			RID vertex_array;
 			RID index_array;
 			uint32_t draw_count = 0;
@@ -1478,21 +1518,14 @@ private:
 #ifdef DEBUG_ENABLED
 		struct Validation {
 			// Actual render pass values.
-			uint32_t dynamic_state = 0;
 			VertexFormatID vertex_format = INVALID_ID;
 			uint32_t vertex_array_size = 0;
 			uint32_t vertex_max_instances_allowed = 0xFFFFFFFF;
 			bool index_buffer_uses_restart_indices = false;
 			uint32_t index_array_count = 0;
-			uint32_t index_array_max_index = 0;
-			Vector<uint32_t> set_formats;
-			Vector<bool> set_bound;
-			Vector<RID> set_rids;
 			// Last pipeline set values.
 			bool pipeline_active = false;
-			uint32_t pipeline_dynamic_state = 0;
 			VertexFormatID pipeline_vertex_format = INVALID_ID;
-			RID pipeline_shader;
 			bool pipeline_uses_restart_indices = false;
 			uint32_t pipeline_primitive_divisor = 0;
 			uint32_t pipeline_primitive_minimum = 0;
@@ -1563,6 +1596,8 @@ public:
 	void draw_list_set_blend_constants(DrawListID p_list, const Color &p_color);
 	void draw_list_bind_render_pipeline(DrawListID p_list, RID p_render_pipeline);
 	void draw_list_bind_uniform_set(DrawListID p_list, RID p_uniform_set, uint32_t p_index);
+	// A cached material set may have been invalidated by a texture replacement.
+	bool draw_list_bind_uniform_set_if_valid(DrawListID p_list, RID p_uniform_set, uint32_t p_index);
 	void draw_list_bind_vertex_array(DrawListID p_list, RID p_vertex_array);
 	void draw_list_bind_vertex_buffers_format(DrawListID p_list, VertexFormatID p_vertex_format, uint32_t p_vertex_count, const Span<RID> &p_vertex_buffers, const Span<uint64_t> &p_offsets = Vector<uint64_t>());
 	void draw_list_bind_index_array(DrawListID p_list, RID p_index_array);
@@ -1614,14 +1649,8 @@ private:
 
 #ifdef DEBUG_ENABLED
 		struct Validation {
-			bool active = true; // Means command buffer was not closed, so you can keep adding things.
-			Vector<uint32_t> set_formats;
-			Vector<bool> set_bound;
-			Vector<RID> set_rids;
 			// Last pipeline set values.
 			bool pipeline_active = false;
-			RID pipeline_shader;
-			uint32_t invalid_set_from = 0;
 			uint32_t pipeline_push_constant_size = 0;
 			bool pipeline_push_constant_supplied = false;
 		} validation;
@@ -1646,22 +1675,8 @@ private:
 
 	struct ComputeList {
 		bool active = false;
-		struct SetState {
-			uint32_t pipeline_expected_format = 0;
-			uint32_t uniform_set_format = 0;
-			RDD::UniformSetID uniform_set_driver_id;
-			RID uniform_set;
-			bool bound = false;
-		};
 
-		struct State {
-			SetState sets[MAX_UNIFORM_SETS];
-			uint32_t set_count = 0;
-			RID pipeline;
-			RID pipeline_shader;
-			RDD::ShaderID pipeline_shader_driver_id;
-			uint32_t pipeline_shader_layout_hash = 0;
-			uint32_t pipeline_push_constant_size = 0;
+		struct State : public ListBindings {
 			uint32_t local_group_size[3] = { 0, 0, 0 };
 			uint8_t push_constant_data[MAX_PUSH_CONSTANT_SIZE] = {};
 			uint32_t push_constant_size = 0;
@@ -1670,13 +1685,8 @@ private:
 
 #ifdef DEBUG_ENABLED
 		struct Validation {
-			Vector<uint32_t> set_formats;
-			Vector<bool> set_bound;
-			Vector<RID> set_rids;
 			// Last pipeline set values.
 			bool pipeline_active = false;
-			RID pipeline_shader;
-			uint32_t invalid_set_from = 0;
 			uint32_t pipeline_push_constant_size = 0;
 			bool pipeline_push_constant_supplied = false;
 		} validation;
@@ -1706,7 +1716,8 @@ private:
 	struct TransferWorker {
 		uint32_t index = 0;
 		RDD::BufferID staging_buffer;
-		uint32_t max_transfer_size = 0;
+		uint32_t staging_buffer_peak = 0;
+		uint32_t staging_buffer_target = 0;
 		uint32_t staging_buffer_size_in_use = 0;
 		uint32_t staging_buffer_size_allocated = 0;
 		RDD::CommandBufferID command_buffer;
@@ -1719,13 +1730,14 @@ private:
 		uint64_t operations_processed = 0;
 		uint64_t operations_submitted = 0;
 		uint64_t operations_counter = 0;
+		uint64_t operation_required = 0;
 		BinaryMutex operations_mutex;
 	};
 
 	TightLocalVector<TransferWorker *> transfer_worker_pool;
 	uint32_t transfer_worker_pool_size = 0;
 	uint32_t transfer_worker_pool_max_size = 1;
-	TightLocalVector<uint64_t> transfer_worker_operation_used_by_draw;
+	SafeFlag new_transfer_requests;
 	LocalVector<uint32_t> transfer_worker_pool_available_list;
 	LocalVector<RDD::TextureBarrier> transfer_worker_pool_texture_barriers;
 	BinaryMutex transfer_worker_pool_mutex;
@@ -1735,7 +1747,7 @@ private:
 	TransferWorker *_acquire_transfer_worker(uint32_t p_transfer_size, uint32_t p_required_align, uint32_t &r_staging_offset);
 	void _release_transfer_worker(TransferWorker *p_transfer_worker);
 	void _end_transfer_worker(TransferWorker *p_transfer_worker);
-	void _submit_transfer_worker(TransferWorker *p_transfer_worker, VectorView<RDD::SemaphoreID> p_signal_semaphores = VectorView<RDD::SemaphoreID>());
+	void _submit_transfer_worker(TransferWorker *p_transfer_worker, bool p_signal_graphics = false);
 	void _wait_for_transfer_worker(TransferWorker *p_transfer_worker);
 	void _flush_barriers_for_transfer_worker(TransferWorker *p_transfer_worker);
 	void _check_transfer_worker_operation(uint32_t p_transfer_worker_index, uint64_t p_transfer_worker_operation);
@@ -1746,6 +1758,7 @@ private:
 	void _submit_transfer_workers(RDD::CommandBufferID p_draw_command_buffer = RDD::CommandBufferID());
 	void _submit_transfer_barriers(RDD::CommandBufferID p_draw_command_buffer);
 	void _wait_for_transfer_workers();
+	void _trim_transfer_worker_buffers();
 	void _free_transfer_workers();
 
 	/***********************/
@@ -1754,10 +1767,9 @@ private:
 
 	bool _texture_make_mutable(Texture *p_texture, RID p_texture_id);
 	bool _buffer_make_mutable(Buffer *p_buffer, RID p_buffer_id);
-	bool _vertex_array_make_mutable(VertexArray *p_vertex_array, RID p_resource_id, RDG::ResourceTracker *p_resource_tracker);
+	bool _track_buffer_dependency(Vector<RDG::ResourceTracker *> &r_trackers, RDG::ResourceTracker *p_resource_tracker);
 	bool _index_array_make_mutable(IndexArray *p_index_array, RDG::ResourceTracker *p_resource_tracker);
 	bool _uniform_set_make_mutable(UniformSet *p_uniform_set, RID p_resource_id, RDG::ResourceTracker *p_resource_tracker);
-	bool _acceleration_structure_make_mutable(AccelerationStructure *p_acceleration_structure, RID p_resource_id, RDG::ResourceTracker *p_resource_tracker);
 	bool _dependency_make_mutable(RID p_id, RID p_resource_id, RDG::ResourceTracker *p_resource_tracker);
 	bool _dependencies_make_mutable_recursive(RID p_id, RDG::ResourceTracker *p_resource_tracker);
 	bool _dependencies_make_mutable(RID p_id, RDG::ResourceTracker *p_resource_tracker);
@@ -1804,15 +1816,25 @@ private:
 	// when the frame is cycled.
 
 	struct Frame {
-		// List in usage order, from last to free to first to free.
-		List<Buffer> buffers_to_dispose_of;
-		List<Texture> textures_to_dispose_of;
-		List<Framebuffer> framebuffers_to_dispose_of;
-		List<RDD::SamplerID> samplers_to_dispose_of;
-		List<Shader> shaders_to_dispose_of;
-		List<UniformSet> uniform_sets_to_dispose_of;
-		List<RenderPipeline> render_pipelines_to_dispose_of;
-		List<ComputePipeline> compute_pipelines_to_dispose_of;
+		// Keep only the data needed to release the driver resources after the frame fence.
+		struct PendingBuffer {
+			RDD::BufferID driver_id;
+			uint64_t size;
+		};
+		struct PendingTexture {
+			RDD::TextureID driver_id;
+			Texture::SharedFallback *shared_fallback;
+			bool bound;
+		};
+		LocalVector<PendingBuffer> buffers_to_dispose_of;
+		LocalVector<Callable> frame_complete_callbacks;
+		LocalVector<PendingTexture> textures_to_dispose_of;
+		LocalVector<RDG::FramebufferCache *> framebuffers_to_dispose_of;
+		LocalVector<RDD::SamplerID> samplers_to_dispose_of;
+		LocalVector<RDD::ShaderID> shaders_to_dispose_of;
+		LocalVector<RDD::UniformSetID> uniform_sets_to_dispose_of;
+		LocalVector<RDD::PipelineID> render_pipelines_to_dispose_of;
+		LocalVector<RDD::PipelineID> compute_pipelines_to_dispose_of;
 		List<AccelerationStructure> acceleration_structures_to_dispose_of;
 		List<RaytracingPipeline> raytracing_pipelines_to_dispose_of;
 
@@ -1840,17 +1862,20 @@ private:
 		LocalVector<RDD::CommandBufferID> gfx_split_buffers;
 		uint32_t gfx_split_used = 0;
 
-		// Optional per-semaphore pipeline wait stage masks paired with semaphores_to_wait_on.
-		LocalVector<BitField<RDD::PipelineStageBits>> semaphores_to_wait_stages;
+		// Only the first semaphore of the opaque segment can have a narrower wait.
+		BitField<RDD::PipelineStageBits> first_wait_stages;
 
 		// Dedicated async compute pool, command buffers, and cross-queue semaphores (optional, Vulkan/D3D12).
 		RDD::CommandPoolID async_command_pool;
 		RDG::CommandBufferPool async_command_buffer_pool;
-		LocalVector<RDD::CommandBufferID> async_cmd_buffers;
-		LocalVector<RDD::SemaphoreID> async_sem_to_compute;
-		LocalVector<RDD::SemaphoreID> async_sem_to_gfx;
+		struct AsyncSlot {
+			RDD::CommandBufferID commands;
+			RDD::SemaphoreID to_compute;
+			RDD::SemaphoreID after_upload;
+			RDD::SemaphoreID to_graphics;
+		};
+		LocalVector<AsyncSlot> async_slots;
 		uint32_t async_slots_used = 0;
-		uint32_t async_active_slot = 0;
 		RDD::SemaphoreID async_pending_wait_semaphore;
 
 		// Signaled by the command buffer submission. Present must wait on this semaphore.
@@ -1866,9 +1891,9 @@ private:
 		// Swap chains prepared for drawing during the frame that must be presented.
 		LocalVector<RDD::SwapChainID> swap_chains_to_present;
 
-		// Semaphores the transfer workers can use to wait before rendering the frame.
-		// This must have the same size of the transfer worker pool.
-		TightLocalVector<RDD::SemaphoreID> transfer_worker_semaphores;
+		// A worker can submit more than once before graphics has consumed its first signal.
+		LocalVector<RDD::SemaphoreID> transfer_semaphores;
+		uint32_t transfer_semaphores_used = 0;
 
 		// Extra command buffer pool used for driver workarounds or to reduce GPU bubbles by
 		// splitting the final render pass to the swapchain into its own cmd buffer.
@@ -1997,9 +2022,19 @@ public:
 	void draw_command_begin_label(const Span<char> p_label_name, const Color &p_color = Color(1, 1, 1, 1));
 	void draw_command_end_label();
 
+	enum GpuHardwareTier {
+		GPU_TIER_LOW = 0,
+		GPU_TIER_MEDIUM = 1,
+		GPU_TIER_HIGH = 2,
+		GPU_TIER_ULTRA = 3,
+	};
+
 	String get_device_vendor_name() const;
 	String get_device_name() const;
 	RenderingDeviceEnums::DeviceType get_device_type() const;
+	uint64_t get_device_local_memory_bytes() const;
+	int get_gpu_hardware_tier();
+	String get_gpu_hardware_tier_name();
 	String get_device_api_name() const;
 	String get_device_api_version() const;
 	String get_device_pipeline_cache_uuid() const;
@@ -2115,6 +2150,7 @@ VARIANT_ENUM_CAST(RenderingDevice::Limit)
 VARIANT_ENUM_CAST(RenderingDevice::MemoryType)
 VARIANT_ENUM_CAST(RenderingDevice::Features)
 VARIANT_ENUM_CAST(RenderingDevice::BreadcrumbMarker)
+VARIANT_ENUM_CAST(RenderingDevice::GpuHardwareTier)
 VARIANT_BITFIELD_CAST(RenderingDevice::DrawFlags);
 
 #ifndef DISABLE_DEPRECATED

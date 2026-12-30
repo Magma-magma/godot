@@ -77,16 +77,18 @@ vec4 get_glow_color(vec2 uv) {
 uniform sampler2D source_color_correction; //texunit:2
 
 vec3 apply_color_correction(vec3 color) {
-	color.r = texture(source_color_correction, vec2(color.r, 0.0f)).r;
-	color.g = texture(source_color_correction, vec2(color.g, 0.0f)).g;
-	color.b = texture(source_color_correction, vec2(color.b, 0.0f)).b;
-	return color;
+	float width = float(textureSize(source_color_correction, 0).x);
+	vec3 uv = (color * (width - 1.0f) + 0.5f) / width;
+	return vec3(textureLod(source_color_correction, vec2(uv.r, 0.0f), 0.0f).r,
+			textureLod(source_color_correction, vec2(uv.g, 0.0f), 0.0f).g,
+			textureLod(source_color_correction, vec2(uv.b, 0.0f), 0.0f).b);
 }
 #else
 uniform sampler3D source_color_correction; //texunit:2
 
 vec3 apply_color_correction(vec3 color) {
-	return textureLod(source_color_correction, color, 0.0).rgb;
+	vec3 size = vec3(textureSize(source_color_correction, 0));
+	return textureLod(source_color_correction, (color * (size - 1.0f) + 0.5f) / size, 0.0f).rgb;
 }
 #endif // USE_1D_LUT
 #endif // USE_COLOR_CORRECTION

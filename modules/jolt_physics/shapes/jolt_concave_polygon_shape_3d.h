@@ -36,12 +36,18 @@ class JoltConcavePolygonShape3D final : public JoltShape3D {
 	AABB aabb;
 	PackedVector3Array faces;
 	bool back_face_collision = false;
+	String preparation_error;
 
 	virtual JPH::ShapeRefC _build() const override;
+	JPH::ShapeSettings::ShapeResult _create_mesh() const;
 
 	AABB _calculate_aabb() const;
 
 public:
+	bool needs_preparation() {
+		MutexLock lock(jolt_ref_mutex);
+		return jolt_ref == nullptr && preparation_error.is_empty();
+	}
 	virtual ShapeType get_type() const override { return ShapeType::SHAPE_CONCAVE_POLYGON; }
 	virtual bool is_convex() const override { return false; }
 	virtual bool has_back_face_collision() const override { return back_face_collision; }
@@ -53,6 +59,9 @@ public:
 	virtual void set_margin(float p_margin) override {}
 
 	virtual AABB get_aabb() const override { return aabb; }
+
+	int get_vertex_count() const { return (int)faces.size(); }
+	void prepare_mesh();
 
 	String to_string() const;
 };

@@ -1,0 +1,111 @@
+#[compute]
+
+#version 450
+
+#VERSION_DEFINES
+
+layout(local_size_x = 64) in;
+
+// One workgroup per surface. The output for each LOD can hold every instance
+// in that batch, so the draw needs no prefix scan or CPU count readback.
+struct Job {
+	vec4 row_x;
+	vec4 row_y;
+	vec4 row_z;
+	vec4 center_margin;
+	vec4 extent; // local half-extents, camera billboard cutoff in meters
+	uvec4 source; // first vec4, stride in vec4s, count, optional card data offset
+	uvec4 draws; // first instance, first command, level count, first index count
+	vec4 lod_distances;
+	uvec4 lod_counts;
+};
+
+layout(set = 0, binding = 0, std430) readonly restrict buffer Jobs {
+	Job data[];
+} jobs;
+layout(set = 0, binding = 1, std430) readonly restrict buffer Sources {
+	vec4 data[];
+} sources;
+layout(set = 0, binding = 2, std430) writeonly restrict buffer Visible {
+	vec4 data[];
+} visible;
+layout(set = 0, binding = 3, std430) writeonly restrict buffer Commands {
+	uint data[];
+} commands;
+
+layout(push_constant, std430) uniform Params {
+	vec4 planes[6];
+	vec4 eye_focal;
+	uvec4 range;
+} params;
+
+shared uint counts[5];
+
+void main() {
+	uint lane = gl_LocalInvocationIndex;
+	Job job = jobs.data[params.range.x + gl_WorkGroupID.x];
+	if (lane < job.draws.z) {
+		counts[lane] = 0u;
+	}
+	barrier();
+
+	for (uint i = lane; i < job.source.z; i += 64u) {
+		uint base = job.source.x + i * job.source.y;
+		vec4 a = sources.data[base];
+		vec4 b = sources.data[base + 1u];
+		vec4 c = sources.data[base + 2u];
+		mat3 global = transpose(mat3(job.row_x.xyz, job.row_y.xyz, job.row_z.xyz));
+		mat3 basis = global * transpose(mat3(a.xyz, b.xyz, c.xyz));
+		vec3 root = global * vec3(a.w, b.w, c.w) + vec3(job.row_x.w, job.row_y.w, job.row_z.w);
+		vec3 center = basis * job.center_margin.xyz + root;
+		vec3 extent = abs(basis[0]) * job.extent.x + abs(basis[1]) * job.extent.y + abs(basis[2]) * job.extent.z;
+		bool outside = false;
+		for (uint plane = 0u; plane < 6u; plane++) {
+			vec4 p = params.planes[plane];
+			if (dot(p.xyz, center) - p.w > dot(abs(p.xyz), extent) + job.center_margin.w) {
+				outside = true;
+				break;
+			}
+		}
+		if (outside) {
+			continue;
+		}
+		if (job.source.w != 0u) {
+			vec3 card = sources.data[base + job.source.w].xyz;
+			// The optional card limit requires nonnegative start, end and fade values.
+			if (all(greaterThanEqual(card, vec3(0.0)))) {
+				float end_m = min(min(card.y, job.extent.w), card.x * params.eye_focal.w * (1.0 + card.z));
+				if (distance(root, params.eye_focal.xyz) >= end_m + 0.01) {
+					continue;
+				}
+			}
+		}
+
+		uint level = 0u;
+		if (job.draws.z > 1u) {
+			vec3 d = max(abs(params.eye_focal.xyz - center) - extent, vec3(0.0));
+			float scale = max(length(basis[0]), max(length(basis[1]), length(basis[2])));
+			float distance_to_box = length(d);
+			while (level + 1u < job.draws.z && distance_to_box >= job.lod_distances[level] * scale) {
+				level++;
+			}
+		}
+		uint offset = atomicAdd(counts[level], 1u);
+		uint dst = (job.draws.x + level * job.source.z + offset) * job.source.y;
+		visible.data[dst] = a;
+		visible.data[dst + 1u] = b;
+		visible.data[dst + 2u] = c;
+		for (uint row = 3u; row < job.source.y; row++) {
+			visible.data[dst + row] = sources.data[base + row];
+		}
+	}
+	barrier();
+	if (lane < job.draws.z) {
+		uint cmd = (job.draws.y + lane) * 5u;
+		commands.data[cmd] = lane == 0u ? job.draws.w : job.lod_counts[lane - 1u];
+		commands.data[cmd + 1u] = counts[lane];
+		commands.data[cmd + 2u] = 0u;
+		commands.data[cmd + 3u] = 0u;
+		commands.data[cmd + 4u] = 0u;
+	}
+}

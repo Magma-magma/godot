@@ -134,6 +134,13 @@ class RendererCanvasRenderRD : public RendererCanvasRender {
 		uint32_t lcd_blend = 0;
 		uint32_t ubershader = 0;
 
+		bool operator==(const PipelineKey &p_other) const {
+			return variant == p_other.variant && framebuffer_format_id == p_other.framebuffer_format_id &&
+					vertex_format_id == p_other.vertex_format_id && render_primitive == p_other.render_primitive &&
+					shader_specialization.packed_0 == p_other.shader_specialization.packed_0 &&
+					lcd_blend == p_other.lcd_blend && ubershader == p_other.ubershader;
+		}
+
 		uint32_t hash() const {
 			uint32_t h = hash_murmur3_one_32(variant);
 			h = hash_murmur3_one_32(framebuffer_format_id, h);
@@ -155,7 +162,7 @@ class RendererCanvasRenderRD : public RendererCanvasRender {
 
 		String code;
 		RID version;
-		PipelineHashMapRD<PipelineKey, CanvasShaderData, void (CanvasShaderData::*)(PipelineKey)> pipeline_hash_map;
+		PipelineHashMapRD<PipelineKey, CanvasShaderData, RID (CanvasShaderData::*)(PipelineKey)> pipeline_hash_map;
 
 		static const uint32_t VERTEX_INPUT_MASKS_SIZE = SHADER_VARIANT_MAX * 2;
 		std::atomic<uint64_t> vertex_input_masks[VERTEX_INPUT_MASKS_SIZE] = {};
@@ -166,7 +173,7 @@ class RendererCanvasRenderRD : public RendererCanvasRender {
 		bool uses_time = false;
 
 		void _clear_vertex_input_mask_cache();
-		void _create_pipeline(PipelineKey p_pipeline_key);
+		RID _create_pipeline(PipelineKey p_pipeline_key);
 		virtual void set_code(const String &p_Code);
 		virtual bool is_animated() const;
 		virtual bool casts_shadows() const;

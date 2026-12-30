@@ -613,7 +613,14 @@ if env["precision"] == "double":
     env.Append(CPPDEFINES=["REAL_T_IS_DOUBLE"])
 
 if env["use_streamline"]:
-    if env["platform"] == "windows":
+    if (
+        env["platform"] == "windows"
+        and env["arch"] == "x86_64"
+        and env["rendering_device"]
+        and (env["forward_plus_renderer"] or env["forward_mobile_renderer"])
+        and env["vulkan"]
+        and env["use_volk"]
+    ):
         env.AppendUnique(CPPDEFINES=["STREAMLINE_ENABLED"])
     else:
         env["use_streamline"] = False

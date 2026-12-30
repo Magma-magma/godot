@@ -222,6 +222,11 @@ private:
 	float adjustment_saturation = 1.0;
 	bool use_1d_color_correction = true;
 	Ref<Texture> adjustment_color_correction;
+	float adjustment_color_correction_intensity = 1.0;
+	Ref<Texture> adjustment_color_correction_secondary;
+	float adjustment_color_correction_blend = 0.0;
+	float adjustment_sharpen = 0.0;
+	float adjustment_local_exposure = 0.0;
 	void _update_adjustment();
 
 protected:
@@ -448,6 +453,16 @@ public:
 	float get_adjustment_saturation() const;
 	void set_adjustment_color_correction(Ref<Texture> p_color_correction);
 	Ref<Texture> get_adjustment_color_correction() const;
+	void set_adjustment_color_correction_intensity(float p_intensity);
+	float get_adjustment_color_correction_intensity() const;
+	void set_adjustment_color_correction_secondary(Ref<Texture> p_color_correction);
+	Ref<Texture> get_adjustment_color_correction_secondary() const;
+	void set_adjustment_color_correction_blend(float p_blend);
+	float get_adjustment_color_correction_blend() const;
+	void set_adjustment_sharpen(float p_sharpen);
+	float get_adjustment_sharpen() const;
+	void set_adjustment_local_exposure(float p_local_exposure);
+	float get_adjustment_local_exposure() const;
 
 	Environment();
 	~Environment();

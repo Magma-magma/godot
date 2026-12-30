@@ -30,7 +30,6 @@
 
 #include "taa.h"
 
-#include "servers/rendering/renderer_rd/effects/copy_effects.h"
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
 #include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
 
@@ -39,9 +38,11 @@ using namespace RendererRD;
 TAA::TAA() {
 	Vector<String> taa_modes;
 	taa_modes.push_back("\n#define MODE_TAA_RESOLVE");
+	taa_modes.push_back("\n#define MODE_TAA_COPY");
 	taa_shader.initialize(taa_modes);
 	shader_version = taa_shader.version_create();
 	pipeline = RD::get_singleton()->compute_pipeline_create(taa_shader.version_get_shader(shader_version, 0));
+	copy_pipeline = RD::get_singleton()->compute_pipeline_create(taa_shader.version_get_shader(shader_version, 1));
 }
 
 TAA::~TAA() {
@@ -88,11 +89,13 @@ void TAA::resolve(RID p_frame, RID p_temp, RID p_depth, RID p_velocity, RID p_pr
 }
 
 void TAA::process(Ref<RenderSceneBuffersRD> p_render_buffers, RD::DataFormat p_format, float p_z_near, float p_z_far) {
-	CopyEffects *copy_effects = CopyEffects::get_singleton();
+	RD *rd = RD::get_singleton();
+	UniformSetCacheRD *uniform_set_cache = UniformSetCacheRD::get_singleton();
+	RID copy_shader = taa_shader.version_get_shader(shader_version, 1);
+	ERR_FAIL_COND(copy_shader.is_null());
 
 	uint32_t view_count = p_render_buffers->get_view_count();
 	Size2i internal_size = p_render_buffers->get_internal_size();
-	Size2i target_size = p_render_buffers->get_target_size();
 
 	bool just_allocated = false;
 	if (!p_render_buffers->has_texture(SNAME("taa"), SNAME("history"))) {
@@ -115,15 +118,31 @@ void TAA::process(Ref<RenderSceneBuffersRD> p_render_buffers, RD::DataFormat p_f
 		RID taa_history = p_render_buffers->get_texture_slice(SNAME("taa"), SNAME("history"), v, 0);
 		RID taa_prev_velocity = p_render_buffers->get_texture_slice(SNAME("taa"), SNAME("prev_velocity"), v, 0);
 
+		RID color_source = internal_texture;
+		RID color_target = taa_history;
 		if (!just_allocated) {
 			RID depth_texture = p_render_buffers->get_depth_texture(v);
 			RID taa_temp = p_render_buffers->get_texture_slice(SNAME("taa"), SNAME("temp"), v, 0);
 			resolve(internal_texture, taa_temp, depth_texture, velocity_buffer, taa_prev_velocity, taa_history, Size2(internal_size.x, internal_size.y), p_z_near, p_z_far);
-			copy_effects->copy_to_rect(taa_temp, internal_texture, Rect2(0, 0, internal_size.x, internal_size.y));
+			color_source = taa_temp;
+			color_target = internal_texture;
 		}
 
-		copy_effects->copy_to_rect(internal_texture, taa_history, Rect2(0, 0, internal_size.x, internal_size.y));
-		copy_effects->copy_to_rect(velocity_buffer, taa_prev_velocity, Rect2(0, 0, target_size.x, target_size.y));
+		// Resolve reads reprojected velocities. Wait until it finishes before replacing the previous frame.
+		RD::Uniform source(RD::UNIFORM_TYPE_IMAGE, 0, color_source);
+		RD::Uniform velocity(RD::UNIFORM_TYPE_IMAGE, 1, velocity_buffer);
+		RD::Uniform target(RD::UNIFORM_TYPE_IMAGE, 2, color_target);
+		RD::Uniform prev_velocity(RD::UNIFORM_TYPE_IMAGE, 3, taa_prev_velocity);
+		RD::ComputeListID list = rd->compute_list_begin();
+		rd->compute_list_bind_compute_pipeline(list, copy_pipeline);
+		rd->compute_list_bind_uniform_set(list, uniform_set_cache->get_cache(copy_shader, 0, source, velocity, target, prev_velocity), 0);
+		rd->compute_list_dispatch_threads(list, internal_size.x, internal_size.y, 1);
+		rd->compute_list_end();
+	}
+
+	if (!just_allocated) {
+		// The resolve output already contains next frame's history for every view.
+		p_render_buffers->swap_textures(SNAME("taa"), SNAME("history"), SNAME("temp"));
 	}
 
 	RD::get_singleton()->draw_command_end_label();

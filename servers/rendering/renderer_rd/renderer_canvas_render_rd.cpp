@@ -494,7 +494,7 @@ RID RendererCanvasRenderRD::_get_pipeline_specialization_or_ubershader(CanvasSha
 
 		bool wait_for_compilation = r_pipeline_key.ubershader || ubershader_iterations == 1;
 		RSE::PipelineSource source = RSE::PIPELINE_SOURCE_CANVAS;
-		RID pipeline = p_shader_data->pipeline_hash_map.get_pipeline(r_pipeline_key, r_pipeline_key.hash(), wait_for_compilation, source);
+		RID pipeline = p_shader_data->pipeline_hash_map.get_pipeline(r_pipeline_key, wait_for_compilation, source);
 		if (pipeline.is_valid()) {
 			return pipeline;
 		}
@@ -1487,7 +1487,7 @@ void RendererCanvasRenderRD::CanvasShaderData::_clear_vertex_input_mask_cache() 
 	}
 }
 
-void RendererCanvasRenderRD::CanvasShaderData::_create_pipeline(PipelineKey p_pipeline_key) {
+RID RendererCanvasRenderRD::CanvasShaderData::_create_pipeline(PipelineKey p_pipeline_key) {
 #if PRINT_PIPELINE_COMPILATION_KEYS
 	print_line(
 			"HASH:", p_pipeline_key.hash(),
@@ -1531,12 +1531,11 @@ void RendererCanvasRenderRD::CanvasShaderData::_create_pipeline(PipelineKey p_pi
 	specialization_constants.push_back(sc);
 
 	RID shader_rid = get_shader(p_pipeline_key.variant, p_pipeline_key.ubershader);
-	ERR_FAIL_COND(shader_rid.is_null());
+	ERR_FAIL_COND_V(shader_rid.is_null(), RID());
 
 	RID pipeline = RD::get_singleton()->render_pipeline_create(shader_rid, p_pipeline_key.framebuffer_format_id, p_pipeline_key.vertex_format_id, p_pipeline_key.render_primitive, RD::PipelineRasterizationState(), multisample_state, RD::PipelineDepthStencilState(), blend_state, dynamic_state_flags, 0, specialization_constants);
-	ERR_FAIL_COND(pipeline.is_null());
-
-	pipeline_hash_map.add_compiled_pipeline(p_pipeline_key.hash(), pipeline);
+	ERR_FAIL_COND_V(pipeline.is_null(), RID());
+	return pipeline;
 }
 
 void RendererCanvasRenderRD::CanvasShaderData::set_code(const String &p_code) {
@@ -2323,10 +2322,8 @@ void RendererCanvasRenderRD::_render_batch_items(RenderTarget p_to_render_target
 		if (material_data) {
 			if (material_data->shader_data->version.is_valid() && material_data->shader_data->is_valid()) {
 				shader_data = material_data->shader_data;
-				// Update uniform set.
 				RID uniform_set = texture_storage->render_target_is_using_hdr(p_to_render_target.render_target) ? material_data->uniform_set : material_data->uniform_set_srgb;
-				if (uniform_set.is_valid() && RD::get_singleton()->uniform_set_is_valid(uniform_set)) { // Material may not have a uniform set.
-					RD::get_singleton()->draw_list_bind_uniform_set(draw_list, uniform_set, MATERIAL_UNIFORM_SET);
+				if (uniform_set.is_valid() && RD::get_singleton()->draw_list_bind_uniform_set_if_valid(draw_list, uniform_set, MATERIAL_UNIFORM_SET)) {
 					material_data->set_as_used();
 				}
 			}

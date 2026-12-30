@@ -30,9 +30,34 @@
 
 #include "mesh_storage.h"
 
+#include "core/os/os.h"
+#include "modules/modules_enabled.gen.h"
 #include "servers/rendering/renderer_viewport.h"
 #include "servers/rendering/rendering_server.h"
 #include "servers/rendering/rendering_server_types.h"
+
+#ifdef MODULE_MESHOPTIMIZER_ENABLED
+#include <thirdparty/meshoptimizer/meshoptimizer.h>
+#endif
+
+static bool _is_p3b_shadow_mesh_enabled() {
+	static const bool enabled = []() {
+		OS *os = OS::get_singleton();
+		if (os == nullptr) {
+			return false;
+		}
+		if (os->has_environment("HAKUREI_RENDER_OPT_SHADOW_MESH")) {
+			String val = os->get_environment("HAKUREI_RENDER_OPT_SHADOW_MESH").strip_edges().to_lower();
+			return val == "1" || val == "true" || val == "yes" || val == "on";
+		}
+		if (os->has_environment("HAKUREI_RENDER_OPT_P3B")) {
+			String val = os->get_environment("HAKUREI_RENDER_OPT_P3B").strip_edges().to_lower();
+			return val == "1" || val == "true" || val == "yes" || val == "on";
+		}
+		return false;
+	}();
+	return enabled;
+}
 
 using namespace RendererRD;
 
@@ -501,6 +526,8 @@ void MeshStorage::mesh_add_surface(RID p_mesh, const RenderingServerTypes::Surfa
 	mesh->surfaces[mesh->surface_count] = s;
 	mesh->surface_count++;
 
+	_mesh_try_add_auto_shadow_surface(mesh, new_surface, surface_version);
+
 	for (MeshInstance *mi : mesh->instances) {
 		_mesh_instance_add_surface(mi, mesh, mesh->surface_count - 1);
 	}
@@ -550,6 +577,159 @@ void MeshStorage::_mesh_surface_clear(Mesh *p_mesh, int p_surface) {
 	memdelete(p_mesh->surfaces[p_surface]);
 }
 
+void MeshStorage::_mesh_free_auto_shadow_mesh(Mesh *p_mesh) {
+	if (p_mesh->auto_shadow_mesh.is_valid()) {
+		RID sm = p_mesh->auto_shadow_mesh;
+		p_mesh->auto_shadow_mesh = RID();
+		mesh_free(sm);
+	}
+}
+
+void MeshStorage::_mesh_try_add_auto_shadow_surface(Mesh *p_mesh, const RenderingServerTypes::SurfaceData &p_surface, uint64_t p_surface_version) {
+#ifdef MODULE_MESHOPTIMIZER_ENABLED
+	if (!_is_p3b_shadow_mesh_enabled() || p_mesh->is_auto_shadow_mesh || p_mesh->auto_shadow_disabled || p_mesh->shadow_mesh.is_valid()) {
+		return;
+	}
+
+	const uint64_t extra_attrib_mask = RSE::ARRAY_FORMAT_NORMAL | RSE::ARRAY_FORMAT_TANGENT | RSE::ARRAY_FORMAT_COLOR |
+			RSE::ARRAY_FORMAT_TEX_UV | RSE::ARRAY_FORMAT_TEX_UV2 |
+			RSE::ARRAY_FORMAT_CUSTOM0 | RSE::ARRAY_FORMAT_CUSTOM1 | RSE::ARRAY_FORMAT_CUSTOM2 | RSE::ARRAY_FORMAT_CUSTOM3;
+	const bool eligible = (p_surface.primitive == RSE::PRIMITIVE_TRIANGLES) &&
+			(p_surface.vertex_count >= 3) &&
+			(p_surface.index_count >= 3) &&
+			((p_surface.index_count % 3) == 0) &&
+			(p_mesh->blend_shape_count == 0) &&
+			((p_surface.format & RSE::ARRAY_FORMAT_VERTEX) != 0) &&
+			((p_surface.format & RSE::ARRAY_FORMAT_INDEX) != 0) &&
+			((p_surface.format & (RSE::ARRAY_FLAG_USE_2D_VERTICES | RSE::ARRAY_FORMAT_BONES | RSE::ARRAY_FORMAT_WEIGHTS)) == 0) &&
+			((p_surface.format & extra_attrib_mask) != 0);
+
+	if (!eligible) {
+		_mesh_free_auto_shadow_mesh(p_mesh);
+		p_mesh->auto_shadow_disabled = true;
+		return;
+	}
+
+	const bool compressed = (p_surface.format & RSE::ARRAY_FLAG_COMPRESS_ATTRIBUTES) != 0;
+	const size_t pos_stride = compressed ? 8u : 12u;
+	const uint32_t n = p_surface.vertex_count;
+	const uint32_t idx_count = p_surface.index_count;
+	if (size_t(p_surface.vertex_data.size()) < size_t(n) * pos_stride) {
+		_mesh_free_auto_shadow_mesh(p_mesh);
+		p_mesh->auto_shadow_disabled = true;
+		return;
+	}
+
+	// Weld directly from the source. The fourth compressed word belongs to
+	// the normal, and the float position comparator treats both zeros alike.
+	const uint8_t *vsrc = p_surface.vertex_data.ptr();
+	LocalVector<unsigned int> pos_remap;
+	pos_remap.resize(n);
+	size_t unique_verts;
+	if (compressed) {
+		const meshopt_Stream xyz = { vsrc, 6u, pos_stride };
+		unique_verts = meshopt_generateVertexRemapMulti(pos_remap.ptr(), nullptr, n, n, &xyz, 1);
+	} else {
+		unique_verts = meshopt_generateVertexRemapCustom(pos_remap.ptr(), nullptr, n, reinterpret_cast<const float *>(vsrc), n, pos_stride, nullptr, nullptr);
+	}
+	if (unique_verts < 3 || unique_verts >= n || unique_verts > INT32_MAX) {
+		_mesh_free_auto_shadow_mesh(p_mesh);
+		p_mesh->auto_shadow_disabled = true;
+		return;
+	}
+
+	RenderingServerTypes::SurfaceData shadow_sd;
+	shadow_sd.primitive = RSE::PRIMITIVE_TRIANGLES;
+	shadow_sd.format = p_surface_version | RSE::ARRAY_FORMAT_VERTEX | RSE::ARRAY_FORMAT_INDEX |
+			(compressed ? uint64_t(RSE::ARRAY_FLAG_COMPRESS_ATTRIBUTES) : 0ULL);
+	shadow_sd.vertex_count = uint32_t(unique_verts);
+	shadow_sd.index_count = idx_count;
+	shadow_sd.aabb = p_surface.aabb;
+	shadow_sd.vertex_data.resize(unique_verts * pos_stride);
+	uint8_t *positions = shadow_sd.vertex_data.ptrw();
+	const unsigned int *remap = pos_remap.ptr();
+	if (compressed) {
+		for (uint32_t i = 0; i < n; i++) {
+			uint8_t *dst = positions + size_t(remap[i]) * 8u;
+			memcpy(dst, vsrc + size_t(i) * 8u, 6u);
+			dst[6] = dst[7] = 0;
+		}
+	} else {
+		for (uint32_t i = 0; i < n; i++) {
+			float xyz[3];
+			memcpy(xyz, vsrc + size_t(i) * 12u, sizeof(xyz));
+			for (float &axis : xyz) {
+				if (axis == 0.0f) {
+					axis = 0.0f;
+				}
+			}
+			memcpy(positions + size_t(remap[i]) * 12u, xyz, sizeof(xyz));
+		}
+	}
+
+	// Validate, remap and pack in one pass. A 32-bit source can shrink to
+	// 16-bit indices after welding. Each LOD uses the same vertex mapping.
+	auto remap_indices = [&](const Vector<uint8_t> &p_src, Vector<uint8_t> &r_dst) {
+		auto convert = [&](auto p_in, auto p_out) {
+			using In = decltype(p_in);
+			using Out = decltype(p_out);
+			if (p_src.is_empty() || size_t(p_src.size()) % (3 * sizeof(In)) != 0) {
+				return false;
+			}
+			const size_t count = size_t(p_src.size()) / sizeof(In);
+			r_dst.resize(count * sizeof(Out));
+			const uint8_t *src = p_src.ptr();
+			uint8_t *dst = r_dst.ptrw();
+			for (size_t i = 0; i < count; i++) {
+				In index;
+				memcpy(&index, src + i * sizeof(In), sizeof(In));
+				if (index >= n) {
+					return false;
+				}
+				const Out mapped = Out(remap[index]);
+				memcpy(dst + i * sizeof(Out), &mapped, sizeof(Out));
+			}
+			return true;
+		};
+		if (n <= 65536) {
+			return convert(uint16_t(), uint16_t());
+		}
+		return unique_verts <= 65536 ? convert(uint32_t(), uint16_t()) : convert(uint32_t(), uint32_t());
+	};
+	const size_t index_width = n <= 65536 ? 2u : 4u;
+	if (size_t(p_surface.index_data.size()) != size_t(idx_count) * index_width || !remap_indices(p_surface.index_data, shadow_sd.index_data)) {
+		_mesh_free_auto_shadow_mesh(p_mesh);
+		p_mesh->auto_shadow_disabled = true;
+		return;
+	}
+
+	if (!p_surface.lods.is_empty()) {
+		shadow_sd.lods.resize(p_surface.lods.size());
+		for (int j = 0; j < p_surface.lods.size(); j++) {
+			if (!remap_indices(p_surface.lods[j].index_data, shadow_sd.lods.write[j].index_data)) {
+				_mesh_free_auto_shadow_mesh(p_mesh);
+				p_mesh->auto_shadow_disabled = true;
+				return;
+			}
+			shadow_sd.lods.write[j].edge_length = p_surface.lods[j].edge_length;
+		}
+	}
+
+	if (p_mesh->auto_shadow_mesh.is_null()) {
+		p_mesh->auto_shadow_mesh = mesh_allocate();
+		mesh_initialize(p_mesh->auto_shadow_mesh);
+		Mesh *sm = mesh_owner.get_or_null(p_mesh->auto_shadow_mesh);
+		if (sm == nullptr) {
+			p_mesh->auto_shadow_mesh = RID();
+			p_mesh->auto_shadow_disabled = true;
+			return;
+		}
+		sm->is_auto_shadow_mesh = true;
+	}
+	mesh_add_surface(p_mesh->auto_shadow_mesh, shadow_sd);
+#endif
+}
+
 int MeshStorage::mesh_get_blend_shape_count(RID p_mesh) const {
 	const Mesh *mesh = mesh_owner.get_or_null(p_mesh);
 	ERR_FAIL_NULL_V(mesh, -1);
@@ -581,6 +761,12 @@ void MeshStorage::mesh_surface_update_vertex_region(RID p_mesh, int p_surface, i
 	const uint8_t *r = p_data.ptr();
 
 	RD::get_singleton()->buffer_update(mesh->surfaces[p_surface]->vertex_buffer, p_offset, data_size, r);
+	mesh->surfaces[p_surface]->geometry_revision++;
+	if (mesh->auto_shadow_mesh.is_valid()) {
+		_mesh_free_auto_shadow_mesh(mesh);
+		mesh->auto_shadow_disabled = true;
+		mesh->dependency.changed_notify(Dependency::DEPENDENCY_CHANGED_MESH);
+	}
 }
 
 void MeshStorage::mesh_surface_update_attribute_region(RID p_mesh, int p_surface, int p_offset, const Vector<uint8_t> &p_data) {
@@ -620,6 +806,12 @@ void RendererRD::MeshStorage::mesh_surface_update_index_region(RID p_mesh, int p
 	const uint8_t *r = p_data.ptr();
 
 	RD::get_singleton()->buffer_update(mesh->surfaces[p_surface]->index_buffer, p_offset, data_size, r);
+	mesh->surfaces[p_surface]->geometry_revision++;
+	if (mesh->auto_shadow_mesh.is_valid()) {
+		_mesh_free_auto_shadow_mesh(mesh);
+		mesh->auto_shadow_disabled = true;
+		mesh->dependency.changed_notify(Dependency::DEPENDENCY_CHANGED_MESH);
+	}
 }
 
 RID MeshStorage::mesh_surface_get_vertex_buffer_rd_rid(RID p_mesh, int p_surface) const {
@@ -677,42 +869,48 @@ RenderingServerTypes::SurfaceData MeshStorage::mesh_get_surface(RID p_mesh, int 
 
 	RenderingServerTypes::SurfaceData sd;
 	sd.format = s.format;
+	LocalVector<RD::BufferReadback> reads;
+	reads.reserve(5 + s.lod_count);
 	if (s.vertex_buffer.is_valid()) {
-		sd.vertex_data = RD::get_singleton()->buffer_get_data(s.vertex_buffer);
-		// When using an uncompressed buffer with normals, but without tangents, we have to trim the padding.
-		if (!(s.format & RSE::ARRAY_FLAG_COMPRESS_ATTRIBUTES) && (s.format & RSE::ARRAY_FORMAT_NORMAL) && !(s.format & RSE::ARRAY_FORMAT_TANGENT)) {
-			sd.vertex_data.resize(sd.vertex_data.size() - sizeof(uint16_t) * 2);
-		}
+		reads.push_back({ s.vertex_buffer, &sd.vertex_data });
 	}
 	if (s.attribute_buffer.is_valid()) {
-		sd.attribute_data = RD::get_singleton()->buffer_get_data(s.attribute_buffer);
+		reads.push_back({ s.attribute_buffer, &sd.attribute_data });
 	}
 	if (s.skin_buffer.is_valid()) {
-		sd.skin_data = RD::get_singleton()->buffer_get_data(s.skin_buffer);
+		reads.push_back({ s.skin_buffer, &sd.skin_data });
 	}
 	sd.vertex_count = s.vertex_count;
 	sd.index_count = s.index_count;
 	sd.primitive = s.primitive;
 
 	if (sd.index_count) {
-		sd.index_data = RD::get_singleton()->buffer_get_data(s.index_buffer);
+		reads.push_back({ s.index_buffer, &sd.index_data });
 	}
 	sd.aabb = s.aabb;
 	sd.uv_scale = s.uv_scale;
+	// Allocate all LODs before taking addresses of their index arrays.
+	sd.lods.resize(s.lod_count);
 	for (uint32_t i = 0; i < s.lod_count; i++) {
-		RenderingServerTypes::SurfaceData::LOD lod;
+		RenderingServerTypes::SurfaceData::LOD &lod = sd.lods.write[i];
 		lod.edge_length = s.lods[i].edge_length;
-		lod.index_data = RD::get_singleton()->buffer_get_data(s.lods[i].index_buffer);
-		sd.lods.push_back(lod);
+		reads.push_back({ s.lods[i].index_buffer, &lod.index_data });
 	}
 
 	sd.bone_aabbs = s.bone_aabbs;
 	sd.mesh_to_skeleton_xform = s.mesh_to_skeleton_xform;
 
 	if (s.blend_shape_buffer.is_valid()) {
-		sd.blend_shape_data = RD::get_singleton()->buffer_get_data(s.blend_shape_buffer);
+		reads.push_back({ s.blend_shape_buffer, &sd.blend_shape_data });
 	}
 
+	if (RD::get_singleton()->buffer_get_data_batch(reads) != OK) {
+		return RenderingServerTypes::SurfaceData();
+	}
+	// Uncompressed normals without tangents have four bytes of padding.
+	if (!sd.vertex_data.is_empty() && !(sd.format & RSE::ARRAY_FLAG_COMPRESS_ATTRIBUTES) && (sd.format & RSE::ARRAY_FORMAT_NORMAL) && !(sd.format & RSE::ARRAY_FORMAT_TANGENT)) {
+		sd.vertex_data.resize(sd.vertex_data.size() - sizeof(uint16_t) * 2);
+	}
 	return sd;
 }
 
@@ -887,6 +1085,9 @@ void MeshStorage::mesh_set_shadow_mesh(RID p_mesh, RID p_shadow_mesh) {
 	if (shadow_mesh) {
 		shadow_mesh->shadow_owners.insert(mesh);
 	}
+	_mesh_free_auto_shadow_mesh(mesh);
+	// Existing surfaces cannot be reconstructed by appending only the next surface.
+	mesh->auto_shadow_disabled = mesh->surface_count != 0;
 
 	mesh->dependency.changed_notify(Dependency::DEPENDENCY_CHANGED_MESH);
 }
@@ -894,6 +1095,9 @@ void MeshStorage::mesh_set_shadow_mesh(RID p_mesh, RID p_shadow_mesh) {
 void MeshStorage::mesh_clear(RID p_mesh) {
 	Mesh *mesh = mesh_owner.get_or_null(p_mesh);
 	ERR_FAIL_NULL(mesh);
+
+	_mesh_free_auto_shadow_mesh(mesh);
+	mesh->auto_shadow_disabled = false;
 
 	// Clear instance data before mesh data.
 	for (MeshInstance *mi : mesh->instances) {
@@ -925,6 +1129,11 @@ void MeshStorage::mesh_surface_remove(RID p_mesh, int p_surface) {
 	Mesh *mesh = mesh_owner.get_or_null(p_mesh);
 	ERR_FAIL_NULL(mesh);
 	ERR_FAIL_UNSIGNED_INDEX((uint32_t)p_surface, mesh->surface_count);
+
+	if (mesh->auto_shadow_mesh.is_valid()) {
+		_mesh_free_auto_shadow_mesh(mesh);
+		mesh->auto_shadow_disabled = true;
+	}
 
 	// Clear instance data before mesh data.
 	for (MeshInstance *mi : mesh->instances) {
@@ -1548,8 +1757,8 @@ void MeshStorage::_mesh_surface_generate_version_for_input_mask(Mesh::Surface::V
 	}
 
 	v.input_mask = p_input_mask;
-	v.current_buffer = p_current_buffer;
-	v.previous_buffer = p_previous_buffer;
+	v.current_buffer = uint8_t(p_current_buffer);
+	v.previous_buffer = uint8_t(p_previous_buffer);
 	v.input_motion_vectors = p_input_motion_vectors;
 	v.point_size_emulated = p_point_size_emulated;
 	v.vertex_array = RD::get_singleton()->vertex_array_create(p_point_size_emulated ? 0 : s->vertex_count, v.vertex_format, buffers, offsets);
@@ -1609,6 +1818,11 @@ void MeshStorage::_multimesh_allocate_data(RID p_multimesh, int p_instances, RSE
 	multimesh->instances = p_instances;
 	multimesh->xform_format = p_transform_format;
 	multimesh->uses_colors = p_use_colors;
+	multimesh->cull_generation = 0;
+	if (multimesh->cull_instances) {
+		--cull_multimesh_count;
+		multimesh->cull_instances = false;
+	}
 	multimesh->color_offset_cache = p_transform_format == RSE::MULTIMESH_TRANSFORM_2D ? 8 : 12;
 	multimesh->uses_custom_data = p_use_custom_data;
 	multimesh->custom_data_offset_cache = multimesh->color_offset_cache + (p_use_colors ? 4 : 0);
@@ -1809,10 +2023,11 @@ void MeshStorage::_multimesh_update_motion_vectors_data_cache(MultiMesh *multime
 }
 
 bool MeshStorage::_multimesh_uses_motion_vectors(MultiMesh *multimesh) {
-	return (RSG::rasterizer->get_frame_number() - multimesh->motion_vectors_last_change) < 2;
+	return multimesh->motion_vectors_last_change != UINT64_MAX && (RSG::rasterizer->get_frame_number() - multimesh->motion_vectors_last_change) < 2;
 }
 
 void MeshStorage::_multimesh_mark_dirty(MultiMesh *multimesh, int p_index, bool p_aabb) {
+	multimesh->cull_source_dirty = true;
 	uint32_t region_index = p_index / MULTIMESH_DIRTY_REGION_SIZE;
 #ifdef DEBUG_ENABLED
 	uint32_t data_cache_dirty_region_count = Math::division_round_up(multimesh->instances, MULTIMESH_DIRTY_REGION_SIZE);
@@ -2156,6 +2371,7 @@ void MeshStorage::_multimesh_set_buffer(RID p_multimesh, const Vector<float> &p_
 	ERR_FAIL_NULL(multimesh);
 	ERR_FAIL_COND(p_buffer.size() != (multimesh->instances * (int)multimesh->stride_cache));
 
+	multimesh->cull_source_dirty = true;
 	bool used_motion_vectors = multimesh->motion_vectors_enabled;
 	bool uses_motion_vectors = (RSG::viewport->get_num_viewports_with_motion_vectors() > 0) || (RendererCompositorStorage::get_singleton()->get_num_compositor_effects_with_motion_vectors() > 0);
 	if (uses_motion_vectors) {
@@ -2230,6 +2446,85 @@ Vector<float> MeshStorage::_multimesh_get_buffer(RID p_multimesh) const {
 		}
 		return ret;
 	}
+}
+
+void MeshStorage::multimesh_set_instance_culling(RID p_multimesh, bool p_enabled, float p_margin, float p_card_limit) {
+	MultiMesh *multimesh = multimesh_owner.get_or_null(p_multimesh);
+	ERR_FAIL_NULL(multimesh);
+	ERR_FAIL_COND(p_margin < 0.0f || !Math::is_finite(p_margin));
+	ERR_FAIL_COND(p_card_limit < 0.0f || !Math::is_finite(p_card_limit));
+	ERR_FAIL_COND(p_enabled && (multimesh->indirect || multimesh->xform_format != RSE::MULTIMESH_TRANSFORM_3D || (p_card_limit > 0.0f && !multimesh->uses_custom_data)));
+	if (multimesh->cull_instances != p_enabled) {
+		if (p_enabled) {
+			++cull_multimesh_count;
+		} else {
+			--cull_multimesh_count;
+		}
+		multimesh->cull_instances = p_enabled;
+		multimesh->cull_generation = 0;
+	}
+	multimesh->cull_margin = p_margin;
+	multimesh->cull_card_limit = p_card_limit;
+}
+
+bool MeshStorage::multimesh_prepare_cull_source(RID p_multimesh, InstanceCullPool &r_pool, InstanceCullSource &r_source) {
+	MultiMesh *mm = multimesh_owner.get_or_null(p_multimesh);
+	ERR_FAIL_NULL_V(mm, false);
+	if (!mm->cull_instances || !mm->buffer_set || _multimesh_uses_motion_vectors(mm)) {
+		return false;
+	}
+	// A layout change or re-enrollment clears cull_generation. Ordinary writes
+	// only update the contents of the existing slot, even after motion stops.
+	if (r_pool.generation == 0) {
+		r_pool.generation = ++last_cull_generation;
+	}
+	const bool allocate = mm->cull_generation != r_pool.generation;
+	const uint64_t bytes = uint64_t(mm->instances) * mm->stride_cache * sizeof(float);
+	if (allocate || mm->cull_source_dirty) {
+		const uint32_t offset = allocate ? r_pool.used : mm->cull_offset;
+		if (bytes > InstanceCullPool::MAX_BYTES - offset) {
+			if (bytes <= InstanceCullPool::MAX_BYTES) {
+				r_pool.overflow = true;
+			}
+			return false;
+		}
+		RD *rd = RD::get_singleton();
+		const uint32_t required = offset + uint32_t(bytes);
+		if (required > r_pool.capacity) {
+			// Queued camera and shadow jobs already reference byte offsets in this pool.
+			// Preserve the prefix and its generation when growing the backing buffer.
+			const uint32_t capacity = MAX(64u * 1024u, Math::next_power_of_2(required));
+			const RID buffer = rd->storage_buffer_create(capacity);
+			ERR_FAIL_COND_V(buffer.is_null(), false);
+			if (r_pool.buffer.is_valid()) {
+				if (r_pool.used > 0 && rd->buffer_copy(r_pool.buffer, buffer, 0, 0, r_pool.used) != OK) {
+					rd->free_rid(buffer);
+					return false;
+				}
+				rd->free_rid(r_pool.buffer);
+			}
+			r_pool.buffer = buffer;
+			r_pool.capacity = capacity;
+		}
+		const uint32_t first = mm->motion_vectors_current_offset * mm->stride_cache * sizeof(float);
+		if (rd->buffer_copy(mm->buffer, r_pool.buffer, first, offset, bytes) != OK) {
+			return false;
+		}
+		mm->cull_generation = r_pool.generation;
+		mm->cull_offset = offset;
+		mm->cull_source_dirty = false;
+		r_pool.used = MAX(r_pool.used, required);
+	}
+	if (allocate || mm->cull_frame != r_pool.frame) {
+		mm->cull_frame = r_pool.frame;
+		r_pool.referenced += uint32_t(bytes);
+	}
+	r_source.offset = mm->cull_offset / 16;
+	r_source.stride = mm->stride_cache / 4;
+	r_source.card_offset = mm->cull_card_limit > 0.0f ? mm->custom_data_offset_cache / 4 : 0;
+	r_source.card_limit = mm->cull_card_limit;
+	r_source.margin = mm->cull_margin;
+	return true;
 }
 
 void MeshStorage::_multimesh_set_visible_instances(RID p_multimesh, int p_visible) {

@@ -262,6 +262,13 @@ public:
 		return _size == 0;
 	}
 
+	void swap(AHashMap &p_other) noexcept {
+		SWAP(_elements, p_other._elements);
+		SWAP(_metadata, p_other._metadata);
+		SWAP(_capacity_mask, p_other._capacity_mask);
+		SWAP(_size, p_other._size);
+	}
+
 	void clear() {
 		if (_elements == nullptr || _size == 0) {
 			return;
@@ -692,6 +699,7 @@ public:
 			Memory::free_static(_elements);
 			Memory::free_static(_metadata);
 			_elements = nullptr;
+			_metadata = nullptr;
 		}
 		_capacity_mask = INITIAL_CAPACITY - 1;
 		_size = 0;

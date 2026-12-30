@@ -39,6 +39,7 @@
 #include "core/io/marshalls.h"
 #include "core/io/resource_uid.h"
 #include "core/object/class_db.h"
+#include "core/object/worker_thread_pool.h"
 #include "core/os/os.h"
 #include "core/os/time.h"
 
@@ -985,6 +986,8 @@ String FileAccess::get_multiple_md5(const Vector<String> &p_file) {
 	return String::md5(hash);
 }
 
+// Windows streams the same FileAccess inputs through CNG in file_access_windows.cpp.
+#ifndef WINDOWS_ENABLED
 String FileAccess::get_sha256(const String &p_file) {
 	Ref<FileAccess> f = FileAccess::open(p_file, READ);
 	if (f.is_null()) {
@@ -992,24 +995,56 @@ String FileAccess::get_sha256(const String &p_file) {
 	}
 
 	CryptoCore::SHA256Context ctx;
-	ctx.start();
+	if (ctx.start() != OK) {
+		return String();
+	}
 
 	unsigned char step[32768];
 
 	while (true) {
-		uint64_t br = f->get_buffer(step, 32768);
-		if (br > 0) {
-			ctx.update(step, br);
+		const uint64_t count = f->get_buffer(step, sizeof(step));
+		const Error err = f->get_error();
+		if (count > sizeof(step) || (err != OK && err != ERR_FILE_EOF)) {
+			return String();
 		}
-		if (br < 4096) {
+		if (count && ctx.update(step, count) != OK) {
+			return String();
+		}
+		if (!count || err == ERR_FILE_EOF) {
 			break;
 		}
 	}
 
 	unsigned char hash[32];
-	ctx.finish(hash);
+	return ctx.finish(hash) == OK ? String::hex_encode_buffer(hash, sizeof(hash)) : String();
+}
+#endif
 
-	return String::hex_encode_buffer(hash, 32);
+Vector<String> FileAccess::get_sha256_batch(const Vector<String> &p_paths) {
+	Vector<String> result;
+	result.resize(p_paths.size());
+	WorkerThreadPool *pool = WorkerThreadPool::get_singleton();
+	// A group wait blocks its caller. Never consume a worker waiting on this same pool.
+	const int jobs = pool && pool->get_thread_index() == -1 ? MIN(8, MIN(pool->get_thread_count(), p_paths.size())) : 0;
+	if (jobs < 2) {
+		for (int i = 0; i < p_paths.size(); i++) {
+			result.write[i] = get_sha256(p_paths[i]);
+		}
+		return result;
+	}
+
+	// Obtain writable storage before dispatch. Each task owns just its result slot.
+	struct Batch {
+		const String *paths;
+		String *hashes;
+	} batch{ p_paths.ptr(), result.ptrw() };
+	auto hash_file = [](void *p_userdata, uint32_t p_index) {
+		Batch &data = *static_cast<Batch *>(p_userdata);
+		data.hashes[p_index] = FileAccess::get_sha256(data.paths[p_index]);
+	};
+	const WorkerThreadPool::GroupID group = pool->add_native_group_task(hash_file, &batch, p_paths.size(), jobs, true, SNAME("FileSHA256"));
+	pool->wait_for_group_task_completion(group);
+	return result;
 }
 
 void FileAccess::_bind_methods() {
@@ -1047,6 +1082,7 @@ void FileAccess::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_as_text"), &FileAccess::get_as_text);
 	ClassDB::bind_static_method("FileAccess", D_METHOD("get_md5", "path"), &FileAccess::get_md5);
 	ClassDB::bind_static_method("FileAccess", D_METHOD("get_sha256", "path"), &FileAccess::get_sha256);
+	ClassDB::bind_static_method("FileAccess", D_METHOD("get_sha256_batch", "paths"), &FileAccess::get_sha256_batch);
 	ClassDB::bind_method(D_METHOD("is_big_endian"), &FileAccess::is_big_endian);
 	ClassDB::bind_method(D_METHOD("set_big_endian", "big_endian"), &FileAccess::set_big_endian);
 	ClassDB::bind_method(D_METHOD("get_error"), &FileAccess::get_error);

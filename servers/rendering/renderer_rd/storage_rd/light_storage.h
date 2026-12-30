@@ -55,13 +55,14 @@ public:
 
 private:
 	static LightStorage *singleton;
+	bool prioritize_local_shadows = false;
 	uint32_t max_cluster_elements = 512;
 
 	/* LIGHT */
 	struct Light {
 		RSE::LightType type;
 		float param[RSE::LIGHT_PARAM_MAX];
-		Color color = Color(1, 1, 1, 1);
+		Color linear_color = Color(1, 1, 1, 1);
 		RID projector;
 		bool shadow = false;
 		bool negative = false;
@@ -83,6 +84,7 @@ private:
 		RID area_texture;
 		uint64_t version = 0;
 		bool allow_contact_shadows = true;
+		Color color = Color(1, 1, 1, 1);
 
 		Dependency dependency;
 	};
@@ -182,6 +184,7 @@ private:
 	uint32_t omni_light_count = 0;
 	uint32_t spot_light_count = 0;
 	uint32_t area_light_count = 0;
+	bool area_uses_texture = false;
 	LightData *omni_lights = nullptr;
 	LightData *spot_lights = nullptr;
 	LightData *area_lights = nullptr;
@@ -431,6 +434,8 @@ private:
 		RID fb; //for copying
 
 		HashMap<RID, uint32_t> shadow_owners;
+		bool ranked = false;
+		RID preferred[4];
 	};
 
 	RID_Owner<ShadowAtlas> shadow_atlas_owner;
@@ -563,6 +568,13 @@ public:
 		ERR_FAIL_NULL_V(light, Color());
 
 		return light->color;
+	}
+
+	Color light_get_linear_color(RID p_light) const {
+		const Light *light = light_owner.get_or_null(p_light);
+		ERR_FAIL_NULL_V(light, Color());
+
+		return light->linear_color;
 	}
 
 	_FORCE_INLINE_ bool light_is_distance_fade_enabled(RID p_light) {
@@ -837,6 +849,7 @@ public:
 	RID get_omni_light_buffer() { return omni_light_buffer; }
 	RID get_spot_light_buffer() { return spot_light_buffer; }
 	RID get_area_light_buffer() { return area_light_buffer; }
+	bool has_area_texture() const { return area_uses_texture; }
 	RID get_directional_light_buffer() { return directional_light_buffer; }
 	uint32_t get_max_directional_lights() { return max_directional_lights; }
 	uint32_t get_directional_light_blend_splits(uint32_t p_directional_light_count) const {
@@ -1123,6 +1136,7 @@ public:
 
 	virtual void shadow_atlas_set_size(RID p_atlas, int p_size, bool p_16_bits = true) override;
 	virtual void shadow_atlas_set_quadrant_subdivision(RID p_atlas, int p_quadrant, int p_subdivision) override;
+	virtual void shadow_atlas_prioritize(RID p_atlas, const PagedArray<RID> &p_lights, const Transform3D &p_camera, const Projection &p_projection) override;
 	virtual bool shadow_atlas_update_light(RID p_atlas, RID p_light_instance, float p_coverage, uint64_t p_light_version) override;
 	_FORCE_INLINE_ bool shadow_atlas_owns_light_instance(RID p_atlas, RID p_light_instance) {
 		ShadowAtlas *atlas = shadow_atlas_owner.get_or_null(p_atlas);

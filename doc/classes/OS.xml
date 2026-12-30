@@ -466,6 +466,7 @@
 			<return type="int" />
 			<description>
 				Returns the number of [i]logical[/i] CPU cores available on the host machine. On CPUs with HyperThreading enabled, this number will be greater than the number of [i]physical[/i] CPU cores.
+				On Windows, a restricted process affinity mask limits the reported count. For processes spanning multiple processor groups, the count is an estimate based on the active processors in those groups.
 			</description>
 		</method>
 		<method name="get_processor_name" qualifiers="const">

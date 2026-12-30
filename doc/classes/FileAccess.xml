@@ -322,6 +322,13 @@
 				Returns an SHA-256 [String] representing the file at the given path or an empty [String] on failure.
 			</description>
 		</method>
+		<method name="get_sha256_batch" qualifiers="static">
+			<return type="PackedStringArray" />
+			<param index="0" name="paths" type="PackedStringArray" />
+			<description>
+				Returns one SHA-256 digest for each file in [param paths], in input order. A failed read produces an empty string at that index. Uses up to eight workers and waits for all reads before returning. Calls from a [WorkerThreadPool] worker read the files sequentially to avoid waiting on the same pool.
+			</description>
+		</method>
 		<method name="get_size" qualifiers="static">
 			<return type="int" />
 			<param index="0" name="file" type="String" />

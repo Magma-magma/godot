@@ -196,26 +196,51 @@ RenderingDevice *RenderingDevice::get_singleton() {
 /**** ID INFRASTRUCTURE ****/
 /***************************/
 
+void RenderingDevice::DependencySet::insert(RID p_id) {
+	if (hashed_ids.is_empty()) {
+		for (RID entry : inline_ids) {
+			if (entry == p_id) {
+				return;
+			}
+		}
+		if (!inline_ids.is_full()) {
+			inline_ids.push_back(p_id);
+			return;
+		}
+		for (RID entry : inline_ids) {
+			hashed_ids.insert(entry);
+		}
+		inline_ids.clear();
+	}
+	hashed_ids.insert(p_id);
+}
+
+bool RenderingDevice::DependencySet::erase(RID p_id) {
+	if (inline_ids.is_empty()) {
+		return hashed_ids.erase(p_id);
+	}
+	for (RID &entry : inline_ids) {
+		if (entry == p_id) {
+			// Match HashSet's removal order for recursive free_rid() calls.
+			entry = inline_ids[inline_ids.size() - 1];
+			inline_ids.pop_back();
+			return true;
+		}
+	}
+	return false;
+}
+
 void RenderingDevice::_add_dependency(RID p_id, RID p_depends_on) {
 	_THREAD_SAFE_METHOD_
 
-	HashSet<RID> *set = dependency_map.getptr(p_depends_on);
-	if (set == nullptr) {
-		set = &dependency_map.insert(p_depends_on, HashSet<RID>())->value;
-	}
-	set->insert(p_id);
-
-	set = reverse_dependency_map.getptr(p_id);
-	if (set == nullptr) {
-		set = &reverse_dependency_map.insert(p_id, HashSet<RID>())->value;
-	}
-	set->insert(p_depends_on);
+	dependency_map[p_depends_on].insert(p_id);
+	reverse_dependency_map[p_id].insert(p_depends_on);
 }
 
 void RenderingDevice::_remove_dependency(RID p_id, RID p_depends_on) {
 	_THREAD_SAFE_METHOD_
 
-	HashSet<RID> *set = dependency_map.getptr(p_depends_on);
+	DependencySet *set = dependency_map.getptr(p_depends_on);
 	if (set != nullptr) {
 		set->erase(p_id);
 	}
@@ -231,9 +256,9 @@ void RenderingDevice::_free_dependencies(RID p_id) {
 
 	// Direct dependencies must be freed.
 
-	HashMap<RID, HashSet<RID>>::Iterator E = dependency_map.find(p_id);
+	auto E = dependency_map.find(p_id);
 	if (E) {
-		while (E->value.size()) {
+		while (!E->value.is_empty()) {
 			free_rid(*E->value.begin());
 		}
 		dependency_map.remove(E);
@@ -244,10 +269,10 @@ void RenderingDevice::_free_dependencies(RID p_id) {
 
 	if (E) {
 		for (const RID &F : E->value) {
-			HashMap<RID, HashSet<RID>>::Iterator G = dependency_map.find(F);
+			auto G = dependency_map.find(F);
 			ERR_CONTINUE(!G);
-			ERR_CONTINUE(!G->value.has(p_id));
-			G->value.erase(p_id);
+			const bool removed = G->value.erase(p_id);
+			ERR_CONTINUE(!removed);
 		}
 
 		reverse_dependency_map.remove(E);
@@ -255,23 +280,7 @@ void RenderingDevice::_free_dependencies(RID p_id) {
 }
 
 void RenderingDevice::_replace_dependency(RID p_dependent, RID p_old_dependency, RID p_new_dependency) {
-	// Remove the edge: p_old_dependency -> p_dependent.
-	{
-		HashSet<RID> *set = dependency_map.getptr(p_old_dependency);
-		if (set) {
-			set->erase(p_dependent);
-		}
-	}
-
-	// Remove the reverse edge: p_dependent -> p_old_dependency.
-	{
-		HashSet<RID> *set = reverse_dependency_map.getptr(p_dependent);
-		if (set) {
-			set->erase(p_old_dependency);
-		}
-	}
-
-	// Add the new edge: p_new_dependency -> p_dependent.
+	_remove_dependency(p_dependent, p_old_dependency);
 	_add_dependency(p_dependent, p_new_dependency);
 }
 
@@ -309,11 +318,7 @@ Error RenderingDevice::_acceleration_structure_scratch_buffer_create(Acceleratio
 	if (p_acceleration_structure->scratch_buffer) {
 		uint64_t scratch_buffer_size = driver->buffer_get_allocation_size(p_acceleration_structure->scratch_buffer);
 		if (scratch_buffer_size < scratch_size) {
-			Buffer to_dispose = Buffer();
-			to_dispose.driver_id = p_acceleration_structure->scratch_buffer;
-			DEV_ASSERT(scratch_buffer_size <= UINT32_MAX);
-			to_dispose.size = scratch_buffer_size;
-			frames[frame].buffers_to_dispose_of.push_back(to_dispose);
+			frames[frame].buffers_to_dispose_of.push_back({ p_acceleration_structure->scratch_buffer, scratch_buffer_size });
 			p_acceleration_structure->scratch_buffer = RDD::BufferID();
 		}
 	}
@@ -360,7 +365,6 @@ RID RenderingDevice::blas_create(Span<AccelerationStructureGeometry> p_geometrie
 	rdd_geometries.resize(p_geometries.size());
 
 	Vector<RDG::ResourceTracker *> draw_trackers;
-	HashSet<RID> untracked_buffers;
 
 	for (uint64_t i = 0; i < p_geometries.size(); i++) {
 		const AccelerationStructureGeometry &rd_geometry = p_geometries[i];
@@ -388,8 +392,6 @@ RID RenderingDevice::blas_create(Span<AccelerationStructureGeometry> p_geometrie
 
 		if (vertex_buffer->draw_tracker != nullptr) {
 			draw_trackers.push_back(vertex_buffer->draw_tracker);
-		} else {
-			untracked_buffers.insert(rd_geometry.vertex_buffer);
 		}
 
 		_check_transfer_worker_buffer(vertex_buffer);
@@ -410,8 +412,6 @@ RID RenderingDevice::blas_create(Span<AccelerationStructureGeometry> p_geometrie
 
 			if (index_buffer->draw_tracker != nullptr) {
 				draw_trackers.push_back(index_buffer->draw_tracker);
-			} else {
-				untracked_buffers.insert(rd_geometry.index_buffer);
 			}
 
 			_check_transfer_worker_buffer(index_buffer);
@@ -429,7 +429,6 @@ RID RenderingDevice::blas_create(Span<AccelerationStructureGeometry> p_geometrie
 	acceleration_structure.draw_tracker->usage = RDG::RESOURCE_USAGE_ACCELERATION_STRUCTURE_READ_WRITE;
 
 	acceleration_structure.draw_trackers = std::move(draw_trackers);
-	acceleration_structure.untracked_buffers = std::move(untracked_buffers);
 
 	RID id = acceleration_structure_owner.make_rid(acceleration_structure);
 #ifdef DEV_ENABLED
@@ -674,7 +673,7 @@ Error RenderingDevice::_hit_sbt_buffer_update(HitShaderBindingTable *p_hit_sbt, 
 		ERR_FAIL_COND_V(!buffer, ERR_CANT_CREATE);
 
 		RDG::resource_tracker_free(p_hit_sbt->draw_tracker);
-		frames[frame].buffers_to_dispose_of.push_back(*p_hit_sbt);
+		frames[frame].buffers_to_dispose_of.push_back({ p_hit_sbt->driver_id, p_hit_sbt->size });
 
 		p_hit_sbt->driver_id = buffer;
 		p_hit_sbt->size = buffer_size;
@@ -950,8 +949,8 @@ RenderingDevice::Buffer *RenderingDevice::_get_buffer_from_owner(RID p_buffer) {
 	return buffer;
 }
 
-Error RenderingDevice::_buffer_initialize(Buffer *p_buffer, Span<uint8_t> p_data, uint32_t p_required_align) {
-	if (p_buffer->alloc_type == RDD::MEMORY_ALLOCATION_TYPE_GPU_MAPPABLE) {
+Error RenderingDevice::_buffer_initialize(Buffer *p_buffer, Span<uint8_t> p_data, RDD::MemoryAllocationType p_alloc_type, uint32_t p_required_align) {
+	if (p_alloc_type == RDD::MEMORY_ALLOCATION_TYPE_GPU_MAPPABLE) {
 		// Copy directly to the buffer if available.
 		uint8_t *data_ptr = driver->buffer_map(p_buffer->driver_id);
 		ERR_FAIL_NULL_V(data_ptr, ERR_CANT_CREATE);
@@ -1098,9 +1097,45 @@ Error RenderingDevice::_staging_buffer_allocate(StagingBuffers &p_staging_buffer
 		break;
 	}
 
-	p_staging_buffers.used = true;
+	if (r_alloc_offset == 0) {
+		p_staging_buffers.blocks_used++;
+	}
 
 	return OK;
+}
+
+void RenderingDevice::_trim_upload_staging_blocks() {
+	// Keep a peak frame per in-flight frame plus one more for a new burst.
+	// Async downloads retain block indices until readback and cannot be compacted.
+	const uint32_t reserve = 8u * 1024 * 1024 / upload_staging_buffers.block_size;
+	const int target = MAX(reserve, MAX(1u, upload_peak_blocks) * (frames.size() + 1));
+	upload_peak_blocks = 0;
+	StagingBuffers &uploads = upload_staging_buffers;
+	const int count = uploads.blocks.size();
+	if (count <= target + target / 2) {
+		return;
+	}
+
+	// Limit frees per frame and keep the ring order, including the next write slot.
+	int remaining = MIN(16, count - target);
+	const int current = uploads.current;
+	StagingBufferBlock *blocks = uploads.blocks.ptrw();
+	int kept = 0;
+	for (int i = 0; i < count; i++) {
+		if (i == current) {
+			uploads.current = kept;
+		} else if (remaining > 0 && frames_drawn - blocks[i].frame_used >= frames.size()) {
+			driver->buffer_unmap(blocks[i].driver_id);
+			driver->buffer_free(blocks[i].driver_id);
+			remaining--;
+			continue;
+		}
+		if (i != kept) {
+			blocks[kept] = blocks[i];
+		}
+		kept++;
+	}
+	uploads.blocks.resize(kept);
 }
 
 void RenderingDevice::_staging_buffer_execute_required_action(StagingBuffers &p_staging_buffers, StagingRequiredAction p_required_action) {
@@ -1117,7 +1152,8 @@ void RenderingDevice::_staging_buffer_execute_required_action(StagingBuffers &p_
 				p_staging_buffers.blocks.write[i].fill_amount = 0;
 			}
 
-			// Claim for current frame.
+			// The flush began a new frame and reset the count of claimed blocks.
+			p_staging_buffers.blocks_used = 1;
 			p_staging_buffers.blocks.write[p_staging_buffers.current].frame_used = frames_drawn;
 		} break;
 		case STAGING_REQUIRED_ACTION_STALL_PREVIOUS: {
@@ -1279,6 +1315,23 @@ Error RenderingDevice::buffer_update(RID p_buffer, uint32_t p_offset, uint32_t p
 	return _buffer_update(buffer, p_buffer, p_offset, p_size, p_data);
 }
 
+void RenderingDevice::driver_callback_dispatch(RDD::CommandBufferID p_command_buffer, RID p_pipeline, RID p_uniform_set, uint32_t p_x_groups, uint32_t p_y_groups) {
+	ERR_RENDER_THREAD_GUARD();
+	const ComputePipeline *pipeline = compute_pipeline_owner.get_or_null(p_pipeline);
+	const UniformSet *uniform_set = uniform_set_owner.get_or_null(p_uniform_set);
+	ERR_FAIL_NULL(pipeline);
+	ERR_FAIL_NULL(uniform_set);
+	driver->command_begin_compute_pass(p_command_buffer);
+	driver->command_bind_compute_pipeline(p_command_buffer, pipeline->driver_id);
+	if (!driver_honors_barriers) {
+		// Match _bind_uniform_sets() on drivers that transition textures at dispatch.
+		driver->command_uniform_set_prepare_for_use(p_command_buffer, uniform_set->driver_id, pipeline->shader_driver_id, 0);
+	}
+	driver->command_bind_compute_uniform_sets(p_command_buffer, uniform_set->driver_id, pipeline->shader_driver_id, 0, 1, 0);
+	driver->command_compute_dispatch(p_command_buffer, p_x_groups, p_y_groups, 1);
+	driver->command_end_compute_pass(p_command_buffer);
+}
+
 Error RenderingDevice::driver_callback_add(RDD::DriverCallback p_callback, void *p_userdata, VectorView<CallbackResource> p_resources) {
 	ERR_RENDER_THREAD_GUARD_V(ERR_UNAVAILABLE);
 
@@ -1385,50 +1438,76 @@ Error RenderingDevice::buffer_clear(RID p_buffer, uint32_t p_offset, uint32_t p_
 }
 
 Vector<uint8_t> RenderingDevice::buffer_get_data(RID p_buffer, uint32_t p_offset, uint32_t p_size) {
-	ERR_RENDER_THREAD_GUARD_V(Vector<uint8_t>());
+	Vector<uint8_t> data;
+	const BufferReadback read = { p_buffer, &data, p_offset, p_size };
+	if (buffer_get_data_batch(Span(&read, 1)) != OK) {
+		return Vector<uint8_t>();
+	}
+	return data;
+}
 
-	Buffer *buffer = _get_buffer_from_owner(p_buffer);
-	if (!buffer) {
-		ERR_FAIL_V_MSG(Vector<uint8_t>(), "Buffer is either invalid or this type of buffer can't be retrieved.");
+Error RenderingDevice::buffer_get_data_batch(Span<BufferReadback> p_reads) {
+	ERR_RENDER_THREAD_GUARD_V(ERR_UNAVAILABLE);
+	for (const BufferReadback &read : p_reads) {
+		ERR_FAIL_NULL_V(read.data, ERR_INVALID_PARAMETER);
+		const Buffer *source = _get_buffer_from_owner(read.buffer);
+		ERR_FAIL_NULL_V_MSG(source, ERR_INVALID_PARAMETER, "Buffer is either invalid or this type of buffer can't be retrieved.");
+		ERR_FAIL_COND_V_MSG(read.offset >= source->size || read.size > source->size - read.offset, ERR_INVALID_PARAMETER, "Read is outside the buffer.");
 	}
 
-	// Size of buffer to retrieve.
-	if (!p_size) {
-		p_size = buffer->size;
-	} else {
-		ERR_FAIL_COND_V_MSG(p_size + p_offset > buffer->size, Vector<uint8_t>(),
-				"Size is larger than the buffer.");
+	// Keep common mesh reads on the stack and bound the extra staging memory for
+	// very large meshes. A single buffer can still exceed the staging budget.
+	struct Copy {
+		Buffer *source;
+		RDD::BufferCopyRegion region;
+	};
+	Copy copies[16];
+	uint64_t first = 0;
+	while (first < p_reads.size()) {
+		uint32_t count = 0;
+		uint64_t bytes = 0;
+		while (count < std::size(copies) && first + count < p_reads.size()) {
+			const BufferReadback &read = p_reads[first + count];
+			Buffer *source = _get_buffer_from_owner(read.buffer);
+			const uint32_t size = read.size ? read.size : source->size - read.offset;
+			const uint64_t dst = (bytes + 31) & ~uint64_t(31);
+			if (count && dst + size > download_staging_buffers.max_size) {
+				break;
+			}
+			copies[count++] = { source, { read.offset, dst, size } };
+			bytes = dst + size;
+		}
+
+		RDD::BufferID staging = driver->buffer_create(bytes, RDD::BUFFER_USAGE_TRANSFER_TO_BIT, RDD::MEMORY_ALLOCATION_TYPE_CPU, frames_drawn);
+		ERR_FAIL_COND_V(!staging, ERR_OUT_OF_MEMORY);
+		for (uint32_t i = 0; i < count; i++) {
+			Buffer *source = copies[i].source;
+			_check_transfer_worker_buffer(source);
+			draw_graph.add_buffer_get_data(source->driver_id, source->draw_tracker, staging, copies[i].region);
+		}
+		_flush_and_stall_for_all_frames();
+
+		const uint8_t *mapped = driver->buffer_map(staging);
+		if (!mapped) {
+			driver->buffer_free(staging);
+			ERR_FAIL_V(ERR_CANT_ACQUIRE_RESOURCE);
+		}
+		Error err = OK;
+		for (uint32_t i = 0; i < count; i++) {
+			const RDD::BufferCopyRegion &region = copies[i].region;
+			Vector<uint8_t> &data = *p_reads[first + i].data;
+			err = data.resize_uninitialized(region.size);
+			if (err != OK) {
+				break;
+			}
+			memcpy(data.ptrw(), mapped + region.dst_offset, region.size);
+		}
+		driver->buffer_unmap(staging);
+		driver->buffer_free(staging);
+		RETURN_IF_ERROR(err);
+		first += count;
 	}
-
-	_check_transfer_worker_buffer(buffer);
-
-	RDD::BufferID tmp_buffer = driver->buffer_create(buffer->size, RDD::BUFFER_USAGE_TRANSFER_TO_BIT, RDD::MEMORY_ALLOCATION_TYPE_CPU, frames_drawn);
-	ERR_FAIL_COND_V(!tmp_buffer, Vector<uint8_t>());
-
-	RDD::BufferCopyRegion region;
-	region.src_offset = p_offset;
-	region.size = p_size;
-
-	draw_graph.add_buffer_get_data(buffer->driver_id, buffer->draw_tracker, tmp_buffer, region);
-
-	// Flush everything so memory can be safely mapped.
-	_flush_and_stall_for_all_frames();
-
-	uint8_t *buffer_mem = driver->buffer_map(tmp_buffer);
-	ERR_FAIL_NULL_V(buffer_mem, Vector<uint8_t>());
-
-	Vector<uint8_t> buffer_data;
-	{
-		buffer_data.resize(p_size);
-		uint8_t *w = buffer_data.ptrw();
-		memcpy(w, buffer_mem, p_size);
-	}
-
-	driver->buffer_unmap(tmp_buffer);
-
-	driver->buffer_free(tmp_buffer);
-
-	return buffer_data;
+	return OK;
 }
 
 Error RenderingDevice::buffer_get_data_async(RID p_buffer, const Callable &p_callback, uint32_t p_offset, uint32_t p_size) {
@@ -1439,11 +1518,10 @@ Error RenderingDevice::buffer_get_data_async(RID p_buffer, const Callable &p_cal
 		ERR_FAIL_V_MSG(ERR_INVALID_PARAMETER, "Buffer is either invalid or this type of buffer can't be retrieved.");
 	}
 
+	ERR_FAIL_COND_V(p_offset >= buffer->size || p_size > buffer->size - p_offset, ERR_INVALID_PARAMETER);
 	if (p_size == 0) {
-		p_size = buffer->size;
+		p_size = buffer->size - p_offset;
 	}
-
-	ERR_FAIL_COND_V_MSG(p_size + p_offset > buffer->size, ERR_INVALID_PARAMETER, "Size is larger than the buffer.");
 	ERR_FAIL_COND_V_MSG(!p_callback.is_valid(), ERR_INVALID_PARAMETER, "Callback must be valid.");
 
 	_check_transfer_worker_buffer(buffer);
@@ -1575,9 +1653,8 @@ RID RenderingDevice::storage_buffer_create(uint32_t p_size_bytes, Span<uint8_t> 
 		buffer.usage.set_flag(RDD::BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT);
 	}
 
-	buffer.alloc_type = _get_buffer_alloc_type(!p_data.is_empty(), Thread::get_caller_id());
-
-	buffer.driver_id = driver->buffer_create(buffer.size, buffer.usage, buffer.alloc_type, frames_drawn);
+	const RDD::MemoryAllocationType alloc_type = _get_buffer_alloc_type(!p_data.is_empty(), Thread::get_caller_id());
+	buffer.driver_id = driver->buffer_create(buffer.size, buffer.usage, alloc_type, frames_drawn);
 	ERR_FAIL_COND_V(!buffer.driver_id, RID());
 
 	// Storage buffers are assumed to be mutable.
@@ -1585,7 +1662,7 @@ RID RenderingDevice::storage_buffer_create(uint32_t p_size_bytes, Span<uint8_t> 
 	buffer.draw_tracker->buffer_driver_id = buffer.driver_id;
 
 	if (p_data.size()) {
-		_buffer_initialize(&buffer, p_data);
+		_buffer_initialize(&buffer, p_data, alloc_type);
 	}
 
 	buffer_memory.add(buffer.size);
@@ -1623,7 +1700,7 @@ RID RenderingDevice::texture_buffer_create(uint32_t p_size_elements, DataFormat 
 	}
 
 	if (p_data.size()) {
-		_buffer_initialize(&texture_buffer, p_data);
+		_buffer_initialize(&texture_buffer, p_data, RDD::MEMORY_ALLOCATION_TYPE_GPU);
 	}
 
 	buffer_memory.add(size_bytes);
@@ -2509,29 +2586,22 @@ void RenderingDevice::_texture_update_shared_fallback(RID p_texture_rid, Texture
 	}
 }
 
-void RenderingDevice::_texture_free_shared_fallback(Texture *p_texture) {
-	if (p_texture->shared_fallback != nullptr) {
-		if (p_texture->shared_fallback->texture_tracker != nullptr) {
-			RDG::resource_tracker_free(p_texture->shared_fallback->texture_tracker);
-		}
-
-		if (p_texture->shared_fallback->buffer_tracker != nullptr) {
-			RDG::resource_tracker_free(p_texture->shared_fallback->buffer_tracker);
-		}
-
-		if (p_texture->shared_fallback->texture.id != 0) {
-			texture_memory.sub(driver->texture_get_allocation_size(p_texture->shared_fallback->texture));
-			driver->texture_free(p_texture->shared_fallback->texture);
-		}
-
-		if (p_texture->shared_fallback->buffer.id != 0) {
-			buffer_memory.sub(driver->buffer_get_allocation_size(p_texture->shared_fallback->buffer));
-			driver->buffer_free(p_texture->shared_fallback->buffer);
-		}
-
-		memdelete(p_texture->shared_fallback);
-		p_texture->shared_fallback = nullptr;
+void RenderingDevice::_texture_free_shared_fallback(Texture::SharedFallback *p_fallback) {
+	if (p_fallback->texture_tracker != nullptr) {
+		RDG::resource_tracker_free(p_fallback->texture_tracker);
 	}
+	if (p_fallback->buffer_tracker != nullptr) {
+		RDG::resource_tracker_free(p_fallback->buffer_tracker);
+	}
+	if (p_fallback->texture.id != 0) {
+		texture_memory.sub(driver->texture_get_allocation_size(p_fallback->texture));
+		driver->texture_free(p_fallback->texture);
+	}
+	if (p_fallback->buffer.id != 0) {
+		buffer_memory.sub(driver->buffer_get_allocation_size(p_fallback->buffer));
+		driver->buffer_free(p_fallback->buffer);
+	}
+	memdelete(p_fallback);
 }
 
 void RenderingDevice::_texture_copy_shared(RID p_src_texture_rid, Texture *p_src_texture, RID p_dst_texture_rid, Texture *p_dst_texture) {
@@ -2739,6 +2809,7 @@ void RenderingDevice::_texture_clear_color(RID p_texture_rid, Texture *p_texture
 }
 
 void RenderingDevice::_texture_clear_depth_stencil(RID p_texture_rid, Texture *p_texture, float p_depth, uint8_t p_stencil, uint32_t p_base_mipmap, uint32_t p_mipmaps, uint32_t p_base_layer, uint32_t p_layers) {
+	ERR_FAIL_COND(async_compute_active);
 	_check_transfer_worker_texture(p_texture);
 
 	RDD::TextureSubresourceRange range;
@@ -3016,6 +3087,13 @@ RD::TextureSamples RenderingDevice::texture_get_nearest_supported_samples(const 
 	return driver->texture_get_nearest_supported_samples(p_format);
 }
 
+RDD::TextureSubresourceRange RenderingDevice::texture_get_subresource_range(RID p_texture) {
+	ERR_RENDER_THREAD_GUARD_V(RDD::TextureSubresourceRange());
+	const Texture *tex = texture_owner.get_or_null(p_texture);
+	ERR_FAIL_NULL_V(tex, RDD::TextureSubresourceRange());
+	return tex->barrier_range();
+}
+
 RD::TextureFormat RenderingDevice::texture_get_format(RID p_texture) {
 	ERR_RENDER_THREAD_GUARD_V(TextureFormat());
 
@@ -3137,6 +3215,7 @@ Error RenderingDevice::texture_copy(RID p_from_texture, RID p_to_texture, const 
 
 Error RenderingDevice::texture_resolve_multisample(RID p_from_texture, RID p_to_texture) {
 	ERR_RENDER_THREAD_GUARD_V(ERR_UNAVAILABLE);
+	ERR_FAIL_COND_V(async_compute_active, ERR_UNAVAILABLE);
 
 	Texture *src_tex = texture_owner.get_or_null(p_from_texture);
 	ERR_FAIL_NULL_V(src_tex, ERR_INVALID_PARAMETER);
@@ -3973,9 +4052,8 @@ RID RenderingDevice::vertex_buffer_create(uint32_t p_size_bytes, Span<uint8_t> p
 		buffer.usage.set_flag(RDD::BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT);
 	}
 
-	buffer.alloc_type = _get_buffer_alloc_type(!p_data.is_empty(), Thread::get_caller_id());
-
-	buffer.driver_id = driver->buffer_create(buffer.size, buffer.usage, buffer.alloc_type, frames_drawn);
+	const RDD::MemoryAllocationType alloc_type = _get_buffer_alloc_type(!p_data.is_empty(), Thread::get_caller_id());
+	buffer.driver_id = driver->buffer_create(buffer.size, buffer.usage, alloc_type, frames_drawn);
 	ERR_FAIL_COND_V(!buffer.driver_id, RID());
 
 	// Vertex buffers are assumed to be immutable unless they don't have initial data or they've been marked for storage explicitly.
@@ -3985,7 +4063,7 @@ RID RenderingDevice::vertex_buffer_create(uint32_t p_size_bytes, Span<uint8_t> p
 	}
 
 	if (p_data.size()) {
-		_buffer_initialize(&buffer, p_data);
+		_buffer_initialize(&buffer, p_data, alloc_type);
 	}
 
 	buffer_memory.add(buffer.size);
@@ -4063,11 +4141,15 @@ RID RenderingDevice::vertex_array_create(uint32_t p_vertex_count, VertexFormatID
 
 	VertexArray vertex_array;
 
-	if (p_offsets.is_empty()) {
-		vertex_array.offsets.resize_initialized(p_src_buffers.size());
-	} else {
+	// An empty offsets vector represents zero for every binding.
+	if (!p_offsets.is_empty()) {
 		ERR_FAIL_COND_V(p_offsets.size() != p_src_buffers.size(), RID());
-		vertex_array.offsets = p_offsets;
+		for (uint64_t offset : p_offsets) {
+			if (offset != 0) {
+				vertex_array.offsets = p_offsets;
+				break;
+			}
+		}
 	}
 
 	vertex_array.vertex_count = p_vertex_count;
@@ -4075,8 +4157,9 @@ RID RenderingDevice::vertex_array_create(uint32_t p_vertex_count, VertexFormatID
 	vertex_array.max_instances_allowed = 0xFFFFFFFF; // By default as many as you want.
 	vertex_array.buffers.resize(p_src_buffers.size());
 
-	HashSet<RID> unique_buffers;
-	unique_buffers.reserve(p_src_buffers.size());
+	// A vertex array normally refers to a handful of buffers, often more than once.
+	LocalVector<RID> unique_buffers;
+	unique_buffers.reserve(vd.vertex_formats.size());
 
 	for (const VertexAttribute &atf : vd.vertex_formats) {
 		ERR_FAIL_COND_V_MSG(atf.binding >= p_src_buffers.size(), RID(), vformat("Vertex attribute location (%d) is missing a buffer for binding (%d).", atf.location, atf.binding));
@@ -4114,23 +4197,21 @@ RID RenderingDevice::vertex_array_create(uint32_t p_vertex_count, VertexFormatID
 		}
 
 		vertex_array.buffers.write[atf.binding] = buffer->driver_id;
+		vertex_array.has_dynamic_buffers |= buffer->usage.has_flag(RDD::BUFFER_USAGE_DYNAMIC_PERSISTENT_BIT);
 
 		if (unique_buffers.has(buf)) {
 			// No need to add dependencies multiple times.
 			continue;
 		}
 
-		unique_buffers.insert(buf);
+		unique_buffers.push_back(buf);
 
 		if (buffer->draw_tracker != nullptr) {
 			vertex_array.draw_trackers.push_back(buffer->draw_tracker);
-		} else {
-			vertex_array.untracked_buffers.insert(buf);
 		}
 
 		if (buffer->transfer_worker_index >= 0) {
-			vertex_array.transfer_worker_indices.push_back(buffer->transfer_worker_index);
-			vertex_array.transfer_worker_operations.push_back(buffer->transfer_worker_operation);
+			vertex_array.pending_transfers.push_back({ uint32_t(buffer->transfer_worker_index), buffer->transfer_worker_operation });
 		}
 	}
 
@@ -4191,9 +4272,8 @@ RID RenderingDevice::index_buffer_create(uint32_t p_index_count, IndexBufferForm
 		index_buffer.usage.set_flag(RDD::BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT);
 	}
 
-	index_buffer.alloc_type = _get_buffer_alloc_type(!p_data.is_empty(), Thread::get_caller_id());
-
-	index_buffer.driver_id = driver->buffer_create(index_buffer.size, index_buffer.usage, index_buffer.alloc_type, frames_drawn);
+	const RDD::MemoryAllocationType alloc_type = _get_buffer_alloc_type(!p_data.is_empty(), Thread::get_caller_id());
+	index_buffer.driver_id = driver->buffer_create(index_buffer.size, index_buffer.usage, alloc_type, frames_drawn);
 	ERR_FAIL_COND_V(!index_buffer.driver_id, RID());
 
 	// Index buffers are assumed to be immutable unless they don't have initial data.
@@ -4203,7 +4283,7 @@ RID RenderingDevice::index_buffer_create(uint32_t p_index_count, IndexBufferForm
 	}
 
 	if (p_data.size()) {
-		_buffer_initialize(&index_buffer, p_data);
+		_buffer_initialize(&index_buffer, p_data, alloc_type);
 	}
 
 	buffer_memory.add(index_buffer.size);
@@ -4226,7 +4306,6 @@ RID RenderingDevice::index_array_create(RID p_index_buffer, uint32_t p_index_off
 	ERR_FAIL_COND_V(p_index_offset + p_index_count > index_buffer->index_count, RID());
 
 	IndexArray index_array;
-	index_array.max_index = index_buffer->max_index;
 	index_array.driver_id = index_buffer->driver_id;
 	index_array.draw_tracker = index_buffer->draw_tracker;
 	index_array.offset = p_index_offset;
@@ -4457,9 +4536,8 @@ RID RenderingDevice::uniform_buffer_create(uint32_t p_size_bytes, Span<uint8_t> 
 		buffer.usage.clear_flag(RDD::BUFFER_USAGE_TRANSFER_TO_BIT);
 	}
 
-	buffer.alloc_type = _get_buffer_alloc_type(!p_data.is_empty(), Thread::get_caller_id());
-
-	buffer.driver_id = driver->buffer_create(buffer.size, buffer.usage, buffer.alloc_type, frames_drawn);
+	const RDD::MemoryAllocationType alloc_type = _get_buffer_alloc_type(!p_data.is_empty(), Thread::get_caller_id());
+	buffer.driver_id = driver->buffer_create(buffer.size, buffer.usage, alloc_type, frames_drawn);
 	ERR_FAIL_COND_V(!buffer.driver_id, RID());
 
 	// Uniform buffers are assumed to be immutable unless they don't have initial data.
@@ -4469,7 +4547,7 @@ RID RenderingDevice::uniform_buffer_create(uint32_t p_size_bytes, Span<uint8_t> 
 	}
 
 	if (p_data.size()) {
-		_buffer_initialize(&buffer, p_data);
+		_buffer_initialize(&buffer, p_data, alloc_type);
 	}
 
 	buffer_memory.add(buffer.size);
@@ -4526,23 +4604,31 @@ RID RenderingDevice::uniform_set_create(const VectorView<RD::Uniform> &p_uniform
 
 	LocalVector<RDD::BoundUniform> driver_uniforms;
 	driver_uniforms.resize(set_uniform_count);
+	uint32_t dynamic_buffer_count = 0;
+	bool has_texture = false;
+	bool in_binding_order = true;
 
 	// Used for verification to make sure a uniform set does not use a framebuffer bound texture.
 	LocalVector<UniformSet::AttachableTexture> attachable_textures;
 	Vector<RDG::ResourceTracker *> draw_trackers;
 	Vector<RDG::ResourceUsage> draw_trackers_usage;
-	HashMap<RID, RDG::ResourceUsage> untracked_usage;
-	Vector<UniformSet::SharedTexture> shared_textures_to_update;
+	AHashMap<RID, RDG::ResourceUsage> untracked_usage(4);
+	LocalVector<UniformSet::SharedTexture> shared_textures_to_update;
 	LocalVector<RID> pending_clear_textures;
 	Vector<RID> acceleration_structures;
 
 	for (uint32_t i = 0; i < set_uniform_count; i++) {
 		const ShaderUniform &set_uniform = set_uniforms[i];
 		int uniform_idx = -1;
-		for (int j = 0; j < (int)uniform_count; j++) {
-			if (uniforms[j].binding == set_uniform.binding) {
-				uniform_idx = j;
-				break;
+		if (in_binding_order && i < uniform_count && uniforms[i].binding == set_uniform.binding) {
+			uniform_idx = i;
+		} else {
+			in_binding_order = false;
+			for (uint32_t j = 0; j < uniform_count; j++) {
+				if (uniforms[j].binding == set_uniform.binding) {
+					uniform_idx = j;
+					break;
+				}
 			}
 		}
 		ERR_FAIL_COND_V_MSG(uniform_idx == -1, RID(),
@@ -4578,6 +4664,7 @@ RID RenderingDevice::uniform_set_create(const VectorView<RD::Uniform> &p_uniform
 				}
 			} break;
 			case UNIFORM_TYPE_SAMPLER_WITH_TEXTURE: {
+				has_texture = true;
 				if (uniform.get_id_count() != (uint32_t)set_uniform.length * 2) {
 					if (set_uniform.length > 1) {
 						ERR_FAIL_V_MSG(RID(), "SamplerTexture (binding: " + itos(uniform.binding) + ") is an array of (" + itos(set_uniform.length) + ") sampler&texture elements, so it should provided twice the amount of IDs (sampler,texture pairs) to satisfy it (IDs provided: " + itos(uniform.get_id_count()) + ").");
@@ -4634,6 +4721,7 @@ RID RenderingDevice::uniform_set_create(const VectorView<RD::Uniform> &p_uniform
 				}
 			} break;
 			case UNIFORM_TYPE_TEXTURE: {
+				has_texture = true;
 				if (uniform.get_id_count() != (uint32_t)set_uniform.length) {
 					if (set_uniform.length > 1) {
 						ERR_FAIL_V_MSG(RID(), "Texture (binding: " + itos(uniform.binding) + ") is an array of (" + itos(set_uniform.length) + ") textures, so it should be provided equal number of texture IDs to satisfy it (IDs provided: " + itos(uniform.get_id_count()) + ").");
@@ -4686,6 +4774,7 @@ RID RenderingDevice::uniform_set_create(const VectorView<RD::Uniform> &p_uniform
 				}
 			} break;
 			case UNIFORM_TYPE_IMAGE: {
+				has_texture = true;
 				if (uniform.get_id_count() != (uint32_t)set_uniform.length) {
 					if (set_uniform.length > 1) {
 						ERR_FAIL_V_MSG(RID(), "Image (binding: " + itos(uniform.binding) + ") is an array of (" + itos(set_uniform.length) + ") textures, so it should be provided equal number of texture IDs to satisfy it (IDs provided: " + itos(uniform.get_id_count()) + ").");
@@ -4809,6 +4898,7 @@ RID RenderingDevice::uniform_set_create(const VectorView<RD::Uniform> &p_uniform
 			} break;
 			case UNIFORM_TYPE_UNIFORM_BUFFER:
 			case UNIFORM_TYPE_UNIFORM_BUFFER_DYNAMIC: {
+				dynamic_buffer_count += uniform.uniform_type == UNIFORM_TYPE_UNIFORM_BUFFER_DYNAMIC;
 				ERR_FAIL_COND_V_MSG(uniform.get_id_count() != 1, RID(),
 						"Uniform buffer supplied (binding: " + itos(uniform.binding) + ") must provide one ID (" + itos(uniform.get_id_count()) + " provided).");
 
@@ -4831,6 +4921,7 @@ RID RenderingDevice::uniform_set_create(const VectorView<RD::Uniform> &p_uniform
 			} break;
 			case UNIFORM_TYPE_STORAGE_BUFFER:
 			case UNIFORM_TYPE_STORAGE_BUFFER_DYNAMIC: {
+				dynamic_buffer_count += uniform.uniform_type == UNIFORM_TYPE_STORAGE_BUFFER_DYNAMIC;
 				ERR_FAIL_COND_V_MSG(uniform.get_id_count() != 1, RID(),
 						"Storage buffer supplied (binding: " + itos(uniform.binding) + ") must provide one ID (" + itos(uniform.get_id_count()) + " provided).");
 
@@ -4875,6 +4966,7 @@ RID RenderingDevice::uniform_set_create(const VectorView<RD::Uniform> &p_uniform
 				_check_transfer_worker_buffer(buffer);
 			} break;
 			case UNIFORM_TYPE_INPUT_ATTACHMENT: {
+				has_texture = true;
 				ERR_FAIL_COND_V_MSG(shader->pipeline_type != PIPELINE_TYPE_RASTERIZATION, RID(), "InputAttachment (binding: " + itos(uniform.binding) + ") supplied for non-render shader (this is not allowed).");
 
 				if (uniform.get_id_count() != (uint32_t)set_uniform.length) {
@@ -4926,27 +5018,28 @@ RID RenderingDevice::uniform_set_create(const VectorView<RD::Uniform> &p_uniform
 	RDD::UniformSetID driver_uniform_set = driver->uniform_set_create(driver_uniforms, shader->driver_id, p_shader_set, p_linear_pool ? frame : -1);
 	ERR_FAIL_COND_V(!driver_uniform_set, RID());
 
-	UniformSet uniform_set;
+	const RID id = uniform_set_owner.make_rid();
+	UniformSet &uniform_set = *uniform_set_owner.get_or_null(id);
 	uniform_set.driver_id = driver_uniform_set;
+	uniform_set.dynamic_buffer_count = dynamic_buffer_count;
 	uniform_set.format = shader->set_formats[p_shader_set];
-	uniform_set.attachable_textures = attachable_textures;
-	uniform_set.draw_trackers = draw_trackers;
-	uniform_set.draw_trackers_usage = draw_trackers_usage;
-	uniform_set.untracked_usage = untracked_usage;
-	uniform_set.shared_textures_to_update = shared_textures_to_update;
-	uniform_set.pending_clear_textures = pending_clear_textures;
-	uniform_set.acceleration_structures = acceleration_structures;
+	uniform_set.attachable_textures = std::move(attachable_textures);
+	uniform_set.draw_trackers = std::move(draw_trackers);
+	uniform_set.draw_trackers_usage = std::move(draw_trackers_usage);
+	uniform_set.untracked_usage.swap(untracked_usage);
+	uniform_set.shared_textures_to_update = std::move(shared_textures_to_update);
+	uniform_set.pending_clear_textures = std::move(pending_clear_textures);
+	uniform_set.acceleration_structures = std::move(acceleration_structures);
 	uniform_set.shader_set = p_shader_set;
 	uniform_set.shader_id = p_shader;
 	uniform_set.is_linear_pool = p_linear_pool;
 
-	// Store the original uniforms so the set can be re-created if a texture is replaced.
-	uniform_set.bound_uniforms.resize(uniform_count);
-	for (uint32_t i = 0; i < uniform_count; i++) {
-		uniform_set.bound_uniforms[i] = uniforms[i];
+	// Only sets with texture dependencies need to be rebuilt by texture_replace_rid().
+	// Extra inputs can also introduce dependencies even if the shader doesn't use them.
+	if (has_texture || uniform_count != set_uniform_count) {
+		uniform_set.bound_uniforms = Span(uniforms, uniform_count);
 	}
 
-	RID id = uniform_set_owner.make_rid(uniform_set);
 #ifdef DEV_ENABLED
 	set_resource_name(id, "RID:" + itos(id.get_id()));
 #endif
@@ -5138,7 +5231,6 @@ RID RenderingDevice::render_pipeline_create(RID p_shader, FramebufferFormatID p_
 	pipeline.stage_bits = shader->stage_bits;
 
 #ifdef DEBUG_ENABLED
-	pipeline.validation.dynamic_state = p_dynamic_state_flags;
 	pipeline.validation.framebuffer_format = p_framebuffer_format;
 	pipeline.validation.render_pass = p_for_render_pass;
 	pipeline.validation.vertex_format = p_vertex_format;
@@ -5293,7 +5385,7 @@ Error RenderingDevice::_raytracing_pipeline_create_sbt_buffer(RDD::RaytracingPip
 		ERR_FAIL_V(ERR_CANT_CREATE);
 	}
 
-	Error err = _buffer_initialize(&r_sbt_buffer, sbt_data);
+	Error err = _buffer_initialize(&r_sbt_buffer, sbt_data, RDD::MEMORY_ALLOCATION_TYPE_GPU);
 	if (unlikely(err != OK)) {
 		driver->buffer_free(r_sbt_buffer.driver_id);
 		ERR_FAIL_V(err);
@@ -5676,6 +5768,7 @@ Error RenderingDevice::screen_free(DisplayServerEnums::WindowID p_screen) {
 
 RenderingDevice::DrawListID RenderingDevice::draw_list_begin_for_screen(DisplayServerEnums::WindowID p_screen, const Color &p_clear_color) {
 	ERR_RENDER_THREAD_GUARD_V(INVALID_ID);
+	ERR_FAIL_COND_V(async_compute_active, INVALID_ID);
 
 	ERR_FAIL_COND_V_MSG(draw_list.active, INVALID_ID, "Only one draw list can be active at the same time.");
 	ERR_FAIL_COND_V_MSG(compute_list.active, INVALID_ID, "Only one draw/compute list can be active at the same time.");
@@ -5714,6 +5807,7 @@ RenderingDevice::DrawListID RenderingDevice::_draw_list_begin_bind(RID p_framebu
 
 RenderingDevice::DrawListID RenderingDevice::draw_list_begin(RID p_framebuffer, BitField<DrawFlags> p_draw_flags, VectorView<Color> p_clear_color_values, float p_clear_depth_value, uint32_t p_clear_stencil_value, const Rect2 &p_region, uint32_t p_breadcrumb) {
 	ERR_RENDER_THREAD_GUARD_V(INVALID_ID);
+	ERR_FAIL_COND_V(async_compute_active, INVALID_ID);
 
 	ERR_FAIL_COND_V_MSG(draw_list.active, INVALID_ID, "Only one draw list can be active at the same time.");
 
@@ -5851,6 +5945,51 @@ void RenderingDevice::draw_list_set_blend_constants(DrawListID p_list, const Col
 	draw_graph.add_draw_list_set_blend_constants(p_color);
 }
 
+template <typename Pipeline>
+void RenderingDevice::_update_list_bindings(ListBindings &r_state, const Pipeline &p_pipeline) {
+	const uint32_t count = p_pipeline.set_formats.size();
+	const uint32_t *formats = p_pipeline.set_formats.ptr();
+	uint32_t compatible = count;
+	if (p_pipeline.push_constant_size != r_state.pipeline_push_constant_size) {
+		compatible = 0;
+	} else {
+		switch (shader_change_invalidation) {
+			case RDD::SHADER_CHANGE_INVALIDATION_ALL_BOUND_UNIFORM_SETS: {
+				compatible = 0;
+			} break;
+			case RDD::SHADER_CHANGE_INVALIDATION_INCOMPATIBLE_SETS_PLUS_CASCADE: {
+				for (uint32_t i = 0; i < count; i++) {
+					if (r_state.sets[i].pipeline_expected_format != formats[i]) {
+						compatible = i;
+						break;
+					}
+				}
+			} break;
+			case RDD::SHADER_CHANGE_INVALIDATION_ALL_OR_NONE_ACCORDING_TO_LAYOUT_HASH: {
+				if (r_state.pipeline_shader_layout_hash != p_pipeline.shader_layout_hash) {
+					compatible = 0;
+				}
+			} break;
+		}
+	}
+
+	uint32_t required = 0;
+	for (uint32_t i = 0; i < count; i++) {
+		if (formats[i] != 0) {
+			required |= 1u << i;
+		}
+		r_state.sets[i].pipeline_expected_format = formats[i];
+	}
+	// Keep only the compatible prefix required by the next pipeline.
+	r_state.bound_sets &= required & ((1u << compatible) - 1u);
+	r_state.required_sets = required;
+	r_state.set_count = count;
+	r_state.pipeline_shader = p_pipeline.shader;
+	r_state.pipeline_shader_driver_id = p_pipeline.shader_driver_id;
+	r_state.pipeline_shader_layout_hash = p_pipeline.shader_layout_hash;
+	r_state.pipeline_push_constant_size = p_pipeline.push_constant_size;
+}
+
 void RenderingDevice::draw_list_bind_render_pipeline(DrawListID p_list, RID p_render_pipeline) {
 	ERR_RENDER_THREAD_GUARD();
 
@@ -5866,70 +6005,23 @@ void RenderingDevice::draw_list_bind_render_pipeline(DrawListID p_list, RID p_re
 		return; // Redundant state, return.
 	}
 
+	ERR_FAIL_COND(pipeline->set_formats.size() > MAX_UNIFORM_SETS);
 	draw_list.state.pipeline = p_render_pipeline;
 
 	draw_graph.add_draw_list_bind_pipeline(pipeline->driver_id, pipeline->stage_bits);
 
 	if (draw_list.state.pipeline_shader != pipeline->shader) {
-		// Shader changed, so descriptor sets may become incompatible.
-
-		uint32_t pcount = pipeline->set_formats.size(); // Formats count in this pipeline.
-		draw_list.state.set_count = MAX(draw_list.state.set_count, pcount);
-		const uint32_t *pformats = pipeline->set_formats.ptr(); // Pipeline set formats.
-
-		uint32_t first_invalid_set = UINT32_MAX; // All valid by default.
-		if (pipeline->push_constant_size != draw_list.state.pipeline_push_constant_size) {
-			// All sets must be invalidated as the pipeline layout is not compatible if the push constant range is different.
-			draw_list.state.pipeline_push_constant_size = pipeline->push_constant_size;
-			first_invalid_set = 0;
-		} else {
-			switch (driver->api_trait_get(RDD::API_TRAIT_SHADER_CHANGE_INVALIDATION)) {
-				case RDD::SHADER_CHANGE_INVALIDATION_ALL_BOUND_UNIFORM_SETS: {
-					first_invalid_set = 0;
-				} break;
-				case RDD::SHADER_CHANGE_INVALIDATION_INCOMPATIBLE_SETS_PLUS_CASCADE: {
-					for (uint32_t i = 0; i < pcount; i++) {
-						if (draw_list.state.sets[i].pipeline_expected_format != pformats[i]) {
-							first_invalid_set = i;
-							break;
-						}
-					}
-				} break;
-				case RDD::SHADER_CHANGE_INVALIDATION_ALL_OR_NONE_ACCORDING_TO_LAYOUT_HASH: {
-					if (draw_list.state.pipeline_shader_layout_hash != pipeline->shader_layout_hash) {
-						first_invalid_set = 0;
-					}
-				} break;
-			}
-		}
-
-		if (pipeline->push_constant_size) {
+		_update_list_bindings(draw_list.state, *pipeline);
 #ifdef DEBUG_ENABLED
+		if (pipeline->push_constant_size) {
 			draw_list.validation.pipeline_push_constant_supplied = false;
+		}
 #endif
-		}
-
-		for (uint32_t i = 0; i < pcount; i++) {
-			draw_list.state.sets[i].bound = draw_list.state.sets[i].bound && i < first_invalid_set;
-			draw_list.state.sets[i].pipeline_expected_format = pformats[i];
-		}
-
-		for (uint32_t i = pcount; i < draw_list.state.set_count; i++) {
-			// Unbind the ones above (not used) if exist.
-			draw_list.state.sets[i].bound = false;
-		}
-
-		draw_list.state.set_count = pcount; // Update set count.
-
-		draw_list.state.pipeline_shader = pipeline->shader;
-		draw_list.state.pipeline_shader_driver_id = pipeline->shader_driver_id;
-		draw_list.state.pipeline_shader_layout_hash = pipeline->shader_layout_hash;
 	}
 
 #ifdef DEBUG_ENABLED
 	// Update render pass pipeline info.
 	draw_list.validation.pipeline_active = true;
-	draw_list.validation.pipeline_dynamic_state = pipeline->validation.dynamic_state;
 	draw_list.validation.pipeline_vertex_format = pipeline->validation.vertex_format;
 	draw_list.validation.pipeline_uses_restart_indices = pipeline->validation.uses_restart_indices;
 	draw_list.validation.pipeline_primitive_divisor = pipeline->validation.primitive_divisor;
@@ -5940,23 +6032,32 @@ void RenderingDevice::draw_list_bind_render_pipeline(DrawListID p_list, RID p_re
 
 void RenderingDevice::draw_list_bind_uniform_set(DrawListID p_list, RID p_uniform_set, uint32_t p_index) {
 	ERR_RENDER_THREAD_GUARD();
+	const UniformSet *uniform_set = uniform_set_owner.get_or_null(p_uniform_set);
+	ERR_FAIL_NULL(uniform_set);
+	_draw_list_bind_uniform_set(uniform_set, p_uniform_set, p_index);
+}
 
+bool RenderingDevice::draw_list_bind_uniform_set_if_valid(DrawListID p_list, RID p_uniform_set, uint32_t p_index) {
+	ERR_RENDER_THREAD_GUARD_V(false);
+	const UniformSet *uniform_set = uniform_set_owner.get_or_null(p_uniform_set);
+	if (!uniform_set) {
+		return false;
+	}
+	_draw_list_bind_uniform_set(uniform_set, p_uniform_set, p_index);
+	return true;
+}
+
+void RenderingDevice::_draw_list_bind_uniform_set(const UniformSet *uniform_set, RID p_uniform_set, uint32_t p_index) {
+	ERR_FAIL_INDEX(p_index, MAX_UNIFORM_SETS);
 #ifdef DEBUG_ENABLED
-	ERR_FAIL_COND_MSG(p_index >= driver->limit_get(LIMIT_MAX_BOUND_UNIFORM_SETS) || p_index >= MAX_UNIFORM_SETS,
-			"Attempting to bind a descriptor set (" + itos(p_index) + ") greater than what the hardware supports (" + itos(driver->limit_get(LIMIT_MAX_BOUND_UNIFORM_SETS)) + ").");
+	ERR_FAIL_COND_MSG(p_index >= max_bound_uniform_sets,
+			"Attempting to bind a descriptor set (" + itos(p_index) + ") greater than what the hardware supports (" + itos(max_bound_uniform_sets) + ").");
 #endif
 
 	ERR_FAIL_COND(!draw_list.active);
 
-	const UniformSet *uniform_set = uniform_set_owner.get_or_null(p_uniform_set);
-	ERR_FAIL_NULL(uniform_set);
-
-	if (p_index > draw_list.state.set_count) {
-		draw_list.state.set_count = p_index;
-	}
-
 	draw_list.state.sets[p_index].uniform_set_driver_id = uniform_set->driver_id; // Update set pointer.
-	draw_list.state.sets[p_index].bound = false; // Needs rebind.
+	draw_list.state.bound_sets &= ~(1u << p_index);
 	draw_list.state.sets[p_index].uniform_set_format = uniform_set->format;
 	draw_list.state.sets[p_index].uniform_set = p_uniform_set;
 
@@ -5998,7 +6099,7 @@ void RenderingDevice::draw_list_bind_vertex_array(DrawListID p_list, RID p_verte
 #endif
 	draw_list.validation.vertex_array_size = vertex_array->vertex_count;
 
-	draw_graph.add_draw_list_bind_vertex_buffers(vertex_array->buffers, vertex_array->offsets);
+	draw_graph.add_draw_list_bind_vertex_buffers(vertex_array->buffers, vertex_array->offsets, vertex_array->has_dynamic_buffers);
 
 	for (int i = 0; i < vertex_array->draw_trackers.size(); i++) {
 		draw_graph.add_draw_list_usage(vertex_array->draw_trackers[i], RDG::RESOURCE_USAGE_VERTEX_BUFFER_READ);
@@ -6029,6 +6130,7 @@ void RenderingDevice::draw_list_bind_vertex_buffers_format(DrawListID p_list, Ve
 
 	FixedVector<RDD::BufferID, 32> driver_buffers;
 	driver_buffers.resize_initialized(p_vertex_buffers.size());
+	bool has_dynamic_buffers = false;
 
 	FixedVector<RDG::ResourceTracker *, 32> draw_trackers;
 
@@ -6083,6 +6185,7 @@ void RenderingDevice::draw_list_bind_vertex_buffers_format(DrawListID p_list, Ve
 #endif
 
 		driver_buffers[i] = buffer->driver_id;
+		has_dynamic_buffers |= buffer->usage.has_flag(RDD::BUFFER_USAGE_DYNAMIC_PERSISTENT_BIT);
 
 		if (buffer->draw_tracker != nullptr) {
 			draw_trackers.push_back(buffer->draw_tracker);
@@ -6091,7 +6194,7 @@ void RenderingDevice::draw_list_bind_vertex_buffers_format(DrawListID p_list, Ve
 
 	draw_list.state.vertex_array = RID();
 
-	draw_graph.add_draw_list_bind_vertex_buffers(driver_buffers, offsets_span);
+	draw_graph.add_draw_list_bind_vertex_buffers(driver_buffers, offsets_span, has_dynamic_buffers);
 
 	for (RDG::ResourceTracker *tracker : draw_trackers) {
 		draw_graph.add_draw_list_usage(tracker, RDG::RESOURCE_USAGE_VERTEX_BUFFER_READ);
@@ -6120,9 +6223,6 @@ void RenderingDevice::draw_list_bind_index_array(DrawListID p_list, RID p_index_
 	_check_transfer_worker_index_array(index_array);
 
 	draw_list.state.index_array = p_index_array;
-#ifdef DEBUG_ENABLED
-	draw_list.validation.index_array_max_index = index_array->max_index;
-#endif
 	draw_list.validation.index_array_count = index_array->indices;
 
 	const uint64_t offset_bytes = index_array->offset * (index_array->format == INDEX_BUFFER_FORMAT_UINT16 ? sizeof(uint16_t) : sizeof(uint32_t));
@@ -6158,6 +6258,80 @@ void RenderingDevice::draw_list_set_push_constant(DrawListID p_list, const void 
 #endif
 }
 
+template <bool p_compute>
+bool RenderingDevice::_bind_uniform_sets(ListBindings &state) {
+	if (!state.required_sets) {
+		return true;
+	}
+	const uint32_t pending = state.required_sets & ~state.bound_sets;
+#ifdef DEBUG_ENABLED
+	for (uint32_t i = 0; i < state.set_count; i++) {
+		const ListBindings::SetState &set = state.sets[i];
+		if (set.pipeline_expected_format == 0 || set.pipeline_expected_format == set.uniform_set_format) {
+			continue;
+		}
+		ERR_FAIL_COND_V_MSG(set.uniform_set_format == 0, false, vformat("The pipeline requires uniforms for set (%d), but none were supplied.", i));
+		UniformSet *us = uniform_set_owner.get_or_null(set.uniform_set);
+		const String us_info = us ? vformat("(%d):\n%s\n", i, _shader_uniform_debug(us->shader_id, us->shader_set)) : vformat("(%d, which was just freed) ", i);
+		ERR_FAIL_V_MSG(false, vformat("Uniforms supplied for set %sare not the same format as required by the pipeline shader. Pipeline shader requires the following bindings:\n%s", us_info, _shader_uniform_debug(state.pipeline_shader)));
+	}
+#endif
+	// APIs without pipeline barriers need preparation even for retained bindings.
+	if (!driver_honors_barriers) {
+		for (uint32_t i = 0; i < state.set_count; i++) {
+			if (state.required_sets & (1u << i)) {
+				if constexpr (p_compute) {
+					draw_graph.add_compute_list_uniform_set_prepare_for_use(state.pipeline_shader_driver_id, state.sets[i].uniform_set_driver_id, i);
+				} else {
+					draw_graph.add_draw_list_uniform_set_prepare_for_use(state.pipeline_shader_driver_id, state.sets[i].uniform_set_driver_id, i);
+				}
+			}
+		}
+	}
+	if (!pending) {
+		return true;
+	}
+
+	RDD::UniformSetID ids[MAX_UNIFORM_SETS];
+	for (uint32_t i = 0; i < state.set_count;) {
+		if (!(pending & (1u << i))) {
+			i++;
+			continue;
+		}
+		const uint32_t first = i;
+		uint32_t dynamic_buffers = 0;
+		do {
+			const ListBindings::SetState &set = state.sets[i];
+			UniformSet *uniform_set = uniform_set_owner.get_or_null(set.uniform_set);
+			ERR_FAIL_NULL_V(uniform_set, false);
+			// Each graph instruction packs eight four-bit frame indices. End the
+			// batch before the next set would exceed that capacity.
+			constexpr uint32_t offsets_per_bind = 32 / 4;
+			if (dynamic_buffers + uniform_set->dynamic_buffer_count > offsets_per_bind && i != first) {
+				break;
+			}
+			dynamic_buffers += uniform_set->dynamic_buffer_count;
+			_uniform_set_update_shared(uniform_set);
+			_uniform_set_update_clears(uniform_set);
+			if constexpr (p_compute) {
+				draw_graph.add_compute_list_usages(uniform_set->draw_trackers, uniform_set->draw_trackers_usage);
+			} else {
+				draw_graph.add_draw_list_usages(uniform_set->draw_trackers, uniform_set->draw_trackers_usage);
+			}
+			ids[i - first] = set.uniform_set_driver_id;
+			i++;
+		} while (descriptor_set_batching && (pending & (1u << i)));
+
+		if constexpr (p_compute) {
+			draw_graph.add_compute_list_bind_uniform_sets(state.pipeline_shader_driver_id, VectorView(ids, i - first), first, i - first, dynamic_buffers != 0);
+		} else {
+			draw_graph.add_draw_list_bind_uniform_sets(state.pipeline_shader_driver_id, VectorView(ids, i - first), first, i - first, dynamic_buffers != 0);
+		}
+	}
+	state.bound_sets = state.required_sets;
+	return true;
+}
+
 void RenderingDevice::draw_list_draw(DrawListID p_list, bool p_use_indices, uint32_t p_instances, uint32_t p_procedural_vertices) {
 	ERR_RENDER_THREAD_GUARD();
 
@@ -6186,90 +6360,8 @@ void RenderingDevice::draw_list_draw(DrawListID p_list, bool p_use_indices, uint
 
 #endif
 
-#ifdef DEBUG_ENABLED
-	for (uint32_t i = 0; i < draw_list.state.set_count; i++) {
-		if (draw_list.state.sets[i].pipeline_expected_format == 0) {
-			// Nothing expected by this pipeline.
-			continue;
-		}
-
-		if (draw_list.state.sets[i].pipeline_expected_format != draw_list.state.sets[i].uniform_set_format) {
-			if (draw_list.state.sets[i].uniform_set_format == 0) {
-				ERR_FAIL_MSG(vformat("Uniforms were never supplied for set (%d) at the time of drawing, which are required by the pipeline.", i));
-			} else if (uniform_set_owner.owns(draw_list.state.sets[i].uniform_set)) {
-				UniformSet *us = uniform_set_owner.get_or_null(draw_list.state.sets[i].uniform_set);
-				const String us_info = us ? vformat("(%d):\n%s\n", i, _shader_uniform_debug(us->shader_id, us->shader_set)) : vformat("(%d, which was just freed) ", i);
-				ERR_FAIL_MSG(vformat("Uniforms supplied for set %sare not the same format as required by the pipeline shader. Pipeline shader requires the following bindings:\n%s", us_info, _shader_uniform_debug(draw_list.state.pipeline_shader)));
-			} else {
-				ERR_FAIL_MSG(vformat("Uniforms supplied for set (%d, which was just freed) are not the same format as required by the pipeline shader. Pipeline shader requires the following bindings:\n%s", i, _shader_uniform_debug(draw_list.state.pipeline_shader)));
-			}
-		}
-	}
-#endif
-	thread_local LocalVector<RDD::UniformSetID> valid_descriptor_ids;
-	valid_descriptor_ids.clear();
-	valid_descriptor_ids.resize(draw_list.state.set_count);
-	uint32_t valid_set_count = 0;
-	uint32_t first_set_index = 0;
-	uint32_t last_set_index = 0;
-	bool found_first_set = false;
-
-	for (uint32_t i = 0; i < draw_list.state.set_count; i++) {
-		if (draw_list.state.sets[i].pipeline_expected_format == 0) {
-			continue; // Nothing expected by this pipeline.
-		}
-
-		if (!draw_list.state.sets[i].bound && !found_first_set) {
-			first_set_index = i;
-			found_first_set = true;
-		}
-		// Prepare descriptor sets if the API doesn't use pipeline barriers.
-		if (!driver->api_trait_get(RDD::API_TRAIT_HONORS_PIPELINE_BARRIERS)) {
-			draw_graph.add_draw_list_uniform_set_prepare_for_use(draw_list.state.pipeline_shader_driver_id, draw_list.state.sets[i].uniform_set_driver_id, i);
-		}
-	}
-
-	// Bind descriptor sets.
-	for (uint32_t i = first_set_index; i < draw_list.state.set_count; i++) {
-		if (draw_list.state.sets[i].pipeline_expected_format == 0) {
-			continue; // Nothing expected by this pipeline.
-		}
-
-		if (!draw_list.state.sets[i].bound) {
-			// Batch contiguous descriptor sets in a single call.
-			if (descriptor_set_batching) {
-				// All good, see if this requires re-binding.
-				if (i - last_set_index > 1) {
-					// If the descriptor sets are not contiguous, bind the previous ones and start a new batch.
-					draw_graph.add_draw_list_bind_uniform_sets(draw_list.state.pipeline_shader_driver_id, valid_descriptor_ids, first_set_index, valid_set_count);
-
-					first_set_index = i;
-					valid_set_count = 1;
-					valid_descriptor_ids[0] = draw_list.state.sets[i].uniform_set_driver_id;
-				} else {
-					// Otherwise, keep storing in the current batch.
-					valid_descriptor_ids[valid_set_count] = draw_list.state.sets[i].uniform_set_driver_id;
-					valid_set_count++;
-				}
-
-				UniformSet *uniform_set = uniform_set_owner.get_or_null(draw_list.state.sets[i].uniform_set);
-				ERR_FAIL_NULL(uniform_set);
-				_uniform_set_update_shared(uniform_set);
-				_uniform_set_update_clears(uniform_set);
-
-				draw_graph.add_draw_list_usages(uniform_set->draw_trackers, uniform_set->draw_trackers_usage);
-				draw_list.state.sets[i].bound = true;
-
-				last_set_index = i;
-			} else {
-				draw_graph.add_draw_list_bind_uniform_set(draw_list.state.pipeline_shader_driver_id, draw_list.state.sets[i].uniform_set_driver_id, i);
-			}
-		}
-	}
-
-	// Bind the remaining batch.
-	if (descriptor_set_batching && valid_set_count > 0) {
-		draw_graph.add_draw_list_bind_uniform_sets(draw_list.state.pipeline_shader_driver_id, valid_descriptor_ids, first_set_index, valid_set_count);
+	if (!_bind_uniform_sets<false>(draw_list.state)) {
+		return;
 	}
 
 	if (p_use_indices) {
@@ -6350,57 +6442,8 @@ void RenderingDevice::draw_list_draw_indirect(DrawListID p_list, bool p_use_indi
 	}
 #endif
 
-#ifdef DEBUG_ENABLED
-	for (uint32_t i = 0; i < draw_list.state.set_count; i++) {
-		if (draw_list.state.sets[i].pipeline_expected_format == 0) {
-			// Nothing expected by this pipeline.
-			continue;
-		}
-
-		if (draw_list.state.sets[i].pipeline_expected_format != draw_list.state.sets[i].uniform_set_format) {
-			if (draw_list.state.sets[i].uniform_set_format == 0) {
-				ERR_FAIL_MSG(vformat("Uniforms were never supplied for set (%d) at the time of drawing, which are required by the pipeline.", i));
-			} else if (uniform_set_owner.owns(draw_list.state.sets[i].uniform_set)) {
-				UniformSet *us = uniform_set_owner.get_or_null(draw_list.state.sets[i].uniform_set);
-				const String us_info = us ? vformat("(%d):\n%s\n", i, _shader_uniform_debug(us->shader_id, us->shader_set)) : vformat("(%d, which was just freed) ", i);
-				ERR_FAIL_MSG(vformat("Uniforms supplied for set %sare not the same format as required by the pipeline shader. Pipeline shader requires the following bindings:\n%s", us_info, _shader_uniform_debug(draw_list.state.pipeline_shader)));
-			} else {
-				ERR_FAIL_MSG(vformat("Uniforms supplied for set (%d, which was just freed) are not the same format as required by the pipeline shader. Pipeline shader requires the following bindings:\n%s", i, _shader_uniform_debug(draw_list.state.pipeline_shader)));
-			}
-		}
-	}
-#endif
-
-	// Prepare descriptor sets if the API doesn't use pipeline barriers.
-	if (!driver->api_trait_get(RDD::API_TRAIT_HONORS_PIPELINE_BARRIERS)) {
-		for (uint32_t i = 0; i < draw_list.state.set_count; i++) {
-			if (draw_list.state.sets[i].pipeline_expected_format == 0) {
-				// Nothing expected by this pipeline.
-				continue;
-			}
-
-			draw_graph.add_draw_list_uniform_set_prepare_for_use(draw_list.state.pipeline_shader_driver_id, draw_list.state.sets[i].uniform_set_driver_id, i);
-		}
-	}
-
-	// Bind descriptor sets.
-	for (uint32_t i = 0; i < draw_list.state.set_count; i++) {
-		if (draw_list.state.sets[i].pipeline_expected_format == 0) {
-			continue; // Nothing expected by this pipeline.
-		}
-		if (!draw_list.state.sets[i].bound) {
-			// All good, see if this requires re-binding.
-			draw_graph.add_draw_list_bind_uniform_set(draw_list.state.pipeline_shader_driver_id, draw_list.state.sets[i].uniform_set_driver_id, i);
-
-			UniformSet *uniform_set = uniform_set_owner.get_or_null(draw_list.state.sets[i].uniform_set);
-			ERR_FAIL_NULL(uniform_set);
-			_uniform_set_update_shared(uniform_set);
-			_uniform_set_update_clears(uniform_set);
-
-			draw_graph.add_draw_list_usages(uniform_set->draw_trackers, uniform_set->draw_trackers_usage);
-
-			draw_list.state.sets[i].bound = true;
-		}
+	if (!_bind_uniform_sets<false>(draw_list.state)) {
+		return;
 	}
 
 	if (p_use_indices) {
@@ -6541,6 +6584,7 @@ void RenderingDevice::draw_list_end() {
 
 RenderingDevice::RaytracingListID RenderingDevice::raytracing_list_begin() {
 	ERR_RENDER_THREAD_GUARD_V(INVALID_ID);
+	ERR_FAIL_COND_V(async_compute_active, INVALID_ID);
 
 	ERR_FAIL_COND_V_MSG(!has_feature(SUPPORTS_RAYTRACING_PIPELINE), INVALID_ID, "The current rendering device has no raytracing pipeline support.");
 
@@ -6586,7 +6630,7 @@ void RenderingDevice::raytracing_list_bind_raytracing_pipeline(RaytracingListID 
 		const uint32_t *pformats = pipeline->set_formats.ptr(); // Pipeline set formats.
 
 		uint32_t first_invalid_set = UINT32_MAX; // All valid by default.
-		switch (driver->api_trait_get(RDD::API_TRAIT_SHADER_CHANGE_INVALIDATION)) {
+		switch (shader_change_invalidation) {
 			case RDD::SHADER_CHANGE_INVALIDATION_ALL_BOUND_UNIFORM_SETS: {
 				first_invalid_set = 0;
 			} break;
@@ -6642,8 +6686,8 @@ void RenderingDevice::raytracing_list_bind_uniform_set(RaytracingListID p_list, 
 	ERR_FAIL_COND(!raytracing_list.active);
 
 #ifdef DEBUG_ENABLED
-	ERR_FAIL_COND_MSG(p_index >= driver->limit_get(LIMIT_MAX_BOUND_UNIFORM_SETS) || p_index >= MAX_UNIFORM_SETS,
-			"Attempting to bind a descriptor set (" + itos(p_index) + ") greater than what the hardware supports (" + itos(driver->limit_get(LIMIT_MAX_BOUND_UNIFORM_SETS)) + ").");
+	ERR_FAIL_COND_MSG(p_index >= max_bound_uniform_sets || p_index >= MAX_UNIFORM_SETS,
+			"Attempting to bind a descriptor set (" + itos(p_index) + ") greater than what the hardware supports (" + itos(max_bound_uniform_sets) + ").");
 #endif
 
 	UniformSet *uniform_set = uniform_set_owner.get_or_null(p_uniform_set);
@@ -6736,7 +6780,7 @@ void RenderingDevice::raytracing_list_trace_rays(RaytracingListID p_list, uint32
 #endif
 
 	// Prepare descriptor sets if the API doesn't use pipeline barriers.
-	if (!driver->api_trait_get(RDD::API_TRAIT_HONORS_PIPELINE_BARRIERS)) {
+	if (!driver_honors_barriers) {
 		for (uint32_t i = 0; i < raytracing_list.state.set_count; i++) {
 			if (raytracing_list.state.sets[i].pipeline_expected_format == 0) {
 				// Nothing expected by this pipeline.
@@ -6842,65 +6886,21 @@ void RenderingDevice::compute_list_bind_compute_pipeline(ComputeListID p_list, R
 		return; // Redundant state, return.
 	}
 
+	ERR_FAIL_COND(pipeline->set_formats.size() > MAX_UNIFORM_SETS);
 	compute_list.state.pipeline = p_compute_pipeline;
 
 	draw_graph.add_compute_list_bind_pipeline(pipeline->driver_id);
 
 	if (compute_list.state.pipeline_shader != pipeline->shader) {
-		// Shader changed, so descriptor sets may become incompatible.
-
-		uint32_t pcount = pipeline->set_formats.size(); // Formats count in this pipeline.
-		compute_list.state.set_count = MAX(compute_list.state.set_count, pcount);
-		const uint32_t *pformats = pipeline->set_formats.ptr(); // Pipeline set formats.
-
-		uint32_t first_invalid_set = UINT32_MAX; // All valid by default.
 		if (pipeline->push_constant_size != compute_list.state.pipeline_push_constant_size) {
-			// All sets must be invalidated as the pipeline layout is not compatible if the push constant range is different.
-			compute_list.state.pipeline_push_constant_size = pipeline->push_constant_size;
 			compute_list.state.push_constant_size = 0;
-			first_invalid_set = 0;
-		} else {
-			switch (driver->api_trait_get(RDD::API_TRAIT_SHADER_CHANGE_INVALIDATION)) {
-				case RDD::SHADER_CHANGE_INVALIDATION_ALL_BOUND_UNIFORM_SETS: {
-					first_invalid_set = 0;
-				} break;
-				case RDD::SHADER_CHANGE_INVALIDATION_INCOMPATIBLE_SETS_PLUS_CASCADE: {
-					for (uint32_t i = 0; i < pcount; i++) {
-						if (compute_list.state.sets[i].pipeline_expected_format != pformats[i]) {
-							first_invalid_set = i;
-							break;
-						}
-					}
-				} break;
-				case RDD::SHADER_CHANGE_INVALIDATION_ALL_OR_NONE_ACCORDING_TO_LAYOUT_HASH: {
-					if (compute_list.state.pipeline_shader_layout_hash != pipeline->shader_layout_hash) {
-						first_invalid_set = 0;
-					}
-				} break;
-			}
 		}
-
-		for (uint32_t i = 0; i < pcount; i++) {
-			compute_list.state.sets[i].bound = compute_list.state.sets[i].bound && i < first_invalid_set;
-			compute_list.state.sets[i].pipeline_expected_format = pformats[i];
-		}
-
-		for (uint32_t i = pcount; i < compute_list.state.set_count; i++) {
-			// Unbind the ones above (not used) if exist.
-			compute_list.state.sets[i].bound = false;
-		}
-
-		compute_list.state.set_count = pcount; // Update set count.
-
-		if (pipeline->push_constant_size) {
+		_update_list_bindings(compute_list.state, *pipeline);
 #ifdef DEBUG_ENABLED
+		if (pipeline->push_constant_size) {
 			compute_list.validation.pipeline_push_constant_supplied = false;
-#endif
 		}
-
-		compute_list.state.pipeline_shader = pipeline->shader;
-		compute_list.state.pipeline_shader_driver_id = pipeline->shader_driver_id;
-		compute_list.state.pipeline_shader_layout_hash = pipeline->shader_layout_hash;
+#endif
 		compute_list.state.local_group_size[0] = pipeline->local_group_size[0];
 		compute_list.state.local_group_size[1] = pipeline->local_group_size[1];
 		compute_list.state.local_group_size[2] = pipeline->local_group_size[2];
@@ -6919,20 +6919,17 @@ void RenderingDevice::compute_list_bind_uniform_set(ComputeListID p_list, RID p_
 	ERR_FAIL_COND(p_list != ID_TYPE_COMPUTE_LIST);
 	ERR_FAIL_COND(!compute_list.active);
 
+	ERR_FAIL_INDEX(p_index, MAX_UNIFORM_SETS);
 #ifdef DEBUG_ENABLED
-	ERR_FAIL_COND_MSG(p_index >= driver->limit_get(LIMIT_MAX_BOUND_UNIFORM_SETS) || p_index >= MAX_UNIFORM_SETS,
-			"Attempting to bind a descriptor set (" + itos(p_index) + ") greater than what the hardware supports (" + itos(driver->limit_get(LIMIT_MAX_BOUND_UNIFORM_SETS)) + ").");
+	ERR_FAIL_COND_MSG(p_index >= max_bound_uniform_sets,
+			"Attempting to bind a descriptor set (" + itos(p_index) + ") greater than what the hardware supports (" + itos(max_bound_uniform_sets) + ").");
 #endif
 
 	UniformSet *uniform_set = uniform_set_owner.get_or_null(p_uniform_set);
 	ERR_FAIL_NULL(uniform_set);
 
-	if (p_index > compute_list.state.set_count) {
-		compute_list.state.set_count = p_index;
-	}
-
 	compute_list.state.sets[p_index].uniform_set_driver_id = uniform_set->driver_id; // Update set pointer.
-	compute_list.state.sets[p_index].bound = false; // Needs rebind.
+	compute_list.state.bound_sets &= ~(1u << p_index);
 	compute_list.state.sets[p_index].uniform_set_format = uniform_set->format;
 	compute_list.state.sets[p_index].uniform_set = p_uniform_set;
 
@@ -7005,89 +7002,8 @@ void RenderingDevice::compute_list_dispatch(ComputeListID p_list, uint32_t p_x_g
 
 #endif
 
-#ifdef DEBUG_ENABLED
-	for (uint32_t i = 0; i < compute_list.state.set_count; i++) {
-		if (compute_list.state.sets[i].pipeline_expected_format == 0) {
-			// Nothing expected by this pipeline.
-			continue;
-		}
-
-		if (compute_list.state.sets[i].pipeline_expected_format != compute_list.state.sets[i].uniform_set_format) {
-			if (compute_list.state.sets[i].uniform_set_format == 0) {
-				ERR_FAIL_MSG("Uniforms were never supplied for set (" + itos(i) + ") at the time of drawing, which are required by the pipeline.");
-			} else if (uniform_set_owner.owns(compute_list.state.sets[i].uniform_set)) {
-				UniformSet *us = uniform_set_owner.get_or_null(compute_list.state.sets[i].uniform_set);
-				ERR_FAIL_MSG("Uniforms supplied for set (" + itos(i) + "):\n" + _shader_uniform_debug(us->shader_id, us->shader_set) + "\nare not the same format as required by the pipeline shader. Pipeline shader requires the following bindings:\n" + _shader_uniform_debug(compute_list.state.pipeline_shader));
-			} else {
-				ERR_FAIL_MSG("Uniforms supplied for set (" + itos(i) + ", which was just freed) are not the same format as required by the pipeline shader. Pipeline shader requires the following bindings:\n" + _shader_uniform_debug(compute_list.state.pipeline_shader));
-			}
-		}
-	}
-#endif
-	thread_local LocalVector<RDD::UniformSetID> valid_descriptor_ids;
-	valid_descriptor_ids.clear();
-	valid_descriptor_ids.resize(compute_list.state.set_count);
-
-	uint32_t valid_set_count = 0;
-	uint32_t first_set_index = 0;
-	uint32_t last_set_index = 0;
-	bool found_first_set = false;
-
-	for (uint32_t i = 0; i < compute_list.state.set_count; i++) {
-		if (compute_list.state.sets[i].pipeline_expected_format == 0) {
-			// Nothing expected by this pipeline.
-			continue;
-		}
-
-		if (!compute_list.state.sets[i].bound && !found_first_set) {
-			first_set_index = i;
-			found_first_set = true;
-		}
-		// Prepare descriptor sets if the API doesn't use pipeline barriers.
-		if (!driver->api_trait_get(RDD::API_TRAIT_HONORS_PIPELINE_BARRIERS)) {
-			draw_graph.add_compute_list_uniform_set_prepare_for_use(compute_list.state.pipeline_shader_driver_id, compute_list.state.sets[i].uniform_set_driver_id, i);
-		}
-	}
-
-	// Bind descriptor sets.
-	for (uint32_t i = first_set_index; i < compute_list.state.set_count; i++) {
-		if (compute_list.state.sets[i].pipeline_expected_format == 0) {
-			continue; // Nothing expected by this pipeline.
-		}
-
-		if (!compute_list.state.sets[i].bound) {
-			// Descriptor set batching
-			if (descriptor_set_batching) {
-				// All good, see if this requires re-binding.
-				if (i - last_set_index > 1) {
-					// If the descriptor sets are not contiguous, bind the previous ones and start a new batch.
-					draw_graph.add_compute_list_bind_uniform_sets(compute_list.state.pipeline_shader_driver_id, valid_descriptor_ids, first_set_index, valid_set_count);
-
-					first_set_index = i;
-					valid_set_count = 1;
-					valid_descriptor_ids[0] = compute_list.state.sets[i].uniform_set_driver_id;
-				} else {
-					// Otherwise, keep storing in the current batch.
-					valid_descriptor_ids[valid_set_count] = compute_list.state.sets[i].uniform_set_driver_id;
-					valid_set_count++;
-				}
-
-				last_set_index = i;
-			} else {
-				draw_graph.add_compute_list_bind_uniform_set(compute_list.state.pipeline_shader_driver_id, compute_list.state.sets[i].uniform_set_driver_id, i);
-			}
-			UniformSet *uniform_set = uniform_set_owner.get_or_null(compute_list.state.sets[i].uniform_set);
-			_uniform_set_update_shared(uniform_set);
-			_uniform_set_update_clears(uniform_set);
-
-			draw_graph.add_compute_list_usages(uniform_set->draw_trackers, uniform_set->draw_trackers_usage);
-			compute_list.state.sets[i].bound = true;
-		}
-	}
-
-	// Bind the remaining batch.
-	if (valid_set_count > 0) {
-		draw_graph.add_compute_list_bind_uniform_sets(compute_list.state.pipeline_shader_driver_id, valid_descriptor_ids, first_set_index, valid_set_count);
+	if (!_bind_uniform_sets<true>(compute_list.state)) {
+		return;
 	}
 	draw_graph.add_compute_list_dispatch(p_x_groups, p_y_groups, p_z_groups);
 	compute_list.state.dispatch_count++;
@@ -7145,86 +7061,8 @@ void RenderingDevice::compute_list_dispatch_indirect(ComputeListID p_list, RID p
 
 #endif
 
-#ifdef DEBUG_ENABLED
-	for (uint32_t i = 0; i < compute_list.state.set_count; i++) {
-		if (compute_list.state.sets[i].pipeline_expected_format == 0) {
-			// Nothing expected by this pipeline.
-			continue;
-		}
-
-		if (compute_list.state.sets[i].pipeline_expected_format != compute_list.state.sets[i].uniform_set_format) {
-			if (compute_list.state.sets[i].uniform_set_format == 0) {
-				ERR_FAIL_MSG("Uniforms were never supplied for set (" + itos(i) + ") at the time of drawing, which are required by the pipeline.");
-			} else if (uniform_set_owner.owns(compute_list.state.sets[i].uniform_set)) {
-				UniformSet *us = uniform_set_owner.get_or_null(compute_list.state.sets[i].uniform_set);
-				ERR_FAIL_MSG("Uniforms supplied for set (" + itos(i) + "):\n" + _shader_uniform_debug(us->shader_id, us->shader_set) + "\nare not the same format as required by the pipeline shader. Pipeline shader requires the following bindings:\n" + _shader_uniform_debug(compute_list.state.pipeline_shader));
-			} else {
-				ERR_FAIL_MSG("Uniforms supplied for set (" + itos(i) + ", which was just freed) are not the same format as required by the pipeline shader. Pipeline shader requires the following bindings:\n" + _shader_uniform_debug(compute_list.state.pipeline_shader));
-			}
-		}
-	}
-#endif
-	thread_local LocalVector<RDD::UniformSetID> valid_descriptor_ids;
-	valid_descriptor_ids.clear();
-	valid_descriptor_ids.resize(compute_list.state.set_count);
-
-	uint32_t valid_set_count = 0;
-	uint32_t first_set_index = 0;
-	uint32_t last_set_index = 0;
-	bool found_first_set = false;
-
-	for (uint32_t i = 0; i < compute_list.state.set_count; i++) {
-		if (compute_list.state.sets[i].pipeline_expected_format == 0) {
-			// Nothing expected by this pipeline.
-			continue;
-		}
-
-		if (!compute_list.state.sets[i].bound && !found_first_set) {
-			first_set_index = i;
-			found_first_set = true;
-		}
-
-		// Prepare descriptor sets if the API doesn't use pipeline barriers.
-		if (!driver->api_trait_get(RDD::API_TRAIT_HONORS_PIPELINE_BARRIERS)) {
-			draw_graph.add_compute_list_uniform_set_prepare_for_use(compute_list.state.pipeline_shader_driver_id, compute_list.state.sets[i].uniform_set_driver_id, i);
-		}
-	}
-
-	// Bind descriptor sets.
-	for (uint32_t i = first_set_index; i < compute_list.state.set_count; i++) {
-		if (compute_list.state.sets[i].pipeline_expected_format == 0) {
-			continue; // Nothing expected by this pipeline.
-		}
-
-		if (!compute_list.state.sets[i].bound) {
-			// All good, see if this requires re-binding.
-			if (i - last_set_index > 1) {
-				// If the descriptor sets are not contiguous, bind the previous ones and start a new batch.
-				draw_graph.add_compute_list_bind_uniform_sets(compute_list.state.pipeline_shader_driver_id, valid_descriptor_ids, first_set_index, valid_set_count);
-
-				first_set_index = i;
-				valid_set_count = 1;
-				valid_descriptor_ids[0] = compute_list.state.sets[i].uniform_set_driver_id;
-			} else {
-				// Otherwise, keep storing in the current batch.
-				valid_descriptor_ids[valid_set_count] = compute_list.state.sets[i].uniform_set_driver_id;
-				valid_set_count++;
-			}
-
-			last_set_index = i;
-
-			UniformSet *uniform_set = uniform_set_owner.get_or_null(compute_list.state.sets[i].uniform_set);
-			_uniform_set_update_shared(uniform_set);
-			_uniform_set_update_clears(uniform_set);
-
-			draw_graph.add_compute_list_usages(uniform_set->draw_trackers, uniform_set->draw_trackers_usage);
-			compute_list.state.sets[i].bound = true;
-		}
-	}
-
-	// Bind the remaining batch.
-	if (valid_set_count > 0) {
-		draw_graph.add_compute_list_bind_uniform_sets(compute_list.state.pipeline_shader_driver_id, valid_descriptor_ids, first_set_index, valid_set_count);
+	if (!_bind_uniform_sets<true>(compute_list.state)) {
+		return;
 	}
 
 	draw_graph.add_compute_list_dispatch_indirect(buffer->driver_id, p_offset);
@@ -7248,7 +7086,7 @@ void RenderingDevice::compute_list_add_barrier(ComputeListID p_list) {
 		compute_list_bind_compute_pipeline(p_list, compute_list_barrier_state.pipeline);
 	}
 
-	for (uint32_t i = 0; i < compute_list_barrier_state.set_count; i++) {
+	for (uint32_t i = 0; i < MAX_UNIFORM_SETS; i++) {
 		if (compute_list_barrier_state.sets[i].uniform_set.is_valid()) {
 			compute_list_bind_uniform_set(p_list, compute_list_barrier_state.sets[i].uniform_set, i);
 		}
@@ -7376,7 +7214,6 @@ RenderingDevice::TransferWorker *RenderingDevice::_acquire_transfer_worker(uint3
 			transfer_worker->command_buffer = driver->command_buffer_create(transfer_worker->command_pool);
 			transfer_worker->index = transfer_worker_index;
 			transfer_worker_pool[transfer_worker_index] = transfer_worker;
-			transfer_worker_operation_used_by_draw[transfer_worker_index] = 0;
 			transfer_worker->thread_mutex.lock();
 		}
 	}
@@ -7387,10 +7224,9 @@ RenderingDevice::TransferWorker *RenderingDevice::_acquire_transfer_worker(uint3
 	}
 
 	uint32_t alignment_offset = _get_alignment_offset(transfer_worker->staging_buffer_size_in_use, p_required_align);
-	transfer_worker->max_transfer_size = MAX(transfer_worker->max_transfer_size, p_transfer_size);
 
 	uint32_t required_size = transfer_worker->staging_buffer_size_in_use + p_transfer_size + alignment_offset;
-	if (required_size > transfer_worker->staging_buffer_size_allocated) {
+	if (required_size > transfer_worker->staging_buffer_size_allocated || transfer_worker->staging_buffer_target != 0) {
 		// If there's not enough bytes to use on the staging buffer, we submit everything pending from the worker and wait for the work to be finished.
 		if (transfer_worker->recording) {
 			_end_transfer_worker(transfer_worker);
@@ -7403,10 +7239,13 @@ RenderingDevice::TransferWorker *RenderingDevice::_acquire_transfer_worker(uint3
 
 		alignment_offset = 0;
 
-		// If the staging buffer can't fit the transfer, we recreate the buffer.
-		const uint32_t expected_buffer_size_minimum = 16 * 1024;
-		uint32_t expected_buffer_size = MAX(transfer_worker->max_transfer_size, expected_buffer_size_minimum);
-		if (expected_buffer_size > transfer_worker->staging_buffer_size_allocated) {
+		// Apply a requested shrink only after the usual fence wait. A returning
+		// large upload may already need the original capacity again.
+		const uint32_t target = transfer_worker->staging_buffer_target;
+		transfer_worker->staging_buffer_target = 0;
+		const uint32_t expected_buffer_size = MAX(MAX(p_transfer_size, 16u * 1024), target);
+		if (expected_buffer_size > transfer_worker->staging_buffer_size_allocated ||
+				(target != 0 && expected_buffer_size <= transfer_worker->staging_buffer_size_allocated / 2)) {
 			if (transfer_worker->staging_buffer.id != 0) {
 				driver->buffer_free(transfer_worker->staging_buffer);
 			}
@@ -7447,19 +7286,34 @@ void RenderingDevice::_end_transfer_worker(TransferWorker *p_transfer_worker) {
 	p_transfer_worker->recording = false;
 }
 
-void RenderingDevice::_submit_transfer_worker(TransferWorker *p_transfer_worker, VectorView<RDD::SemaphoreID> p_signal_semaphores) {
-	driver->command_queue_execute_and_present(transfer_queue, {}, p_transfer_worker->command_buffer, p_signal_semaphores, p_transfer_worker->command_fence, {});
-
-	for (uint32_t i = 0; i < p_signal_semaphores.size(); i++) {
-		// Indicate the frame should wait on these semaphores before executing the main command buffer.
-		frames[frame].semaphores_to_wait_on.push_back(p_signal_semaphores[i]);
+void RenderingDevice::_submit_transfer_worker(TransferWorker *p_transfer_worker, bool p_signal_graphics) {
+	VectorView<RDD::SemaphoreID> signal;
+	if (p_signal_graphics) {
+		Frame &f = frames[frame];
+		if (f.transfer_semaphores_used == f.transfer_semaphores.size()) {
+			const RDD::SemaphoreID semaphore = driver->semaphore_create();
+			if (semaphore) {
+				f.transfer_semaphores.push_back(semaphore);
+			}
+		}
+		if (f.transfer_semaphores_used < f.transfer_semaphores.size()) {
+			const RDD::SemaphoreID &semaphore = f.transfer_semaphores[f.transfer_semaphores_used++];
+			f.semaphores_to_wait_on.push_back(semaphore);
+			signal = semaphore;
+		}
 	}
 
+	driver->command_queue_execute_and_present(transfer_queue, {}, p_transfer_worker->command_buffer, signal, p_transfer_worker->command_fence, {});
 	p_transfer_worker->submitted = true;
+	p_transfer_worker->staging_buffer_peak = MAX(p_transfer_worker->staging_buffer_peak, p_transfer_worker->staging_buffer_size_in_use);
 
 	{
 		MutexLock lock(p_transfer_worker->operations_mutex);
 		p_transfer_worker->operations_submitted = p_transfer_worker->operations_counter;
+	}
+	if (p_signal_graphics && signal.size() == 0) {
+		// Semaphore allocation failed. Finish the transfer before graphics can use its data.
+		_wait_for_transfer_worker(p_transfer_worker);
 	}
 }
 
@@ -7492,8 +7346,10 @@ void RenderingDevice::_flush_barriers_for_transfer_worker(TransferWorker *p_tran
 void RenderingDevice::_check_transfer_worker_operation(uint32_t p_transfer_worker_index, uint64_t p_transfer_worker_operation) {
 	TransferWorker *transfer_worker = transfer_worker_pool[p_transfer_worker_index];
 	MutexLock lock(transfer_worker->operations_mutex);
-	uint64_t &dst_operation = transfer_worker_operation_used_by_draw[transfer_worker->index];
-	dst_operation = MAX(dst_operation, p_transfer_worker_operation);
+	if (p_transfer_worker_operation > transfer_worker->operation_required) {
+		transfer_worker->operation_required = p_transfer_worker_operation;
+		new_transfer_requests.set();
+	}
 }
 
 void RenderingDevice::_check_transfer_worker_buffer(Buffer *p_buffer) {
@@ -7511,13 +7367,11 @@ void RenderingDevice::_check_transfer_worker_texture(Texture *p_texture) {
 }
 
 void RenderingDevice::_check_transfer_worker_vertex_array(VertexArray *p_vertex_array) {
-	if (!p_vertex_array->transfer_worker_indices.is_empty()) {
-		for (int i = 0; i < p_vertex_array->transfer_worker_indices.size(); i++) {
-			_check_transfer_worker_operation(p_vertex_array->transfer_worker_indices[i], p_vertex_array->transfer_worker_operations[i]);
+	if (!p_vertex_array->pending_transfers.is_empty()) {
+		for (const VertexArray::PendingTransfer &transfer : p_vertex_array->pending_transfers) {
+			_check_transfer_worker_operation(transfer.worker_index, transfer.operation);
 		}
-
-		p_vertex_array->transfer_worker_indices.clear();
-		p_vertex_array->transfer_worker_operations.clear();
+		p_vertex_array->pending_transfers.clear();
 	}
 }
 
@@ -7529,12 +7383,17 @@ void RenderingDevice::_check_transfer_worker_index_array(IndexArray *p_index_arr
 }
 
 void RenderingDevice::_submit_transfer_workers(RDD::CommandBufferID p_draw_command_buffer) {
+	// On shutdown all workers must submit, including uploads no draw referenced.
+	if (p_draw_command_buffer && !new_transfer_requests.is_set()) {
+		return;
+	}
+	new_transfer_requests.clear();
 	MutexLock transfer_worker_lock(transfer_worker_pool_mutex);
 	for (uint32_t i = 0; i < transfer_worker_pool_size; i++) {
 		TransferWorker *worker = transfer_worker_pool[i];
 		if (p_draw_command_buffer) {
 			MutexLock lock(worker->operations_mutex);
-			if (worker->operations_processed >= transfer_worker_operation_used_by_draw[worker->index]) {
+			if (worker->operations_processed >= worker->operation_required) {
 				// The operation used by the draw has already been processed, we don't need to wait on the worker.
 				continue;
 			}
@@ -7543,9 +7402,8 @@ void RenderingDevice::_submit_transfer_workers(RDD::CommandBufferID p_draw_comma
 		{
 			MutexLock lock(worker->thread_mutex);
 			if (worker->recording) {
-				VectorView<RDD::SemaphoreID> semaphores = p_draw_command_buffer ? frames[frame].transfer_worker_semaphores[i] : VectorView<RDD::SemaphoreID>();
 				_end_transfer_worker(worker);
-				_submit_transfer_worker(worker, semaphores);
+				_submit_transfer_worker(worker, bool(p_draw_command_buffer));
 			}
 
 			if (p_draw_command_buffer) {
@@ -7574,12 +7432,45 @@ void RenderingDevice::_wait_for_transfer_workers() {
 	}
 }
 
+void RenderingDevice::_trim_transfer_worker_buffers() {
+	if (!transfer_worker_pool_mutex.try_lock()) {
+		return;
+	}
+
+	for (uint32_t index : transfer_worker_pool_available_list) {
+		TransferWorker *worker = transfer_worker_pool[index];
+		MutexLock worker_lock(worker->thread_mutex);
+		const uint32_t peak = worker->staging_buffer_peak;
+		worker->staging_buffer_peak = 0;
+		// Retain capacity for recurring streaming bursts only on active workers.
+		const uint32_t reserve = (peak == 0 ? 2u : 8u) * 1024 * 1024;
+		if (worker->recording || worker->staging_buffer_size_allocated <= reserve || peak > worker->staging_buffer_size_allocated / 4) {
+			continue;
+		}
+
+		worker->staging_buffer_target = peak ? MAX(reserve, peak * 2) : 0;
+		if (peak == 0) {
+			// No submissions during the entire window. Retire the previous
+			// fence before releasing storage that may never be acquired again.
+			if (worker->submitted) {
+				_wait_for_transfer_worker(worker);
+			}
+			driver->buffer_free(worker->staging_buffer);
+			worker->staging_buffer = RDD::BufferID();
+			worker->staging_buffer_size_allocated = 0;
+		}
+	}
+	transfer_worker_pool_mutex.unlock();
+}
+
 void RenderingDevice::_free_transfer_workers() {
 	MutexLock transfer_worker_lock(transfer_worker_pool_mutex);
 	for (uint32_t i = 0; i < transfer_worker_pool_size; i++) {
 		TransferWorker *worker = transfer_worker_pool[i];
 		driver->fence_free(worker->command_fence);
-		driver->buffer_free(worker->staging_buffer);
+		if (worker->staging_buffer) {
+			driver->buffer_free(worker->staging_buffer);
+		}
 		driver->command_pool_free(worker->command_pool);
 		memdelete(worker);
 	}
@@ -7680,16 +7571,14 @@ bool RenderingDevice::_buffer_make_mutable(Buffer *p_buffer, RID p_buffer_id) {
 	}
 }
 
-bool RenderingDevice::_vertex_array_make_mutable(VertexArray *p_vertex_array, RID p_resource_id, RDG::ResourceTracker *p_resource_tracker) {
-	if (!p_vertex_array->untracked_buffers.has(p_resource_id)) {
-		// Vertex array thinks the buffer is already tracked or does not use it.
+bool RenderingDevice::_track_buffer_dependency(Vector<RDG::ResourceTracker *> &r_trackers, RDG::ResourceTracker *p_resource_tracker) {
+	// Only vertex and index buffers can be dependencies of a vertex array or BLAS.
+	// The dependency map already identifies the users of this newly mutable buffer.
+	if (r_trackers.has(p_resource_tracker)) {
 		return false;
-	} else {
-		// Vertex array is aware of the buffer but it isn't being tracked.
-		p_vertex_array->draw_trackers.push_back(p_resource_tracker);
-		p_vertex_array->untracked_buffers.erase(p_resource_id);
-		return true;
 	}
+	r_trackers.push_back(p_resource_tracker);
+	return true;
 }
 
 bool RenderingDevice::_index_array_make_mutable(IndexArray *p_index_array, RDG::ResourceTracker *p_resource_tracker) {
@@ -7704,7 +7593,7 @@ bool RenderingDevice::_index_array_make_mutable(IndexArray *p_index_array, RDG::
 }
 
 bool RenderingDevice::_uniform_set_make_mutable(UniformSet *p_uniform_set, RID p_resource_id, RDG::ResourceTracker *p_resource_tracker) {
-	HashMap<RID, RDG::ResourceUsage>::Iterator E = p_uniform_set->untracked_usage.find(p_resource_id);
+	auto E = p_uniform_set->untracked_usage.find(p_resource_id);
 	if (!E) {
 		// Uniform set thinks the resource is already tracked or does not use it.
 		return false;
@@ -7713,18 +7602,9 @@ bool RenderingDevice::_uniform_set_make_mutable(UniformSet *p_uniform_set, RID p
 		p_uniform_set->draw_trackers.push_back(p_resource_tracker);
 		p_uniform_set->draw_trackers_usage.push_back(E->value);
 		p_uniform_set->untracked_usage.remove(E);
-		return true;
-	}
-}
-
-bool RenderingDevice::_acceleration_structure_make_mutable(AccelerationStructure *p_acceleration_structure, RID p_resource_id, RDG::ResourceTracker *p_resource_tracker) {
-	if (!p_acceleration_structure->untracked_buffers.has(p_resource_id)) {
-		// Acceleration structure thinks the buffer is already tracked or does not use it.
-		return false;
-	} else {
-		// Acceleration structure is aware of the buffer but it isn't being tracked.
-		p_acceleration_structure->draw_trackers.push_back(p_resource_tracker);
-		p_acceleration_structure->untracked_buffers.erase(p_resource_id);
+		if (p_uniform_set->untracked_usage.is_empty()) {
+			p_uniform_set->untracked_usage.reset();
+		}
 		return true;
 	}
 }
@@ -7735,7 +7615,7 @@ bool RenderingDevice::_dependency_make_mutable(RID p_id, RID p_resource_id, RDG:
 		return _texture_make_mutable(texture, p_id);
 	} else if (vertex_array_owner.owns(p_id)) {
 		VertexArray *vertex_array = vertex_array_owner.get_or_null(p_id);
-		return _vertex_array_make_mutable(vertex_array, p_resource_id, p_resource_tracker);
+		return _track_buffer_dependency(vertex_array->draw_trackers, p_resource_tracker);
 	} else if (index_array_owner.owns(p_id)) {
 		IndexArray *index_array = index_array_owner.get_or_null(p_id);
 		return _index_array_make_mutable(index_array, p_resource_tracker);
@@ -7744,7 +7624,7 @@ bool RenderingDevice::_dependency_make_mutable(RID p_id, RID p_resource_id, RDG:
 		return _uniform_set_make_mutable(uniform_set, p_resource_id, p_resource_tracker);
 	} else if (acceleration_structure_owner.owns(p_id)) {
 		AccelerationStructure *acceleration_structure = acceleration_structure_owner.get_or_null(p_id);
-		return _acceleration_structure_make_mutable(acceleration_structure, p_resource_id, p_resource_tracker);
+		return _track_buffer_dependency(acceleration_structure->draw_trackers, p_resource_tracker);
 	} else {
 		DEV_ASSERT(false && "Unknown resource type to make mutable.");
 		return false;
@@ -7753,7 +7633,7 @@ bool RenderingDevice::_dependency_make_mutable(RID p_id, RID p_resource_id, RDG:
 
 bool RenderingDevice::_dependencies_make_mutable_recursive(RID p_id, RDG::ResourceTracker *p_resource_tracker) {
 	bool made_mutable = false;
-	HashMap<RID, HashSet<RID>>::Iterator E = dependency_map.find(p_id);
+	auto E = dependency_map.find(p_id);
 	if (E) {
 		for (RID rid : E->value) {
 			made_mutable = _dependency_make_mutable(rid, p_id, p_resource_tracker) || made_mutable;
@@ -7814,11 +7694,11 @@ void RenderingDevice::_free_internal(RID p_id) {
 			}
 		}
 
-		frames[frame].textures_to_dispose_of.push_back(*texture);
+		frames[frame].textures_to_dispose_of.push_back({ texture->driver_id, texture->shared_fallback, texture->bound });
 		texture_owner.free(p_id);
 	} else if (framebuffer_owner.owns(p_id)) {
 		Framebuffer *framebuffer = framebuffer_owner.get_or_null(p_id);
-		frames[frame].framebuffers_to_dispose_of.push_back(*framebuffer);
+		frames[frame].framebuffers_to_dispose_of.push_back(framebuffer->framebuffer_cache);
 
 		if (framebuffer->invalidated_callback != nullptr) {
 			framebuffer->invalidated_callback(framebuffer->invalidated_callback_userdata);
@@ -7834,7 +7714,7 @@ void RenderingDevice::_free_internal(RID p_id) {
 		_check_transfer_worker_buffer(vertex_buffer);
 
 		RDG::resource_tracker_free(vertex_buffer->draw_tracker);
-		frames[frame].buffers_to_dispose_of.push_back(*vertex_buffer);
+		frames[frame].buffers_to_dispose_of.push_back({ vertex_buffer->driver_id, vertex_buffer->size });
 		vertex_buffer_owner.free(p_id);
 	} else if (vertex_array_owner.owns(p_id)) {
 		vertex_array_owner.free(p_id);
@@ -7843,14 +7723,14 @@ void RenderingDevice::_free_internal(RID p_id) {
 		_check_transfer_worker_buffer(index_buffer);
 
 		RDG::resource_tracker_free(index_buffer->draw_tracker);
-		frames[frame].buffers_to_dispose_of.push_back(*index_buffer);
+		frames[frame].buffers_to_dispose_of.push_back({ index_buffer->driver_id, index_buffer->size });
 		index_buffer_owner.free(p_id);
 	} else if (index_array_owner.owns(p_id)) {
 		index_array_owner.free(p_id);
 	} else if (shader_owner.owns(p_id)) {
 		Shader *shader = shader_owner.get_or_null(p_id);
 		if (shader->driver_id) { // Not placeholder?
-			frames[frame].shaders_to_dispose_of.push_back(*shader);
+			frames[frame].shaders_to_dispose_of.push_back(shader->driver_id);
 		}
 		shader_owner.free(p_id);
 	} else if (uniform_buffer_owner.owns(p_id)) {
@@ -7858,37 +7738,39 @@ void RenderingDevice::_free_internal(RID p_id) {
 		_check_transfer_worker_buffer(uniform_buffer);
 
 		RDG::resource_tracker_free(uniform_buffer->draw_tracker);
-		frames[frame].buffers_to_dispose_of.push_back(*uniform_buffer);
+		frames[frame].buffers_to_dispose_of.push_back({ uniform_buffer->driver_id, uniform_buffer->size });
 		uniform_buffer_owner.free(p_id);
 	} else if (texture_buffer_owner.owns(p_id)) {
 		Buffer *texture_buffer = texture_buffer_owner.get_or_null(p_id);
 		_check_transfer_worker_buffer(texture_buffer);
 
 		RDG::resource_tracker_free(texture_buffer->draw_tracker);
-		frames[frame].buffers_to_dispose_of.push_back(*texture_buffer);
+		frames[frame].buffers_to_dispose_of.push_back({ texture_buffer->driver_id, texture_buffer->size });
 		texture_buffer_owner.free(p_id);
 	} else if (storage_buffer_owner.owns(p_id)) {
 		Buffer *storage_buffer = storage_buffer_owner.get_or_null(p_id);
 		_check_transfer_worker_buffer(storage_buffer);
 
 		RDG::resource_tracker_free(storage_buffer->draw_tracker);
-		frames[frame].buffers_to_dispose_of.push_back(*storage_buffer);
+		frames[frame].buffers_to_dispose_of.push_back({ storage_buffer->driver_id, storage_buffer->size });
 		storage_buffer_owner.free(p_id);
 	} else if (uniform_set_owner.owns(p_id)) {
 		UniformSet *uniform_set = uniform_set_owner.get_or_null(p_id);
-		frames[frame].uniform_sets_to_dispose_of.push_back(*uniform_set);
+		frames[frame].uniform_sets_to_dispose_of.push_back(uniform_set->driver_id);
+		const InvalidationCallback callback = uniform_set->invalidated_callback;
+		void *const userdata = uniform_set->invalidated_callback_userdata;
 		uniform_set_owner.free(p_id);
 
-		if (uniform_set->invalidated_callback != nullptr) {
-			uniform_set->invalidated_callback(uniform_set->invalidated_callback_userdata);
+		if (callback != nullptr) {
+			callback(userdata);
 		}
 	} else if (render_pipeline_owner.owns(p_id)) {
 		RenderPipeline *pipeline = render_pipeline_owner.get_or_null(p_id);
-		frames[frame].render_pipelines_to_dispose_of.push_back(*pipeline);
+		frames[frame].render_pipelines_to_dispose_of.push_back(pipeline->driver_id);
 		render_pipeline_owner.free(p_id);
 	} else if (compute_pipeline_owner.owns(p_id)) {
 		ComputePipeline *pipeline = compute_pipeline_owner.get_or_null(p_id);
-		frames[frame].compute_pipelines_to_dispose_of.push_back(*pipeline);
+		frames[frame].compute_pipelines_to_dispose_of.push_back(pipeline->driver_id);
 		compute_pipeline_owner.free(p_id);
 	} else if (acceleration_structure_owner.owns(p_id)) {
 		AccelerationStructure *acceleration_structure = acceleration_structure_owner.get_or_null(p_id);
@@ -7907,7 +7789,7 @@ void RenderingDevice::_free_internal(RID p_id) {
 	} else if (hit_sbt_owner.owns(p_id)) {
 		HitShaderBindingTable *hit_sbt = hit_sbt_owner.get_or_null(p_id);
 		RDG::resource_tracker_free(hit_sbt->draw_tracker);
-		frames[frame].buffers_to_dispose_of.push_back(*hit_sbt);
+		frames[frame].buffers_to_dispose_of.push_back({ hit_sbt->driver_id, hit_sbt->size });
 		hit_sbt_owner.free(p_id);
 	} else {
 #ifdef DEV_ENABLED
@@ -7932,7 +7814,7 @@ void RenderingDevice::texture_replace_rid(RID p_old_texture, RID p_new_texture) 
 	// We must snapshot the set because we'll be mutating the dependency map.
 	LocalVector<RID> dependent_uniform_sets;
 	{
-		HashSet<RID> *deps = dependency_map.getptr(p_old_texture);
+		DependencySet *deps = dependency_map.getptr(p_old_texture);
 		if (deps) {
 			for (const RID &dep : *deps) {
 				if (uniform_set_owner.owns(dep)) {
@@ -7990,21 +7872,20 @@ void RenderingDevice::texture_replace_rid(RID p_old_texture, RID p_new_texture) 
 		UniformSet *new_us = uniform_set_owner.get_or_null(new_us_rid);
 		ERR_CONTINUE(!new_us);
 
-		// Create a temporary UniformSet with only the driver_id so it gets freed.
-		UniformSet old_us_for_disposal;
-		old_us_for_disposal.driver_id = us->driver_id;
-		frames[frame].uniform_sets_to_dispose_of.push_back(old_us_for_disposal);
+		frames[frame].uniform_sets_to_dispose_of.push_back(us->driver_id);
 
-		// Copy new data in.
+		// The temporary RID is released below. Keep this set's own cache callback.
 		us->driver_id = new_us->driver_id;
 		us->format = new_us->format;
-		us->attachable_textures = new_us->attachable_textures;
-		us->draw_trackers = new_us->draw_trackers;
-		us->draw_trackers_usage = new_us->draw_trackers_usage;
-		us->untracked_usage = new_us->untracked_usage;
-		us->shared_textures_to_update = new_us->shared_textures_to_update;
-		us->pending_clear_textures = new_us->pending_clear_textures;
-		us->bound_uniforms = new_us->bound_uniforms;
+		us->dynamic_buffer_count = new_us->dynamic_buffer_count;
+		us->attachable_textures = std::move(new_us->attachable_textures);
+		us->draw_trackers = std::move(new_us->draw_trackers);
+		us->draw_trackers_usage = std::move(new_us->draw_trackers_usage);
+		us->untracked_usage.swap(new_us->untracked_usage);
+		us->shared_textures_to_update = std::move(new_us->shared_textures_to_update);
+		us->pending_clear_textures = std::move(new_us->pending_clear_textures);
+		us->acceleration_structures = std::move(new_us->acceleration_structures);
+		us->bound_uniforms = std::move(new_us->bound_uniforms);
 
 		// Replace old texture dependency with new.
 		_replace_dependency(us_rid, p_old_texture, p_new_texture);
@@ -8019,17 +7900,17 @@ void RenderingDevice::texture_replace_rid(RID p_old_texture, RID p_new_texture) 
 		new_us->driver_id = RDD::UniformSetID();
 
 		// Remove its dependency entries and free the temporary RID.
-		HashMap<RID, HashSet<RID>>::Iterator rev_it = reverse_dependency_map.find(new_us_rid);
+		auto rev_it = reverse_dependency_map.find(new_us_rid);
 		if (rev_it) {
 			for (const RID &dep_on : rev_it->value) {
-				HashSet<RID> *fwd = dependency_map.getptr(dep_on);
+				DependencySet *fwd = dependency_map.getptr(dep_on);
 				if (fwd) {
 					fwd->erase(new_us_rid);
 				}
 			}
 			reverse_dependency_map.remove(rev_it);
 		}
-		HashMap<RID, HashSet<RID>>::Iterator fwd_it = dependency_map.find(new_us_rid);
+		auto fwd_it = dependency_map.find(new_us_rid);
 		if (fwd_it) {
 			dependency_map.remove(fwd_it);
 		}
@@ -8139,6 +8020,80 @@ RenderingDeviceEnums::DeviceType RenderingDevice::get_device_type() const {
 	return RenderingDeviceEnums::DeviceType(device.type);
 }
 
+uint64_t RenderingDevice::get_device_local_memory_bytes() const {
+	return driver ? driver->get_device_local_memory_bytes() : 0;
+}
+
+static bool _is_hwrt_denylisted_gpu(const String &p_device_name, RenderingDeviceEnums::DeviceType p_device_type) {
+	if (p_device_type == RenderingDeviceEnums::DEVICE_TYPE_CPU || p_device_type == RenderingDeviceEnums::DEVICE_TYPE_VIRTUAL_GPU) {
+		return true;
+	}
+	const String d = p_device_name.to_lower();
+	return d.contains("gtx 10") || d.contains("gtx 16") || d.contains("titan xp") || d.contains("titan x (pascal)") ||
+			d.contains("rx 5500") || d.contains("rx 5600") || d.contains("rx 5700") || d.contains("rx 580") ||
+			d.contains("rx 590") || d.contains("rx vega") || d.contains("radeon vii") ||
+			d.contains("uhd graphics") || d.contains("hd graphics") || d.contains("iris plus") || d.contains("iris xe");
+}
+
+int RenderingDevice::get_gpu_hardware_tier() {
+	if (OS *os = OS::get_singleton()) {
+		if (os->has_environment("HAKUREI_GPU_TIER")) {
+			const String forced = os->get_environment("HAKUREI_GPU_TIER").strip_edges().to_lower();
+			if (forced == "low" || forced == "0") {
+				return GPU_TIER_LOW;
+			}
+			if (forced == "medium" || forced == "med" || forced == "1") {
+				return GPU_TIER_MEDIUM;
+			}
+			if (forced == "high" || forced == "2") {
+				return GPU_TIER_HIGH;
+			}
+			if (forced == "ultra" || forced == "3") {
+				return GPU_TIER_ULTRA;
+			}
+		}
+	}
+
+	const RenderingDeviceEnums::DeviceType dev_type = get_device_type();
+	if (dev_type == RenderingDeviceEnums::DEVICE_TYPE_CPU || dev_type == RenderingDeviceEnums::DEVICE_TYPE_VIRTUAL_GPU) {
+		return GPU_TIER_LOW;
+	}
+
+	const uint64_t vram_mb = get_device_local_memory_bytes() / (1024ull * 1024ull);
+	const bool hwrt_capable = has_feature(SUPPORTS_RAY_QUERY) && !_is_hwrt_denylisted_gpu(device.name, dev_type);
+
+	if (dev_type == RenderingDeviceEnums::DEVICE_TYPE_INTEGRATED_GPU) {
+		return (hwrt_capable && vram_mb >= 6144ull) ? GPU_TIER_MEDIUM : GPU_TIER_LOW;
+	}
+	if (vram_mb > 0 && vram_mb < 5120ull) {
+		return GPU_TIER_LOW;
+	}
+	if (dev_type == RenderingDeviceEnums::DEVICE_TYPE_DISCRETE_GPU && hwrt_capable) {
+		if (vram_mb >= 20480ull) {
+			return GPU_TIER_ULTRA;
+		}
+		if (vram_mb >= 10240ull) {
+			return GPU_TIER_HIGH;
+		}
+	}
+	return GPU_TIER_MEDIUM;
+}
+
+String RenderingDevice::get_gpu_hardware_tier_name() {
+	switch (get_gpu_hardware_tier()) {
+		case GPU_TIER_LOW:
+			return "low";
+		case GPU_TIER_MEDIUM:
+			return "medium";
+		case GPU_TIER_HIGH:
+			return "high";
+		case GPU_TIER_ULTRA:
+			return "ultra";
+		default:
+			return "medium";
+	}
+}
+
 String RenderingDevice::get_device_api_name() const {
 	return driver->get_api_name();
 }
@@ -8194,24 +8149,28 @@ void RenderingDevice::sync() {
 	local_device_processing = false;
 }
 
+void RenderingDevice::driver_callback_on_frame_complete(const Callable &p_callback) {
+	ERR_RENDER_THREAD_GUARD();
+	frames[frame].frame_complete_callbacks.push_back(p_callback);
+}
+
 void RenderingDevice::_free_pending_resources(int p_frame) {
-	// Free in dependency usage order, so nothing weird happens.
-	// Pipelines.
-	while (frames[p_frame].render_pipelines_to_dispose_of.front()) {
-		RenderPipeline *pipeline = &frames[p_frame].render_pipelines_to_dispose_of.front()->get();
-
-		driver->pipeline_free(pipeline->driver_id);
-
-		frames[p_frame].render_pipelines_to_dispose_of.pop_front();
+	// Free in dependency order. Release the temporary arrays after each batch so
+	// unloading a large scene does not retain its peak capacity on every frame.
+	Frame &pending = frames[p_frame];
+	for (const Callable &callback : pending.frame_complete_callbacks) {
+		callback.call();
 	}
-
-	while (frames[p_frame].compute_pipelines_to_dispose_of.front()) {
-		ComputePipeline *pipeline = &frames[p_frame].compute_pipelines_to_dispose_of.front()->get();
-
-		driver->pipeline_free(pipeline->driver_id);
-
-		frames[p_frame].compute_pipelines_to_dispose_of.pop_front();
+	pending.frame_complete_callbacks.clear();
+	for (RDD::PipelineID pipeline : pending.render_pipelines_to_dispose_of) {
+		driver->pipeline_free(pipeline);
 	}
+	pending.render_pipelines_to_dispose_of.reset();
+
+	for (RDD::PipelineID pipeline : pending.compute_pipelines_to_dispose_of) {
+		driver->pipeline_free(pipeline);
+	}
+	pending.compute_pipelines_to_dispose_of.reset();
 
 	while (frames[p_frame].raytracing_pipelines_to_dispose_of.front()) {
 		RaytracingPipeline *pipeline = &frames[p_frame].raytracing_pipelines_to_dispose_of.front()->get();
@@ -8249,62 +8208,48 @@ void RenderingDevice::_free_pending_resources(int p_frame) {
 	}
 
 	// Uniform sets.
-	while (frames[p_frame].uniform_sets_to_dispose_of.front()) {
-		UniformSet *uniform_set = &frames[p_frame].uniform_sets_to_dispose_of.front()->get();
-
-		driver->uniform_set_free(uniform_set->driver_id);
-
-		frames[p_frame].uniform_sets_to_dispose_of.pop_front();
+	for (RDD::UniformSetID uniform_set : pending.uniform_sets_to_dispose_of) {
+		driver->uniform_set_free(uniform_set);
 	}
+	pending.uniform_sets_to_dispose_of.reset();
 
 	// Shaders.
-	while (frames[p_frame].shaders_to_dispose_of.front()) {
-		Shader *shader = &frames[p_frame].shaders_to_dispose_of.front()->get();
-
-		driver->shader_free(shader->driver_id);
-
-		frames[p_frame].shaders_to_dispose_of.pop_front();
+	for (RDD::ShaderID shader : pending.shaders_to_dispose_of) {
+		driver->shader_free(shader);
 	}
+	pending.shaders_to_dispose_of.reset();
 
 	// Samplers.
-	while (frames[p_frame].samplers_to_dispose_of.front()) {
-		RDD::SamplerID sampler = frames[p_frame].samplers_to_dispose_of.front()->get();
-
+	for (RDD::SamplerID sampler : pending.samplers_to_dispose_of) {
 		driver->sampler_free(sampler);
-
-		frames[p_frame].samplers_to_dispose_of.pop_front();
 	}
+	pending.samplers_to_dispose_of.reset();
 
 	// Framebuffers.
-	while (frames[p_frame].framebuffers_to_dispose_of.front()) {
-		Framebuffer *framebuffer = &frames[p_frame].framebuffers_to_dispose_of.front()->get();
-		draw_graph.framebuffer_cache_free(driver, framebuffer->framebuffer_cache);
-		frames[p_frame].framebuffers_to_dispose_of.pop_front();
+	for (RDG::FramebufferCache *cache : pending.framebuffers_to_dispose_of) {
+		draw_graph.framebuffer_cache_free(driver, cache);
 	}
+	pending.framebuffers_to_dispose_of.reset();
 
 	// Textures.
-	while (frames[p_frame].textures_to_dispose_of.front()) {
-		Texture *texture = &frames[p_frame].textures_to_dispose_of.front()->get();
-		if (texture->bound) {
+	for (const Frame::PendingTexture &texture : pending.textures_to_dispose_of) {
+		if (texture.bound) {
 			WARN_PRINT("Deleted a texture while it was bound.");
 		}
-
-		_texture_free_shared_fallback(texture);
-
-		texture_memory.sub(driver->texture_get_allocation_size(texture->driver_id));
-		driver->texture_free(texture->driver_id);
-
-		frames[p_frame].textures_to_dispose_of.pop_front();
+		if (texture.shared_fallback != nullptr) {
+			_texture_free_shared_fallback(texture.shared_fallback);
+		}
+		texture_memory.sub(driver->texture_get_allocation_size(texture.driver_id));
+		driver->texture_free(texture.driver_id);
 	}
+	pending.textures_to_dispose_of.reset();
 
 	// Buffers.
-	while (frames[p_frame].buffers_to_dispose_of.front()) {
-		Buffer &buffer = frames[p_frame].buffers_to_dispose_of.front()->get();
+	for (const Frame::PendingBuffer &buffer : pending.buffers_to_dispose_of) {
 		driver->buffer_free(buffer.driver_id);
 		buffer_memory.sub(buffer.size);
-
-		frames[p_frame].buffers_to_dispose_of.pop_front();
 	}
+	pending.buffers_to_dispose_of.reset();
 
 	if (frames_pending_resources_for_processing > 0u) {
 		--frames_pending_resources_for_processing;
@@ -8350,11 +8295,11 @@ void RenderingDevice::_begin_frame(bool p_presented) {
 
 	frames[frame].active_command_buffer = frames[frame].command_buffer;
 	frames[frame].gfx_split_used = 0;
-	frames[frame].semaphores_to_wait_stages.clear();
+	frames[frame].transfer_semaphores_used = 0;
+	frames[frame].first_wait_stages = {};
 	frames[frame].command_buffer_pool.buffers_used = 0;
 	frames[frame].command_buffer_pool_submitted = 0;
 	frames[frame].async_slots_used = 0;
-	frames[frame].async_active_slot = 0;
 	frames[frame].async_pending_wait_semaphore = RDD::SemaphoreID();
 	frames[frame].async_command_buffer_pool.buffers_used = 0;
 
@@ -8379,14 +8324,27 @@ void RenderingDevice::_begin_frame(bool p_presented) {
 	_free_pending_resources(frame);
 
 	// Advance staging buffers if used.
-	if (upload_staging_buffers.used) {
+	if (upload_staging_buffers.blocks_used) {
 		upload_staging_buffers.current = (upload_staging_buffers.current + 1) % upload_staging_buffers.blocks.size();
-		upload_staging_buffers.used = false;
+		upload_peak_blocks = MAX(upload_peak_blocks, upload_staging_buffers.blocks_used);
+		upload_staging_buffers.blocks_used = 0;
 	}
 
-	if (download_staging_buffers.used) {
+	if (download_staging_buffers.blocks_used) {
 		download_staging_buffers.current = (download_staging_buffers.current + 1) % download_staging_buffers.blocks.size();
-		download_staging_buffers.used = false;
+		download_staging_buffers.blocks_used = 0;
+	}
+
+	// Synchronous readbacks can flush thousands of command buffers during
+	// a single load. Advance the demand window only at swap_buffers() or sync().
+	if (p_presented) {
+		upload_frame_count++;
+		if ((upload_frame_count % 128) == 0) {
+			_trim_upload_staging_blocks();
+		}
+		if ((upload_frame_count % 512) == 0) {
+			_trim_transfer_worker_buffers();
+		}
 	}
 
 	if (frames[frame].timestamp_count) {
@@ -8408,11 +8366,7 @@ void RenderingDevice::_end_frame() {
 	}
 
 	if (frames[frame].async_pending_wait_semaphore) {
-		while (frames[frame].semaphores_to_wait_stages.size() < frames[frame].semaphores_to_wait_on.size()) {
-			frames[frame].semaphores_to_wait_stages.push_back(RDD::PIPELINE_STAGE_ALL_COMMANDS_BIT);
-		}
 		frames[frame].semaphores_to_wait_on.push_back(frames[frame].async_pending_wait_semaphore);
-		frames[frame].semaphores_to_wait_stages.push_back(RDD::PIPELINE_STAGE_FRAGMENT_SHADER_BIT | RDD::PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 		frames[frame].async_pending_wait_semaphore = RDD::SemaphoreID();
 	}
 
@@ -8474,7 +8428,9 @@ void RenderingDevice::_submit_current_graphics_segment(RDD::SemaphoreID p_signal
 	constexpr bool full_barriers = (RENDER_GRAPH_FULL_BARRIERS == 1);
 #endif
 
+	GodotProfileZoneGroupedFirst(_profile_zone, "Record split graphics graph");
 	draw_graph.end(reorder_commands, full_barriers, command_buffer, f.command_buffer_pool, false);
+	GodotProfileZoneGrouped(_profile_zone, "Submit split graphics graph");
 	driver->command_buffer_end(command_buffer);
 	execute_chained_cmds(false, RDD::FenceID(), p_signal_semaphore);
 }
@@ -8488,6 +8444,7 @@ bool RenderingDevice::async_compute_has_pending_work() const {
 }
 
 bool RenderingDevice::async_compute_begin(const TypedArray<RID> &p_read_textures, const TypedArray<RID> &p_write_textures) {
+	GodotProfileZone("Begin async compute");
 	ERR_RENDER_THREAD_GUARD_V(false);
 
 	if (!is_main_instance || !async_compute_queue || async_compute_active) {
@@ -8503,9 +8460,18 @@ bool RenderingDevice::async_compute_begin(const TypedArray<RID> &p_read_textures
 		return false;
 	}
 
+	// Reserve the upload, overlap and resume buffers before submitting anything.
+	while (f.gfx_split_buffers.size() < f.gfx_split_used + 3) {
+		RDD::CommandBufferID cb = driver->command_buffer_create(f.command_pool);
+		ERR_FAIL_COND_V(!cb, false);
+		f.gfx_split_buffers.push_back(cb);
+	}
+
 	// Transition shared input/output textures on the main graphics queue before handing off to compute-only queue.
-	LocalVector<RDG::ResourceTracker *> trackers;
-	LocalVector<RDG::ResourceUsage> usages;
+	thread_local LocalVector<RDG::ResourceTracker *> trackers;
+	thread_local LocalVector<RDG::ResourceUsage> usages;
+	trackers.clear();
+	usages.clear();
 	bool added_sync = false;
 
 	auto add_tex_usage = [&](RID p_rid, RDG::ResourceUsage p_usage, bool p_require_mutable) {
@@ -8548,41 +8514,39 @@ bool RenderingDevice::async_compute_begin(const TypedArray<RID> &p_read_textures
 	}
 
 	// Allocate/reuse async slot for this frame.
-	const uint32_t slot = f.async_slots_used;
-	while (slot >= f.async_cmd_buffers.size()) {
-		RDD::CommandBufferID acb = driver->command_buffer_create(f.async_command_pool);
+	if (f.async_slots_used == f.async_slots.size()) {
 		RDD::SemaphoreID s_to_c = driver->semaphore_create();
+		RDD::SemaphoreID s_after_upload = driver->semaphore_create();
 		RDD::SemaphoreID s_to_g = driver->semaphore_create();
-		if (!acb || !s_to_c || !s_to_g) {
+		RDD::CommandBufferID acb;
+		if (s_to_c && s_after_upload && s_to_g) {
+			acb = driver->command_buffer_create(f.async_command_pool);
+		}
+		if (!acb || !s_to_c || !s_after_upload || !s_to_g) {
 			if (s_to_c) {
 				driver->semaphore_free(s_to_c);
+			}
+			if (s_after_upload) {
+				driver->semaphore_free(s_after_upload);
 			}
 			if (s_to_g) {
 				driver->semaphore_free(s_to_g);
 			}
 			return false;
 		}
-		f.async_cmd_buffers.push_back(acb);
-		f.async_sem_to_compute.push_back(s_to_c);
-		f.async_sem_to_gfx.push_back(s_to_g);
+		f.async_slots.push_back({ acb, s_to_c, s_after_upload, s_to_g });
 	}
-	f.async_slots_used++;
-	f.async_active_slot = slot;
+	const Frame::AsyncSlot &slot = f.async_slots[f.async_slots_used++];
 
 	if (f.async_pending_wait_semaphore) {
-		while (f.semaphores_to_wait_stages.size() < f.semaphores_to_wait_on.size()) {
-			f.semaphores_to_wait_stages.push_back(RDD::PIPELINE_STAGE_ALL_COMMANDS_BIT);
-		}
 		f.semaphores_to_wait_on.push_back(f.async_pending_wait_semaphore);
-		f.semaphores_to_wait_stages.push_back(RDD::PIPELINE_STAGE_ALL_COMMANDS_BIT);
 		f.async_pending_wait_semaphore = RDD::SemaphoreID();
 	}
 
-	// Submit Phase 1 on main graphics queue signaling async_sem_to_compute.
-	_submit_current_graphics_segment(f.async_sem_to_compute[slot]);
+	_submit_current_graphics_segment(slot.to_compute);
 
 	// Switch draw_graph recording onto the dedicated async compute command buffer.
-	driver->command_buffer_begin(f.async_cmd_buffers[slot]);
+	driver->command_buffer_begin(slot.commands);
 	draw_graph.set_compute_only_queue(true);
 	draw_graph.begin(false);
 	async_compute_active = true;
@@ -8590,6 +8554,7 @@ bool RenderingDevice::async_compute_begin(const TypedArray<RID> &p_read_textures
 }
 
 void RenderingDevice::async_compute_end() {
+	GodotProfileZone("End async compute");
 	ERR_RENDER_THREAD_GUARD();
 
 	if (!async_compute_active) {
@@ -8598,8 +8563,8 @@ void RenderingDevice::async_compute_end() {
 	ERR_FAIL_COND_MSG(draw_list.active || compute_list.active || raytracing_list.active, "Cannot end async compute while a command list is still active.");
 
 	Frame &f = frames[frame];
-	const uint32_t slot = f.async_active_slot;
-	RDD::CommandBufferID async_cb = f.async_cmd_buffers[slot];
+	const Frame::AsyncSlot &slot = f.async_slots[f.async_slots_used - 1];
+	RDD::CommandBufferID async_cb = slot.commands;
 
 #ifdef DEBUG_ENABLED
 	bool reorder_commands = draw_graph_reorder_commands;
@@ -8609,23 +8574,36 @@ void RenderingDevice::async_compute_end() {
 	constexpr bool full_barriers = (RENDER_GRAPH_FULL_BARRIERS == 1);
 #endif
 
-	draw_graph.end(reorder_commands, full_barriers, async_cb, f.async_command_buffer_pool, false);
+	{
+		GodotProfileZone("Record async compute graph");
+		draw_graph.end(reorder_commands, full_barriers, async_cb, f.async_command_buffer_pool, false);
+	}
 	driver->command_buffer_end(async_cb);
 
-	// Submit compute workload immediately to the hardware async compute queue, waiting specifically at COMPUTE_SHADER_BIT.
-	const BitField<RDD::PipelineStageBits> compute_wait_stage = RDD::PIPELINE_STAGE_COMPUTE_SHADER_BIT;
-	RDD::CommandQueueSubmit async_submit;
-	async_submit.wait_semaphores = f.async_sem_to_compute[slot];
-	async_submit.wait_stages = compute_wait_stage;
-	async_submit.cmd_buffers = async_cb;
-	async_submit.signal_semaphores = f.async_sem_to_gfx[slot];
-	driver->command_queue_execute_batched(async_compute_queue, async_submit, RDD::FenceID(), VectorView<RDD::SwapChainID>());
+	// Creating a descriptor after async_compute_begin() can introduce a new upload.
+	// Keep its layout transition on graphics so both queues see the initialized resource.
+	RDD::SemaphoreID inputs_ready = slot.to_compute;
+	if (new_transfer_requests.is_set()) {
+		const RDD::CommandBufferID uploads = _acquire_gfx_split_buffer(f);
+		ERR_FAIL_COND(!uploads);
+		driver->command_buffer_begin(uploads);
+		_submit_transfer_workers(uploads);
+		_submit_transfer_barriers(uploads);
+		driver->command_buffer_end(uploads);
+		f.semaphores_to_wait_on.push_back(inputs_ready);
+		inputs_ready = slot.after_upload;
+		driver->command_queue_execute_and_present(main_queue, f.semaphores_to_wait_on, uploads, inputs_ready, RDD::FenceID(), {});
+		f.semaphores_to_wait_on.clear();
+	}
 
-	f.async_pending_wait_semaphore = f.async_sem_to_gfx[slot];
+	// The default all-commands wait covers indirect argument fetches and transfers before the first dispatch.
+	driver->command_queue_execute_and_present(async_compute_queue, inputs_ready, async_cb, slot.to_graphics, RDD::FenceID(), {});
+
+	f.async_pending_wait_semaphore = slot.to_graphics;
 	draw_graph.set_compute_only_queue(false);
 	async_compute_active = false;
 
-	// Resume main graphics queue recording immediately (without waiting on async_sem_to_gfx) so Shadow Render overlaps.
+	// Record shadows on graphics now. The opaque pass waits for compute later.
 	RDD::CommandBufferID next_gfx = _acquire_gfx_split_buffer(f);
 	ERR_FAIL_COND(!next_gfx);
 	f.active_command_buffer = next_gfx;
@@ -8654,15 +8632,15 @@ void RenderingDevice::async_compute_wait_on_graphics() {
 	// async compute) so main_queue never starves while the CPU records Phase 3 (Opaque Pass + Post).
 	_submit_current_graphics_segment(RDD::SemaphoreID());
 
-	// Start Phase 3 (Opaque Pass + Post) and attach the cross-queue wait semaphore at FRAGMENT_SHADER | COMPUTE_SHADER
-	// so Opaque vertex/raster/early-Z setup can overlap any short-shadow SWRT tail while GI layout transitions & fragment reads wait safely.
+	// The first consumer can also be a transfer, an indirect draw or an acceleration structure build.
 	RDD::CommandBufferID next_gfx = _acquire_gfx_split_buffer(f);
 	ERR_FAIL_COND(!next_gfx);
 	f.active_command_buffer = next_gfx;
 	driver->command_buffer_begin(f.active_command_buffer);
 	draw_graph.begin(false);
+	DEV_ASSERT(f.semaphores_to_wait_on.is_empty());
 	f.semaphores_to_wait_on.push_back(f.async_pending_wait_semaphore);
-	f.semaphores_to_wait_stages.push_back(RDD::PIPELINE_STAGE_FRAGMENT_SHADER_BIT | RDD::PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+	f.first_wait_stages = RDD::PIPELINE_STAGE_ALL_COMMANDS_BIT;
 	f.async_pending_wait_semaphore = RDD::SemaphoreID();
 }
 
@@ -8675,68 +8653,36 @@ void RenderingDevice::execute_chained_cmds(bool p_present_swap_chain, RenderingD
 	const uint32_t command_buffer_count = 1 + pool_extra;
 	f.command_buffer_pool_submitted = buffer_pool.buffers_used;
 
-	thread_local LocalVector<RDD::SwapChainID> swap_chains;
-	swap_chains.clear();
-	if (p_present_swap_chain) {
-		swap_chains = f.swap_chains_to_present;
-	}
-
-	while (f.semaphores_to_wait_stages.size() < f.semaphores_to_wait_on.size()) {
-		f.semaphores_to_wait_stages.push_back(RDD::PIPELINE_STAGE_ALL_COMMANDS_BIT);
-	}
+	const VectorView<RDD::SwapChainID> swap_chains = p_present_swap_chain ? VectorView<RDD::SwapChainID>(f.swap_chains_to_present) : VectorView<RDD::SwapChainID>();
+	const VectorView<RDD::SemaphoreID> signal = p_dst_draw_semaphore_to_signal ? VectorView<RDD::SemaphoreID>(p_dst_draw_semaphore_to_signal) : VectorView<RDD::SemaphoreID>();
 
 	// Fast path when no custom wait stages exist and only a single command buffer is submitted.
-	if (f.semaphores_to_wait_stages.is_empty() && command_buffer_count == 1) {
-		driver->command_queue_execute_and_present(main_queue, f.semaphores_to_wait_on, f.active_command_buffer,
-				p_dst_draw_semaphore_to_signal ? p_dst_draw_semaphore_to_signal : VectorView<RDD::SemaphoreID>(),
-				p_draw_fence, swap_chains);
+	if (f.first_wait_stages.is_empty() && command_buffer_count == 1) {
+		driver->command_queue_execute_and_present(main_queue, f.semaphores_to_wait_on, f.active_command_buffer, signal, p_draw_fence, swap_chains);
 		f.semaphores_to_wait_on.clear();
 		return;
 	}
 
-	// Build batched submission with explicit wait stage masks across all command buffers in this segment.
-	struct GfxSubmitStorage {
-		LocalVector<RDD::CommandBufferID> cmd_buffers;
-		LocalVector<RDD::SemaphoreID> wait_semaphores;
-		LocalVector<BitField<RDD::PipelineStageBits>> wait_stages;
-		LocalVector<RDD::SemaphoreID> signal_semaphores;
-	};
-	LocalVector<GfxSubmitStorage> current_segs;
-	current_segs.resize(command_buffer_count);
-	for (uint32_t i = 0; i < command_buffer_count; i++) {
-		GfxSubmitStorage &seg = current_segs[i];
-		seg.cmd_buffers.push_back(i == 0 ? f.active_command_buffer : buffer_pool.buffers[pool_start + i - 1]);
-		if (i == 0) {
-			seg.wait_semaphores = f.semaphores_to_wait_on;
-			seg.wait_stages = f.semaphores_to_wait_stages;
-		} else {
-			seg.wait_semaphores.push_back(buffer_pool.semaphores[pool_start + i - 1]);
-			seg.wait_stages.push_back(RDD::PIPELINE_STAGE_ALL_COMMANDS_BIT);
-		}
-		if (i + 1 == command_buffer_count) {
-			if (p_dst_draw_semaphore_to_signal) {
-				seg.signal_semaphores.push_back(p_dst_draw_semaphore_to_signal);
-			}
-		} else {
-			seg.signal_semaphores.push_back(buffer_pool.semaphores[pool_start + i]);
-		}
-	}
-
-	LocalVector<RDD::CommandQueueSubmit> submits;
+	// The frame and pool own the arrays for the duration of the driver call.
+	// Each intermediate semaphore connects exactly two neighboring submissions.
+	thread_local LocalVector<RDD::CommandQueueSubmit> submits;
 	submits.resize(command_buffer_count);
-	for (uint32_t i = 0; i < command_buffer_count; i++) {
-		const GfxSubmitStorage &seg = current_segs[i];
-		RDD::CommandQueueSubmit &dst = submits[i];
-		dst.wait_semaphores = seg.wait_semaphores;
-		dst.wait_stages = seg.wait_stages;
-		dst.cmd_buffers = seg.cmd_buffers;
-		dst.signal_semaphores = seg.signal_semaphores;
+	submits[0].cmd_buffers = f.active_command_buffer;
+	submits[0].wait_semaphores = f.semaphores_to_wait_on;
+	submits[0].wait_stages = f.first_wait_stages;
+	for (uint32_t i = 0; i < pool_extra; i++) {
+		const uint32_t index = pool_start + i;
+		submits[i].signal_semaphores = buffer_pool.semaphores[index];
+		submits[i + 1].cmd_buffers = buffer_pool.buffers[index];
+		submits[i + 1].wait_semaphores = buffer_pool.semaphores[index];
 	}
+	submits[pool_extra].signal_semaphores = signal;
 
 	driver->command_queue_execute_batched(main_queue, submits, p_draw_fence, swap_chains);
+	submits.clear();
 
 	f.semaphores_to_wait_on.clear();
-	f.semaphores_to_wait_stages.clear();
+	f.first_wait_stages = {};
 }
 
 void RenderingDevice::_execute_frame(bool p_present) {
@@ -8929,6 +8875,11 @@ Error RenderingDevice::initialize(RenderingContextDriver *p_context, DisplayServ
 	device = context->device_get(device_index);
 	err = driver->initialize(device_index, frame_count);
 	ERR_FAIL_COND_V_MSG(err != OK, FAILED, "Failed to initialize driver for device.");
+	driver_honors_barriers = driver->api_trait_get(RDD::API_TRAIT_HONORS_PIPELINE_BARRIERS);
+	shader_change_invalidation = static_cast<RDD::ShaderChangeInvalidation>(driver->api_trait_get(RDD::API_TRAIT_SHADER_CHANGE_INVALIDATION));
+#ifdef DEBUG_ENABLED
+	max_bound_uniform_sets = driver->limit_get(LIMIT_MAX_BOUND_UNIFORM_SETS);
+#endif
 
 	if (is_main_instance) {
 		// Only the singleton instance with a display should print this information.
@@ -8984,7 +8935,7 @@ Error RenderingDevice::initialize(RenderingContextDriver *p_context, DisplayServ
 
 	// Create a dedicated async compute queue if the device exposes a compute-only queue family.
 	if (is_main_instance) {
-		RDD::CommandQueueFamilyID candidate_async_family = driver->command_queue_family_get(RDD::COMMAND_QUEUE_FAMILY_COMPUTE_BIT);
+		RDD::CommandQueueFamilyID candidate_async_family = driver->async_compute_family_get();
 		if (candidate_async_family && candidate_async_family != main_queue_family) {
 			async_compute_queue_family = candidate_async_family;
 			async_compute_queue = driver->command_queue_create(async_compute_queue_family);
@@ -8993,6 +8944,8 @@ Error RenderingDevice::initialize(RenderingContextDriver *p_context, DisplayServ
 			}
 		}
 	}
+
+	driver->configure_resource_sharing(main_queue_family, transfer_queue_family, async_compute_queue_family);
 
 	if (present_queue_family) {
 		// Create the present queue.
@@ -9007,9 +8960,8 @@ Error RenderingDevice::initialize(RenderingContextDriver *p_context, DisplayServ
 	// Use the processor count as the max amount of transfer workers that can be created.
 	transfer_worker_pool_max_size = OS::get_singleton()->get_processor_count();
 
-	// Pre-allocate to avoid locking a mutex when indexing into them.
+	// Pre-allocate to keep the worker table stable during concurrent lookups.
 	transfer_worker_pool.resize(transfer_worker_pool_max_size);
-	transfer_worker_operation_used_by_draw.resize(transfer_worker_pool_max_size);
 
 	frames.resize(frame_count);
 
@@ -9062,16 +9014,6 @@ Error RenderingDevice::initialize(RenderingContextDriver *p_context, DisplayServ
 
 		// Assign the main queue family and command pool to the command buffer pool.
 		frames[i].command_buffer_pool.pool = frames[i].command_pool;
-
-		// Create the semaphores for the transfer workers.
-		frames[i].transfer_worker_semaphores.resize(transfer_worker_pool_max_size);
-		for (uint32_t j = 0; j < transfer_worker_pool_max_size; j++) {
-			frames[i].transfer_worker_semaphores[j] = driver->semaphore_create();
-			if (!frames[i].transfer_worker_semaphores[j]) {
-				frame_failed = true;
-				break;
-			}
-		}
 	}
 	if (frame_failed) {
 		// Clean up created data.
@@ -9090,11 +9032,6 @@ Error RenderingDevice::initialize(RenderingContextDriver *p_context, DisplayServ
 			}
 			if (frames[i].timestamp_pool) {
 				driver->timestamp_query_pool_free(frames[i].timestamp_pool);
-			}
-			for (uint32_t j = 0; j < frames[i].transfer_worker_semaphores.size(); j++) {
-				if (frames[i].transfer_worker_semaphores[j]) {
-					driver->semaphore_free(frames[i].transfer_worker_semaphores[j]);
-				}
 			}
 		}
 		frames.clear();
@@ -9145,11 +9082,13 @@ Error RenderingDevice::initialize(RenderingContextDriver *p_context, DisplayServ
 
 	// Ensure current staging block is valid and at least one per frame exists.
 	upload_staging_buffers.current = 0;
-	upload_staging_buffers.used = false;
+	upload_staging_buffers.blocks_used = 0;
+	upload_peak_blocks = 0;
+	upload_frame_count = 0;
 	upload_staging_buffers.usage_bits = RDD::BUFFER_USAGE_TRANSFER_FROM_BIT;
 
 	download_staging_buffers.current = 0;
-	download_staging_buffers.used = false;
+	download_staging_buffers.blocks_used = 0;
 	download_staging_buffers.usage_bits = RDD::BUFFER_USAGE_TRANSFER_TO_BIT;
 
 	for (uint32_t i = 0; i < frames.size(); i++) {
@@ -9205,25 +9144,22 @@ Vector<uint8_t> RenderingDevice::_load_pipeline_cache() {
 void RenderingDevice::update_pipeline_cache(bool p_closing) {
 	ERR_FAIL_COND(!pipeline_cache_enabled);
 
-	_THREAD_SAFE_METHOD_
-
-	{
-		bool still_saving = pipeline_cache_save_task != WorkerThreadPool::INVALID_TASK_ID && !WorkerThreadPool::get_singleton()->is_task_completed(pipeline_cache_save_task);
-		if (still_saving) {
-			if (p_closing) {
-				WorkerThreadPool::get_singleton()->wait_for_task_completion(pipeline_cache_save_task);
-				pipeline_cache_save_task = WorkerThreadPool::INVALID_TASK_ID;
-			} else {
-				// We can't save until the currently running save is done. We'll retry next time; worst case, we'll save when exiting.
-				return;
-			}
+	// Pipeline creation and application pause can request a save concurrently.
+	// Only one writer may use the last size query, and shutdown must join it.
+	MutexLock lock(pipeline_cache_mutex);
+	if (pipeline_cache_save_task != WorkerThreadPool::INVALID_TASK_ID) {
+		WorkerThreadPool *pool = WorkerThreadPool::get_singleton();
+		if (!p_closing && !pool->is_task_completed(pipeline_cache_save_task)) {
+			return;
 		}
+		pool->wait_for_task_completion(pipeline_cache_save_task);
+		pipeline_cache_save_task = WorkerThreadPool::INVALID_TASK_ID;
 	}
 
 	{
 		size_t new_pipelines_cache_size = driver->pipeline_cache_query_size();
 		ERR_FAIL_COND(!new_pipelines_cache_size);
-		size_t difference = new_pipelines_cache_size - pipeline_cache_size;
+		const size_t difference = new_pipelines_cache_size > pipeline_cache_size ? new_pipelines_cache_size - pipeline_cache_size : pipeline_cache_size - new_pipelines_cache_size;
 
 		bool must_save = false;
 
@@ -9251,18 +9187,24 @@ void RenderingDevice::update_pipeline_cache(bool p_closing) {
 void RenderingDevice::_save_pipeline_cache(void *p_data) {
 	RenderingDevice *self = static_cast<RenderingDevice *>(p_data);
 
-	self->_thread_safe_.lock();
+	// The driver already shares its cache with parallel pipeline creation.
+	// Do not block unrelated device calls while copying and hashing the data.
 	Vector<uint8_t> cache_blob = self->driver->pipeline_cache_serialize();
-	self->_thread_safe_.unlock();
 
 	if (cache_blob.is_empty()) {
 		return;
 	}
 	print_verbose(vformat("Updated PSO cache (%.1f MiB)", cache_blob.size() / (1024.0f * 1024.0f)));
 
-	Ref<FileAccess> f = FileAccess::open(self->pipeline_cache_file_path, FileAccess::WRITE, nullptr);
-	if (f.is_valid()) {
-		f->store_buffer(cache_blob);
+	const String temporary_path = self->pipeline_cache_file_path + "." + itos(OS::get_singleton()->get_process_id()) + ".tmp";
+	Ref<FileAccess> f = FileAccess::open(temporary_path, FileAccess::WRITE);
+	if (f.is_null()) {
+		return;
+	}
+	const bool saved = f->store_buffer(cache_blob);
+	f->close();
+	if (!saved || DirAccess::rename_absolute(temporary_path, self->pipeline_cache_file_path) != OK) {
+		DirAccess::remove_absolute(temporary_path);
 	}
 }
 
@@ -9323,6 +9265,10 @@ uint64_t RenderingDevice::get_driver_resource(DriverResource p_resource, RID p_r
 		case DRIVER_RESOURCE_TEXTURE_USAGE_FLAGS: {
 			Texture *tex = texture_owner.get_or_null(p_rid);
 			ERR_FAIL_NULL_V(tex, 0);
+			if (p_resource == DRIVER_RESOURCE_TEXTURE_DEVICE_MEMORY && tex->owner.is_valid()) {
+				tex = texture_owner.get_or_null(tex->owner);
+				ERR_FAIL_NULL_V(tex, 0);
+			}
 
 			driver_id = tex->driver_id.id;
 		} break;
@@ -9528,11 +9474,10 @@ void RenderingDevice::finalize() {
 		if (frames[i].async_command_pool) {
 			driver->command_pool_free(frames[i].async_command_pool);
 		}
-		for (uint32_t j = 0; j < frames[i].async_sem_to_compute.size(); j++) {
-			driver->semaphore_free(frames[i].async_sem_to_compute[j]);
-		}
-		for (uint32_t j = 0; j < frames[i].async_sem_to_gfx.size(); j++) {
-			driver->semaphore_free(frames[i].async_sem_to_gfx[j]);
+		for (const Frame::AsyncSlot &slot : frames[i].async_slots) {
+			driver->semaphore_free(slot.to_compute);
+			driver->semaphore_free(slot.after_upload);
+			driver->semaphore_free(slot.to_graphics);
 		}
 		RDG::CommandBufferPool &async_pool = frames[i].async_command_buffer_pool;
 		for (uint32_t j = 0; j < async_pool.buffers.size(); j++) {
@@ -9547,8 +9492,8 @@ void RenderingDevice::finalize() {
 			driver->semaphore_free(buffer_pool.semaphores[j]);
 		}
 
-		for (uint32_t j = 0; j < frames[i].transfer_worker_semaphores.size(); j++) {
-			driver->semaphore_free(frames[i].transfer_worker_semaphores[j]);
+		for (const RDD::SemaphoreID &semaphore : frames[i].transfer_semaphores) {
+			driver->semaphore_free(semaphore);
 		}
 	}
 
@@ -9843,6 +9788,14 @@ void RenderingDevice::_bind_methods() {
 
 	ClassDB::bind_method(D_METHOD("get_device_vendor_name"), &RenderingDevice::get_device_vendor_name);
 	ClassDB::bind_method(D_METHOD("get_device_name"), &RenderingDevice::get_device_name);
+	ClassDB::bind_method(D_METHOD("get_device_type"), &RenderingDevice::get_device_type);
+	ClassDB::bind_method(D_METHOD("get_device_local_memory_bytes"), &RenderingDevice::get_device_local_memory_bytes);
+	ClassDB::bind_method(D_METHOD("get_gpu_hardware_tier"), &RenderingDevice::get_gpu_hardware_tier);
+	BIND_ENUM_CONSTANT(GPU_TIER_LOW);
+	BIND_ENUM_CONSTANT(GPU_TIER_MEDIUM);
+	BIND_ENUM_CONSTANT(GPU_TIER_HIGH);
+	BIND_ENUM_CONSTANT(GPU_TIER_ULTRA);
+	ClassDB::bind_method(D_METHOD("get_gpu_hardware_tier_name"), &RenderingDevice::get_gpu_hardware_tier_name);
 	ClassDB::bind_method(D_METHOD("get_device_pipeline_cache_uuid"), &RenderingDevice::get_device_pipeline_cache_uuid);
 
 	ClassDB::bind_method(D_METHOD("get_memory_usage", "type"), &RenderingDevice::get_memory_usage);
@@ -10752,8 +10705,9 @@ Error RenderingDevice::_tlas_build(RID p_tlas, const TypedArray<RDAccelerationSt
 }
 
 Error RenderingDevice::_tlas_build_packed(RID p_tlas, const Vector<float> &p_xforms, const Vector<int64_t> &p_blases, const Vector<int32_t> &p_flags, HitShaderBindingTableRange p_hit_sbt_range, uint32_t p_mask) {
+	ERR_RENDER_THREAD_GUARD_V(ERR_UNAVAILABLE);
 	const int64_t count = p_blases.size();
-	ERR_FAIL_COND_V(count <= 0, ERR_INVALID_PARAMETER);
+	ERR_FAIL_COND_V(count <= 0 || count > UINT32_MAX, ERR_INVALID_PARAMETER);
 	ERR_FAIL_COND_V(p_xforms.size() != count * 12 || p_flags.size() != count, ERR_INVALID_PARAMETER);
 
 	thread_local LocalVector<AccelerationStructureInstance> instances;
@@ -10775,7 +10729,13 @@ Error RenderingDevice::_tlas_build_packed(RID p_tlas, const Vector<float> &p_xfo
 		dst.mask = mask;
 		dst.hit_sbt_range = p_hit_sbt_range;
 		dst.flags = BitField<AccelerationStructureInstanceFlagBits>(uint32_t(fl[i]));
+		// Reject bad packed IDs before tlas_build() replaces the previous dependency set.
+		ERR_FAIL_COND_V(bl[i] < 0, ERR_INVALID_PARAMETER);
 		dst.blas = RID::from_uint64(uint64_t(bl[i]));
+		if (dst.blas.is_valid()) {
+			const AccelerationStructure *blas = acceleration_structure_owner.get_or_null(dst.blas);
+			ERR_FAIL_COND_V(!p_hit_sbt_range || !blas || blas->type != RDD::ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL || blas->invalidated, ERR_INVALID_PARAMETER);
+		}
 	}
 
 	return tlas_build(p_tlas, instances);

@@ -35,6 +35,7 @@
 #include "core/os/spin_lock.h"
 #include "core/typedefs.h"
 
+#include <cstring>
 #include <type_traits>
 
 // PagedArray is used mainly for filling a very large array from multiple threads efficiently and without causing major fragmentation
@@ -272,7 +273,11 @@ public:
 	// making it ideal to fill content on several threads to later join it.
 
 	void merge_unordered(PagedArray<T> &p_array) {
+		ERR_FAIL_COND(&p_array == this);
 		ERR_FAIL_COND(page_pool != p_array.page_pool);
+		if (p_array.count == 0) {
+			return;
+		}
 
 		uint32_t remainder = count & page_size_mask;
 
@@ -317,15 +322,15 @@ public:
 				T *dst_page = page_data[_get_pages_in_use() - 1];
 				uint32_t to_copy = MIN(page_size - new_remainder, remainder);
 
-				for (uint32_t i = 0; i < to_copy; i++) {
-					if constexpr (!std::is_trivially_constructible_v<T>) {
+				if constexpr (std::is_trivially_constructible_v<T> && std::is_trivially_copyable_v<T>) {
+					memcpy(dst_page + new_remainder, remainder_page + (remainder - to_copy), sizeof(T) * to_copy);
+				} else {
+					for (uint32_t i = 0; i < to_copy; i++) {
 						memnew_placement(&dst_page[i + new_remainder], T(remainder_page[i + remainder - to_copy]));
-					} else {
-						dst_page[i + new_remainder] = remainder_page[i + remainder - to_copy];
-					}
 
-					if constexpr (!std::is_trivially_destructible_v<T>) {
-						remainder_page[i + remainder - to_copy].~T();
+						if constexpr (!std::is_trivially_destructible_v<T>) {
+							remainder_page[i + remainder - to_copy].~T();
+						}
 					}
 				}
 

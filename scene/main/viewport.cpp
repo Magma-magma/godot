@@ -5122,6 +5122,7 @@ void Viewport::set_frame_generation(bool p_frame_generation) {
 }
 
 bool Viewport::get_frame_generation() const {
+	ERR_READ_THREAD_GUARD_V(false);
 	return frame_generation;
 }
 
@@ -5438,11 +5439,7 @@ void Viewport::_bind_methods() {
 #ifndef _3D_DISABLED
 	ADD_GROUP("Scaling 3D", "");
 	{
-#if defined(MACOS_ENABLED) || defined(IOS_ENABLED)
-		const char *scaling_3d_hint = "Nearest (Fastest):5,Bilinear (Fastest):0,FSR 1.0 (Fast):1,FSR 2.2 (Slow):2,MetalFX (Spatial - Fast):3,MetalFX (Temporal - Slow):4";
-#else
-		const char *scaling_3d_hint = "Nearest (Fastest):5,Bilinear (Fastest):0,FSR 1.0 (Fast):1,FSR 2.2 (Slow):2,NVIDIA DLSS (Temporal):6";
-#endif
+		const char *scaling_3d_hint = "Nearest (Fastest):5,Bilinear (Fastest):0,FSR 1.0 (Fast):1,FSR 2.2 (Slow):2,MetalFX (Spatial - Fast):3,MetalFX (Temporal - Slow):4,NVIDIA DLSS (Temporal):6";
 		ADD_PROPERTY(PropertyInfo(Variant::INT, "scaling_3d_mode", PROPERTY_HINT_ENUM, scaling_3d_hint), "set_scaling_3d_mode", "get_scaling_3d_mode");
 	}
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "scaling_3d_scale", PROPERTY_HINT_RANGE, "0.1,2.0,0.0001"), "set_scaling_3d_scale", "get_scaling_3d_scale");

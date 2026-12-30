@@ -39,7 +39,6 @@
 
 JPH::ShapeRefC JoltConcavePolygonShape3D::_build() const {
 	const int vertex_count = (int)faces.size();
-	const int face_count = vertex_count / 3;
 	const int excess_vertex_count = vertex_count % 3;
 
 	if (unlikely(vertex_count == 0)) {
@@ -49,15 +48,21 @@ JPH::ShapeRefC JoltConcavePolygonShape3D::_build() const {
 	ERR_FAIL_COND_V_MSG(vertex_count < 3, nullptr, vformat("Failed to build Jolt Physics concave polygon shape with %s. It must have a vertex count of at least 3. This shape belongs to %s.", to_string(), _owners_to_string()));
 	ERR_FAIL_COND_V_MSG(excess_vertex_count != 0, nullptr, vformat("Failed to build Jolt Physics concave polygon shape with %s. It must have a vertex count that is divisible by 3. This shape belongs to %s.", to_string(), _owners_to_string()));
 
+	ERR_FAIL_COND_V_MSG(!preparation_error.is_empty(), nullptr, vformat("Failed to prepare concave polygon: %s. Owners: %s.", preparation_error, _owners_to_string()));
+	const JPH::ShapeSettings::ShapeResult shape_result = _create_mesh();
+	ERR_FAIL_COND_V_MSG(shape_result.HasError(), nullptr, vformat("Failed to build Jolt Physics concave polygon shape with %s. It returned the following error: '%s'. This shape belongs to %s.", to_string(), to_godot(shape_result.GetError()), _owners_to_string()));
+
+	return shape_result.Get();
+}
+
+JPH::ShapeSettings::ShapeResult JoltConcavePolygonShape3D::_create_mesh() const {
+	const int vertex_count = (int)faces.size();
 #ifdef WINDOWS_ENABLED
+	const int face_count = vertex_count / 3;
 	JoltCollisionTrace::record(JoltCollisionTrace::BUILD, face_count);
-	struct BuildScope {
-		int bytes = 0;
-		~BuildScope() { JoltCollisionTrace::record(JoltCollisionTrace::BUILT, bytes); }
-	} scope;
 #endif
 	JPH::TriangleList jolt_faces;
-	jolt_faces.reserve((size_t)face_count);
+	jolt_faces.reserve((size_t)vertex_count / 3);
 
 	const Vector3 *faces_begin = &faces[0];
 	const Vector3 *faces_end = faces_begin + vertex_count;
@@ -86,14 +91,8 @@ JPH::ShapeRefC JoltConcavePolygonShape3D::_build() const {
 
 #ifdef WINDOWS_ENABLED
 	JoltCollisionTrace::record(JoltCollisionTrace::CREATE, face_count);
-#endif
 	const JPH::ShapeSettings::ShapeResult shape_result = shape_settings.Create();
-#ifdef WINDOWS_ENABLED
 	JoltCollisionTrace::record(JoltCollisionTrace::CREATED, face_count);
-#endif
-	ERR_FAIL_COND_V_MSG(shape_result.HasError(), nullptr, vformat("Failed to build Jolt Physics concave polygon shape with %s. It returned the following error: '%s'. This shape belongs to %s.", to_string(), to_godot(shape_result.GetError()), _owners_to_string()));
-
-#ifdef WINDOWS_ENABLED
 	if (JoltCollisionTrace::active()) {
 		// MeshShape writes the tree in one block. Count lengths without copying the payload.
 		struct Measure : JPH::StreamOut {
@@ -101,11 +100,29 @@ JPH::ShapeRefC JoltConcavePolygonShape3D::_build() const {
 			void WriteBytes(const void *, size_t p_size) override { bytes += p_size; }
 			bool IsFailed() const override { return false; }
 		} measure;
-		shape_result.Get()->SaveBinaryState(measure);
-		scope.bytes = int(measure.bytes);
+		if (!shape_result.HasError()) {
+			shape_result.Get()->SaveBinaryState(measure);
+		}
+		JoltCollisionTrace::record(JoltCollisionTrace::BUILT, int(measure.bytes));
 	}
+	return shape_result;
+#else
+	return shape_settings.Create();
 #endif
-	return shape_result.Get();
+}
+
+void JoltConcavePolygonShape3D::prepare_mesh() {
+	MutexLock lock(jolt_ref_mutex);
+	if (jolt_ref != nullptr || faces.is_empty() || faces.size() % 3 != 0) {
+		return;
+	}
+	// The regular try_build() call reports errors with the owner on the physics thread.
+	const JPH::ShapeSettings::ShapeResult result = _create_mesh();
+	if (result.HasError()) {
+		preparation_error = to_godot(result.GetError());
+	} else {
+		jolt_ref = result.Get();
+	}
 }
 
 AABB JoltConcavePolygonShape3D::_calculate_aabb() const {
@@ -143,6 +160,7 @@ void JoltConcavePolygonShape3D::set_data(const Variant &p_data) {
 	ERR_FAIL_COND(maybe_back_face_collision.get_type() != Variant::BOOL);
 
 	faces = maybe_faces;
+	preparation_error = String();
 	back_face_collision = maybe_back_face_collision;
 
 	aabb = _calculate_aabb();

@@ -1557,41 +1557,6 @@ Error RenderingDeviceDriverVulkan::_initialize_device(const LocalVector<VkDevice
 		}
 	}
 
-	// Detect distinct main graphics+compute, dedicated compute-only, and transfer queue families for async compute sharing.
-	{
-		uint32_t gfx_family = UINT32_MAX;
-		uint32_t async_family = UINT32_MAX;
-		uint32_t transfer_family = UINT32_MAX;
-		VkQueueFlags best_async_flags = VK_QUEUE_FLAG_BITS_MAX_ENUM;
-		VkQueueFlags best_transfer_flags = VK_QUEUE_FLAG_BITS_MAX_ENUM;
-		for (uint32_t i = 0; i < queue_family_properties.size(); i++) {
-			if (queue_families[i].is_empty()) {
-				continue;
-			}
-			const VkQueueFlags flags = queue_family_properties[i].queueFlags;
-			if (gfx_family == UINT32_MAX && (flags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) == (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) {
-				gfx_family = i;
-			}
-			if ((flags & VK_QUEUE_COMPUTE_BIT) && !(flags & VK_QUEUE_GRAPHICS_BIT) && flags < best_async_flags) {
-				async_family = i;
-				best_async_flags = flags;
-			}
-			if ((flags & VK_QUEUE_TRANSFER_BIT) && flags < best_transfer_flags) {
-				transfer_family = i;
-				best_transfer_flags = flags;
-			}
-		}
-		if (gfx_family != UINT32_MAX && async_family != UINT32_MAX && gfx_family != async_family) {
-			async_concurrent_queue_families[0] = gfx_family;
-			async_concurrent_queue_families[1] = async_family;
-			async_concurrent_queue_family_count = 2;
-			if (transfer_family != UINT32_MAX && transfer_family != gfx_family && transfer_family != async_family) {
-				async_concurrent_queue_families[2] = transfer_family;
-				async_concurrent_queue_family_count = 3;
-			}
-		}
-	}
-
 	const RenderingContextDriverVulkan::Functions &functions = context_driver->functions_get();
 	if (functions.GetDeviceProcAddr != nullptr) {
 		device_functions.CreateSwapchainKHR = PFN_vkCreateSwapchainKHR(functions.GetDeviceProcAddr(vk_device, "vkCreateSwapchainKHR"));
@@ -1623,6 +1588,7 @@ Error RenderingDeviceDriverVulkan::_initialize_device(const LocalVector<VkDevice
 			device_functions.CreateAccelerationStructureKHR = PFN_vkCreateAccelerationStructureKHR(functions.GetDeviceProcAddr(vk_device, "vkCreateAccelerationStructureKHR"));
 			device_functions.DestroyAccelerationStructureKHR = PFN_vkDestroyAccelerationStructureKHR(functions.GetDeviceProcAddr(vk_device, "vkDestroyAccelerationStructureKHR"));
 			device_functions.GetAccelerationStructureBuildSizesKHR = PFN_vkGetAccelerationStructureBuildSizesKHR(functions.GetDeviceProcAddr(vk_device, "vkGetAccelerationStructureBuildSizesKHR"));
+			device_functions.GetAccelerationStructureDeviceAddressKHR = PFN_vkGetAccelerationStructureDeviceAddressKHR(functions.GetDeviceProcAddr(vk_device, "vkGetAccelerationStructureDeviceAddressKHR"));
 			device_functions.CmdBuildAccelerationStructuresKHR = PFN_vkCmdBuildAccelerationStructuresKHR(functions.GetDeviceProcAddr(vk_device, "vkCmdBuildAccelerationStructuresKHR"));
 		}
 
@@ -1677,9 +1643,7 @@ Error RenderingDeviceDriverVulkan::_initialize_allocator() {
 }
 
 Error RenderingDeviceDriverVulkan::_initialize_pipeline_cache() {
-	pipelines_cache.buffer.resize(sizeof(PipelineCacheHeader));
-	PipelineCacheHeader *header = (PipelineCacheHeader *)(pipelines_cache.buffer.ptrw());
-	*header = {};
+	PipelineCacheHeader *header = &pipelines_cache.header;
 	header->magic = 868 + VK_PIPELINE_CACHE_HEADER_VERSION_ONE;
 	header->device_id = physical_device_properties.deviceID;
 	header->vendor_id = physical_device_properties.vendorID;
@@ -1960,8 +1924,7 @@ Error RenderingDeviceDriverVulkan::initialize(uint32_t p_device_index, uint32_t 
 	ERR_FAIL_COND_V_MSG(err != OK, err, "Couldn't initialize Vulkan device capabilities. This may be caused by an incompatible or outdated graphics driver.");
 
 #ifdef STREAMLINE_ENABLED
-	streamline_primary_device = (p_frame_count > 1);
-	if (streamline_primary_device && Streamline::get_singleton()) {
+	if (p_frame_count > 1 && Streamline::get_singleton()) {
 		Streamline::get_singleton()->set_internal_parameter("vulkan_physical_device", (void *)physical_device);
 	}
 #endif
@@ -2008,6 +1971,7 @@ Error RenderingDeviceDriverVulkan::initialize(uint32_t p_device_index, uint32_t 
 #endif
 
 #if defined(STREAMLINE_ENABLED)
+	streamline_primary_device = p_frame_count > 1;
 	if (streamline_primary_device && Streamline::get_singleton()) {
 		Streamline::get_singleton()->emit_marker(STREAMLINE_MARKER_AFTER_DEVICE_CREATION);
 	}
@@ -2086,6 +2050,10 @@ RDD::BufferID RenderingDeviceDriverVulkan::buffer_create(uint64_t p_size, BitFie
 	create_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
 	create_info.size = p_size;
 	create_info.usage = p_usage & ~BUFFER_USAGE_DYNAMIC_PERSISTENT_BIT;
+	if (buffer_device_address_support && p_usage.has_flag(BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT)) {
+		// Vulkan takes geometry and instance data by device address during a build.
+		create_info.usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+	}
 	if (async_concurrent_queue_family_count >= 2) {
 		create_info.sharingMode = VK_SHARING_MODE_CONCURRENT;
 		create_info.queueFamilyIndexCount = async_concurrent_queue_family_count;
@@ -2462,7 +2430,7 @@ RDD::TextureID RenderingDeviceDriverVulkan::texture_create(const TextureFormat &
 	}
 
 	if (async_concurrent_queue_family_count >= 2 &&
-			(p_format.usage_bits & (TEXTURE_USAGE_SAMPLING_BIT | TEXTURE_USAGE_STORAGE_BIT)) &&
+			(p_format.usage_bits & (TEXTURE_USAGE_SAMPLING_BIT | TEXTURE_USAGE_STORAGE_BIT | TEXTURE_USAGE_CAN_COPY_FROM_BIT | TEXTURE_USAGE_CAN_COPY_TO_BIT)) &&
 			!(p_format.usage_bits & TEXTURE_USAGE_TRANSIENT_BIT)) {
 		create_info.sharingMode = VK_SHARING_MODE_CONCURRENT;
 		create_info.queueFamilyIndexCount = async_concurrent_queue_family_count;
@@ -3257,6 +3225,25 @@ void RenderingDeviceDriverVulkan::semaphore_free(SemaphoreID p_semaphore) {
 
 // ----- QUEUE FAMILY -----
 
+RDD::CommandQueueFamilyID RenderingDeviceDriverVulkan::async_compute_family_get() {
+	const CommandQueueFamilyID family = command_queue_family_get(COMMAND_QUEUE_FAMILY_COMPUTE_BIT);
+	if (family && !(queue_family_properties[family.id - 1].queueFlags & VK_QUEUE_GRAPHICS_BIT)) {
+		return family;
+	}
+	return CommandQueueFamilyID();
+}
+
+void RenderingDeviceDriverVulkan::configure_resource_sharing(CommandQueueFamilyID p_main, CommandQueueFamilyID p_transfer, CommandQueueFamilyID p_compute) {
+	async_concurrent_queue_family_count = 0;
+	if (p_compute) {
+		async_concurrent_queue_families[async_concurrent_queue_family_count++] = p_main.id - 1;
+		async_concurrent_queue_families[async_concurrent_queue_family_count++] = p_compute.id - 1;
+		if (p_transfer != p_compute && p_transfer != p_main) {
+			async_concurrent_queue_families[async_concurrent_queue_family_count++] = p_transfer.id - 1;
+		}
+	}
+}
+
 RDD::CommandQueueFamilyID RenderingDeviceDriverVulkan::command_queue_family_get(BitField<CommandQueueFamilyBits> p_cmd_queue_family_bits, RenderingContextDriver::SurfaceID p_surface) {
 	// Pick the queue with the least amount of bits that can fulfill the requirements.
 	VkQueueFlags picked_queue_flags = VK_QUEUE_FLAG_BITS_MAX_ENUM;
@@ -3440,9 +3427,15 @@ Error RenderingDeviceDriverVulkan::command_queue_execute_and_present(CommandQueu
 		thread_local LocalVector<VkResult> results;
 		swapchains.clear();
 		image_indices.clear();
+#ifdef STREAMLINE_ENABLED
+		bool presents_main_window = false;
+#endif
 
 		for (uint32_t i = 0; i < p_swap_chains.size(); i++) {
 			SwapChain *swap_chain = (SwapChain *)(p_swap_chains[i].id);
+#ifdef STREAMLINE_ENABLED
+			presents_main_window |= swap_chain->surface == context_driver->surface_get_from_window(DisplayServerEnums::MAIN_WINDOW_ID);
+#endif
 			swapchains.push_back(swap_chain->vk_swapchain);
 			DEV_ASSERT(swap_chain->image_index < swap_chain->images.size());
 			image_indices.push_back(swap_chain->image_index);
@@ -3460,7 +3453,8 @@ Error RenderingDeviceDriverVulkan::command_queue_execute_and_present(CommandQueu
 		present_info.pResults = results.ptr();
 
 #ifdef STREAMLINE_ENABLED
-		if (Streamline::get_singleton()) {
+		if (streamline_primary_device && presents_main_window && Streamline::get_singleton()) {
+			Streamline::get_singleton()->emit_marker(STREAMLINE_MARKER_END_RENDER);
 			Streamline::get_singleton()->emit_marker(STREAMLINE_MARKER_BEGIN_PRESENT);
 		}
 #endif
@@ -3479,7 +3473,7 @@ Error RenderingDeviceDriverVulkan::command_queue_execute_and_present(CommandQueu
 		device_queue.submit_mutex.unlock();
 
 #ifdef STREAMLINE_ENABLED
-		if (Streamline::get_singleton()) {
+		if (streamline_primary_device && presents_main_window && Streamline::get_singleton()) {
 			Streamline::get_singleton()->emit_marker(STREAMLINE_MARKER_END_PRESENT);
 		}
 #endif
@@ -3573,7 +3567,8 @@ Error RenderingDeviceDriverVulkan::command_queue_execute_batched(CommandQueueID 
 		Slice &sl = slices[s];
 
 		sl.wait_off = all_wait_sems.size();
-		if (is_last && !command_queue->pending_semaphores_for_execute.is_empty()) {
+		// RD splits before every screen draw. Only the initial offscreen buffer can skip acquire.
+		if (s == (p_submits.size() > 1 ? 1u : 0u) && !command_queue->pending_semaphores_for_execute.is_empty()) {
 			for (uint32_t i = 0; i < command_queue->pending_semaphores_for_execute.size(); i++) {
 				VkSemaphore wait_semaphore = command_queue->image_semaphores[command_queue->pending_semaphores_for_execute[i]];
 				all_wait_sems.push_back(wait_semaphore);
@@ -3655,9 +3650,15 @@ Error RenderingDeviceDriverVulkan::command_queue_execute_batched(CommandQueueID 
 		thread_local LocalVector<VkResult> results;
 		swapchains.clear();
 		image_indices.clear();
+#ifdef STREAMLINE_ENABLED
+		bool presents_main_window = false;
+#endif
 
 		for (uint32_t i = 0; i < p_swap_chains.size(); i++) {
 			SwapChain *swap_chain = (SwapChain *)(p_swap_chains[i].id);
+#ifdef STREAMLINE_ENABLED
+			presents_main_window |= swap_chain->surface == context_driver->surface_get_from_window(DisplayServerEnums::MAIN_WINDOW_ID);
+#endif
 			swapchains.push_back(swap_chain->vk_swapchain);
 			DEV_ASSERT(swap_chain->image_index < swap_chain->images.size());
 			image_indices.push_back(swap_chain->image_index);
@@ -3675,7 +3676,8 @@ Error RenderingDeviceDriverVulkan::command_queue_execute_batched(CommandQueueID 
 		present_info.pResults = results.ptr();
 
 #ifdef STREAMLINE_ENABLED
-		if (Streamline::get_singleton()) {
+		if (streamline_primary_device && presents_main_window && Streamline::get_singleton()) {
+			Streamline::get_singleton()->emit_marker(STREAMLINE_MARKER_END_RENDER);
 			Streamline::get_singleton()->emit_marker(STREAMLINE_MARKER_BEGIN_PRESENT);
 		}
 #endif
@@ -3693,7 +3695,7 @@ Error RenderingDeviceDriverVulkan::command_queue_execute_batched(CommandQueueID 
 		device_queue.submit_mutex.unlock();
 
 #ifdef STREAMLINE_ENABLED
-		if (Streamline::get_singleton()) {
+		if (streamline_primary_device && presents_main_window && Streamline::get_singleton()) {
 			Streamline::get_singleton()->emit_marker(STREAMLINE_MARKER_END_PRESENT);
 		}
 #endif
@@ -4035,7 +4037,7 @@ Error RenderingDeviceDriverVulkan::swap_chain_resize(CommandQueueID p_cmd_queue,
 	SwapChain *swap_chain = (SwapChain *)(p_swap_chain.id);
 
 #ifdef STREAMLINE_ENABLED
-	if (Streamline::get_singleton()) {
+	if (streamline_primary_device && swap_chain->surface == context_driver->surface_get_from_window(DisplayServerEnums::MAIN_WINDOW_ID) && Streamline::get_singleton()) {
 		Streamline::get_singleton()->emit_marker(STREAMLINE_MARKER_MODIFY_SWAPCHAIN);
 	}
 #endif
@@ -4601,8 +4603,123 @@ static VkShaderStageFlagBits RD_STAGE_TO_VK_SHADER_STAGE_BITS[RDD::SHADER_STAGE_
 	VK_SHADER_STAGE_INTERSECTION_BIT_KHR,
 };
 
+static bool _decode_vulkan_stage(const RenderingShaderContainer::Shader &p_shader, PackedByteArray &r_spirv, PackedByteArray &r_scratch) {
+	const PackedByteArray *input = &p_shader.code_compressed_bytes;
+	if (p_shader.code_decompressed_size > 0) {
+		r_scratch.resize(p_shader.code_decompressed_size);
+		if (!RenderingShaderContainer::decompress_code(input->ptr(), input->size(), p_shader.code_compression_flags, r_scratch.ptrw(), r_scratch.size())) {
+			return false;
+		}
+		input = &r_scratch;
+	}
+
+	if (p_shader.code_compression_flags & RenderingShaderContainerVulkan::COMPRESSION_FLAG_SMOLV) {
+		r_spirv.resize(smolv::GetDecodedBufferSize(input->ptr(), input->size()));
+		return !r_spirv.is_empty() && smolv::Decode(input->ptr(), input->size(), r_spirv.ptrw(), r_spirv.size());
+	}
+	r_spirv = *input;
+	return !r_spirv.is_empty();
+}
+
+#if RECORD_PIPELINE_STATISTICS
+static thread_local LocalVector<uint64_t> respv_run_time;
+#endif
+
+Vector<PackedByteArray> RenderingDeviceDriverVulkan::ShaderSpecialization::specialize(Span<PipelineSpecializationConstant> p_constants) {
+	DEV_ASSERT(!p_constants.is_empty());
+	MutexLock lock(mutex);
+	if (constants.span() == p_constants) {
+		return specialized;
+	}
+
+	// Most shaders use one set of constants across several graphics pipelines.
+	// On the second distinct set, switch permanently to sharing immutable parsed stages.
+	const bool first = !encoded.is_empty() && specialized.is_empty();
+	if (!encoded.is_empty()) {
+		PackedByteArray code;
+		PackedByteArray scratch;
+		stages.reserve(encoded.size());
+		for (const RenderingShaderContainer::Shader &stage : encoded) {
+			if (!_decode_vulkan_stage(stage, code, scratch)) {
+				ERR_PRINT("Failed to decode shader for specialization. Using the original Vulkan module.");
+				stages.push_back(respv::Shader());
+				continue;
+			}
+			respv::Shader parsed(code.ptr(), code.size(), true);
+			// Inlining owns its words. An empty stage uses the original Vulkan module.
+			parsed.extSpirvWords = nullptr;
+			parsed.extSpirvWordCount = 0;
+			if (first) {
+				stages.push_back(std::move(parsed));
+			} else {
+				// Compact the long-lived parser vectors to their used lengths.
+				stages.push_back(parsed);
+			}
+		}
+		if (!first) {
+			encoded.clear();
+			constants.reset();
+			// Earlier pipeline workers hold their own reference to these bytes.
+			specialized.clear();
+		}
+	}
+	if (!first) {
+		lock.temp_unlock();
+	}
+
+	thread_local LocalVector<respv::SpecConstant> spec_constants;
+	spec_constants.resize(p_constants.size());
+	for (uint32_t j = 0; j < p_constants.size(); j++) {
+		spec_constants[j].specId = p_constants[j].constant_id;
+		spec_constants[j].values.resize(1);
+		spec_constants[j].values[0] = p_constants[j].int_value;
+	}
+
+	thread_local std::vector<uint8_t> optimized;
+	respv::Options options;
+#if RESPV_DONT_REMOVE_DEAD_CODE
+	options.removeDeadCode = false;
+#endif
+	Vector<PackedByteArray> result;
+	result.resize(stages.size());
+	for (uint32_t i = 0; i < stages.size(); i++) {
+		if (stages[i].empty()) {
+#if RESPV_VERBOSE
+			print_line("re-spirv failed to parse the shader, skipping optimization.");
+#endif
+			continue;
+		}
+#if RECORD_PIPELINE_STATISTICS
+		const uint64_t start_time = OS::get_singleton()->get_ticks_usec();
+#endif
+		if (!respv::Optimizer::run(stages[i], spec_constants.ptr(), spec_constants.size(), optimized, options)) {
+#if RESPV_VERBOSE
+			print_line("re-spirv failed to optimize the shader.");
+#endif
+			continue;
+		}
+		result.write[i] = PackedByteArray(Span(optimized.data(), optimized.size()));
+#if RECORD_PIPELINE_STATISTICS
+		respv_run_time[i] = OS::get_singleton()->get_ticks_usec() - start_time;
+#endif
+#if RESPV_VERBOSE
+		String values;
+		for (uint32_t j = 0; j < p_constants.size(); j++) {
+			values += vformat("%d: %d ", p_constants[j].constant_id, p_constants[j].int_value);
+		}
+		print_line(vformat("re-spirv transformed stage %d from %d bytes to %d bytes with constants %s.", i, stages[i].inlinedSpirvWords.size() * sizeof(uint32_t), optimized.size(), values));
+#endif
+	}
+	if (first) {
+		constants = p_constants;
+		specialized = result;
+		stages.reset();
+	}
+	return result;
+}
+
 RDD::ShaderID RenderingDeviceDriverVulkan::shader_create_from_container(const Ref<RenderingShaderContainer> &p_shader_container, const Vector<ImmutableSampler> &p_immutable_samplers) {
-	ShaderReflection shader_refl = p_shader_container->get_shader_reflection();
+	const ShaderReflection shader_refl = p_shader_container->get_shader_reflection();
 	ShaderInfo shader_info;
 	shader_info.name = p_shader_container->shader_name.get_data();
 
@@ -4612,12 +4729,15 @@ RDD::ShaderID RenderingDeviceDriverVulkan::shader_create_from_container(const Re
 		}
 	}
 
-	// Set bindings.
-	Vector<Vector<VkDescriptorSetLayoutBinding>> vk_set_bindings;
-	vk_set_bindings.resize(shader_refl.uniform_sets.size());
-	for (uint32_t i = 0; i < shader_refl.uniform_sets.size(); i++) {
-		for (uint32_t j = 0; j < shader_refl.uniform_sets[i].size(); j++) {
-			const ShaderUniform &uniform = shader_refl.uniform_sets[i][j];
+	// Keep each set's bindings together in reflection order, including gaps between sets.
+	uint32_t binding_count = 0;
+	for (const Vector<ShaderUniform> &uniforms : shader_refl.uniform_sets) {
+		binding_count += uniforms.size();
+	}
+	TightLocalVector<VkDescriptorSetLayoutBinding> vk_set_bindings;
+	vk_set_bindings.reserve(binding_count);
+	for (const Vector<ShaderUniform> &uniforms : shader_refl.uniform_sets) {
+		for (const ShaderUniform &uniform : uniforms) {
 			VkDescriptorSetLayoutBinding layout_binding = {};
 			layout_binding.binding = uniform.binding;
 			layout_binding.descriptorCount = 1;
@@ -4687,7 +4807,7 @@ RDD::ShaderID RenderingDeviceDriverVulkan::shader_create_from_container(const Re
 				}
 			}
 
-			vk_set_bindings.write[i].push_back(layout_binding);
+			vk_set_bindings.push_back(layout_binding);
 		}
 	}
 
@@ -4697,64 +4817,38 @@ RDD::ShaderID RenderingDeviceDriverVulkan::shader_create_from_container(const Re
 	Vector<uint8_t> decompressed_code;
 	VkShaderModule vk_module;
 	PackedByteArray decoded_spirv;
-	const bool use_respv = (RESPV_ENABLED == 1) && !shader_container_format.get_debug_info_enabled();
-	const bool store_respv = use_respv && !shader_refl.specialization_constants.is_empty();
+	// Only render_pipeline_create consumes parsed stages at specialization time.
+	// Compute and ray tracing pipelines pass their constants directly to Vulkan.
+	const bool has_specialization = !shader_refl.specialization_constants.is_empty();
+	const bool use_respv = (RESPV_ENABLED == 1) && !shader_container_format.get_debug_info_enabled() &&
+			(!has_specialization || shader_refl.pipeline_type == PIPELINE_TYPE_RASTERIZATION);
+	const bool defer_respv = use_respv && has_specialization;
 	const int64_t stage_count = shader_refl.stages_vector.size();
 	shader_info.vk_stages_create_info.reserve(stage_count);
-	shader_info.original_stage_size.reserve(stage_count);
 
 #if RECORD_PIPELINE_STATISTICS
+	shader_info.original_stage_size.reserve(stage_count);
 	shader_info.spirv_stage_bytes.reserve(stage_count);
 #endif
 
-	if (store_respv) {
-		shader_info.respv_stage_shaders.reserve(stage_count);
-	}
-
 	for (int i = 0; i < stage_count; i++) {
 		const RenderingShaderContainer::Shader &shader = p_shader_container->shaders[i];
-		bool requires_decompression = (shader.code_decompressed_size > 0);
-		if (requires_decompression) {
-			decompressed_code.resize(shader.code_decompressed_size);
-			bool decompressed = p_shader_container->decompress_code(shader.code_compressed_bytes.ptr(), shader.code_compressed_bytes.size(), shader.code_compression_flags, decompressed_code.ptrw(), decompressed_code.size());
-			if (!decompressed) {
-				error_text = vformat("Failed to decompress code on shader stage %s.", String(SHADER_STAGE_NAMES[shader_refl.stages_vector[i]]));
-				break;
-			}
+		if (!_decode_vulkan_stage(shader, decoded_spirv, decompressed_code)) {
+			error_text = vformat("Failed to decode SPIR-V for shader stage %s.", String(SHADER_STAGE_NAMES[shader_refl.stages_vector[i]]));
+			break;
 		}
 
-		const uint8_t *smolv_input = requires_decompression ? decompressed_code.ptr() : shader.code_compressed_bytes.ptr();
-		uint32_t smolv_input_size = requires_decompression ? decompressed_code.size() : shader.code_compressed_bytes.size();
-		if (shader.code_compression_flags & RenderingShaderContainerVulkan::COMPRESSION_FLAG_SMOLV) {
-			decoded_spirv.resize(smolv::GetDecodedBufferSize(smolv_input, smolv_input_size));
-			if (decoded_spirv.is_empty()) {
-				error_text = vformat("Malformed smolv input on shader stage %s.", String(SHADER_STAGE_NAMES[shader_refl.stages_vector[i]]));
-				break;
-			}
-
-			if (!smolv::Decode(smolv_input, smolv_input_size, decoded_spirv.ptrw(), decoded_spirv.size())) {
-				error_text = vformat("Malformed smolv input on shader stage %s.", String(SHADER_STAGE_NAMES[shader_refl.stages_vector[i]]));
-				break;
-			}
-		} else {
-			decoded_spirv.resize(smolv_input_size);
-			memcpy(decoded_spirv.ptrw(), smolv_input, decoded_spirv.size());
-		}
-
+#if RECORD_PIPELINE_STATISTICS
 		shader_info.original_stage_size.push_back(decoded_spirv.size());
+#endif
 
-		if (use_respv) {
-			const bool inline_data = store_respv || (RESPV_ONLY_INLINE_SHADERS_WITH_SPEC_CONSTANTS == 0);
+		if (use_respv && !defer_respv) {
+			const bool inline_data = (RESPV_ONLY_INLINE_SHADERS_WITH_SPEC_CONSTANTS == 0);
 			respv::Shader respv_shader(decoded_spirv.ptr(), decoded_spirv.size(), inline_data);
 			if (respv_shader.empty()) {
 #if RESPV_VERBOSE
 				print_line("re-spirv failed to parse the shader, skipping optimization.");
 #endif
-				if (store_respv) {
-					shader_info.respv_stage_shaders.push_back(respv::Shader());
-				}
-			} else if (store_respv) {
-				shader_info.respv_stage_shaders.push_back(respv_shader);
 			} else {
 				std::vector<uint8_t> respv_optimized_data;
 				if (respv::Optimizer::run(respv_shader, nullptr, 0, respv_optimized_data)) {
@@ -4806,12 +4900,15 @@ RDD::ShaderID RenderingDeviceDriverVulkan::shader_create_from_container(const Re
 		placeholder_binding.descriptorCount = 1;
 		placeholder_binding.stageFlags = VK_SHADER_STAGE_ALL;
 
+		shader_info.vk_descriptor_set_layouts.reserve(shader_refl.uniform_sets.size());
+		uint32_t binding_offset = 0;
 		for (uint32_t i = 0; i < shader_refl.uniform_sets.size(); i++) {
 			// Empty ones are fine if they were not used according to spec (binding count will be 0).
 			VkDescriptorSetLayoutCreateInfo layout_create_info = {};
 			layout_create_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-			layout_create_info.bindingCount = vk_set_bindings[i].size();
-			layout_create_info.pBindings = vk_set_bindings[i].ptr();
+			layout_create_info.bindingCount = shader_refl.uniform_sets[i].size();
+			layout_create_info.pBindings = layout_create_info.bindingCount ? vk_set_bindings.ptr() + binding_offset : nullptr;
+			binding_offset += layout_create_info.bindingCount;
 
 			// ...not so fine on Adreno 5XX.
 			if (adreno_5xx_empty_descriptor_set_layout_workaround && layout_create_info.bindingCount == 0) {
@@ -4866,7 +4963,12 @@ RDD::ShaderID RenderingDeviceDriverVulkan::shader_create_from_container(const Re
 
 	// Bookkeep.
 	ShaderInfo *shader_info_ptr = VersatileResource::allocate<ShaderInfo>(resources_allocator);
-	*shader_info_ptr = shader_info;
+	*shader_info_ptr = std::move(shader_info);
+	if (defer_respv) {
+		shader_info_ptr->specialization = memnew(ShaderSpecialization);
+		// Share just the encoded stages. The full container and reflection can now be released.
+		shader_info_ptr->specialization->encoded = p_shader_container->shaders;
+	}
 	return ShaderID(shader_info_ptr);
 }
 
@@ -4894,7 +4996,15 @@ void RenderingDeviceDriverVulkan::shader_destroy_modules(ShaderID p_shader) {
 			si->vk_stages_create_info[i].module = VK_NULL_HANDLE;
 		}
 	}
-	si->vk_stages_create_info.clear();
+	si->vk_stages_create_info.reset();
+	if (si->specialization) {
+		memdelete(si->specialization);
+		si->specialization = nullptr;
+	}
+#if RECORD_PIPELINE_STATISTICS
+	si->original_stage_size.reset();
+	si->spirv_stage_bytes.reset();
+#endif
 }
 
 /*********************/
@@ -5639,10 +5749,8 @@ bool RenderingDeviceDriverVulkan::pipeline_cache_create(const Vector<uint8_t> &p
 		WARN_PRINT("There's already a RenderingDeviceDriverVulkan instance doing PSO caching. Only one can at the same time. This one won't.");
 		return false;
 	}
-	caching_instance_count++;
-
-	pipelines_cache.current_size = 0;
-	pipelines_cache.buffer.resize(sizeof(PipelineCacheHeader));
+	VkPipelineCacheCreateInfo cache_info = {};
+	cache_info.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
 
 	// Parse.
 	{
@@ -5651,43 +5759,39 @@ bool RenderingDeviceDriverVulkan::pipeline_cache_create(const Vector<uint8_t> &p
 		} else if (p_data.size() <= (int)sizeof(PipelineCacheHeader)) {
 			print_verbose("Invalid/corrupt Vulkan pipelines cache. Existing shader pipeline cache will be ignored, which may result in stuttering during gameplay.");
 		} else {
-			const PipelineCacheHeader *loaded_header = reinterpret_cast<const PipelineCacheHeader *>(p_data.ptr());
-			if (loaded_header->magic != 868 + VK_PIPELINE_CACHE_HEADER_VERSION_ONE) {
+			PipelineCacheHeader loaded_header;
+			memcpy(&loaded_header, p_data.ptr(), sizeof(loaded_header));
+			if (loaded_header.magic != pipelines_cache.header.magic) {
 				print_verbose("Invalid Vulkan pipelines cache magic number. Existing shader pipeline cache will be ignored, which may result in stuttering during gameplay.");
 			} else {
 				const uint8_t *loaded_buffer_start = p_data.ptr() + sizeof(PipelineCacheHeader);
-				uint32_t loaded_buffer_size = p_data.size() - sizeof(PipelineCacheHeader);
-				const PipelineCacheHeader *current_header = (PipelineCacheHeader *)pipelines_cache.buffer.ptr();
-				if (loaded_header->data_hash != hash_murmur3_buffer(loaded_buffer_start, loaded_buffer_size) ||
-						loaded_header->data_size != loaded_buffer_size ||
-						loaded_header->vendor_id != current_header->vendor_id ||
-						loaded_header->device_id != current_header->device_id ||
-						loaded_header->driver_version != current_header->driver_version ||
-						memcmp(loaded_header->uuid, current_header->uuid, VK_UUID_SIZE) != 0 ||
-						loaded_header->driver_abi != current_header->driver_abi) {
+				const size_t loaded_buffer_size = p_data.size() - sizeof(PipelineCacheHeader);
+				const PipelineCacheHeader &current_header = pipelines_cache.header;
+				if (loaded_header.data_size != loaded_buffer_size ||
+						loaded_header.vendor_id != current_header.vendor_id ||
+						loaded_header.device_id != current_header.device_id ||
+						loaded_header.driver_version != current_header.driver_version ||
+						memcmp(loaded_header.uuid, current_header.uuid, VK_UUID_SIZE) != 0 ||
+						loaded_header.driver_abi != current_header.driver_abi ||
+						loaded_header.data_hash != hash_murmur3_buffer(loaded_buffer_start, loaded_buffer_size)) {
 					print_verbose("Invalid Vulkan pipelines cache header. This may be due to an engine change, GPU change or graphics driver version change. Existing shader pipeline cache will be ignored, which may result in stuttering during gameplay.");
 				} else {
-					pipelines_cache.current_size = loaded_buffer_size;
-					pipelines_cache.buffer = p_data;
+					cache_info.initialDataSize = loaded_buffer_size;
+					cache_info.pInitialData = loaded_buffer_start;
 				}
 			}
 		}
 	}
 
-	// Create.
-	{
-		VkPipelineCacheCreateInfo cache_info = {};
-		cache_info.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
-		cache_info.initialDataSize = pipelines_cache.buffer.size() - sizeof(PipelineCacheHeader);
-		cache_info.pInitialData = pipelines_cache.buffer.ptr() + sizeof(PipelineCacheHeader);
-
-		VkResult err = vkCreatePipelineCache(vk_device, &cache_info, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_PIPELINE_CACHE), &pipelines_cache.vk_cache);
-		if (err != VK_SUCCESS) {
-			WARN_PRINT("vkCreatePipelinecache failed with error " + itos(err) + ".");
-			return false;
-		}
+	// The caller owns the payload for the duration of vkCreatePipelineCache.
+	VkResult err = vkCreatePipelineCache(vk_device, &cache_info, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_PIPELINE_CACHE), &pipelines_cache.vk_cache);
+	if (err != VK_SUCCESS) {
+		WARN_PRINT("vkCreatePipelineCache failed with error " + itos(err) + ".");
+		return false;
 	}
 
+	caching_instance_count++;
+	pipelines_cache.current_size = cache_info.initialDataSize;
 	return true;
 }
 
@@ -5716,20 +5820,29 @@ size_t RenderingDeviceDriverVulkan::pipeline_cache_query_size() {
 Vector<uint8_t> RenderingDeviceDriverVulkan::pipeline_cache_serialize() {
 	DEV_ASSERT(pipelines_cache.vk_cache);
 
-	pipelines_cache.buffer.resize(pipelines_cache.current_size + sizeof(PipelineCacheHeader));
+	Vector<uint8_t> blob;
+	size_t size = 0;
+	uint8_t *data = nullptr;
+	VkResult err = VK_INCOMPLETE;
+	// Concurrent compilation can grow the cache between the size and data queries.
+	for (int attempt = 0; attempt < 3 && err == VK_INCOMPLETE; attempt++) {
+		err = vkGetPipelineCacheData(vk_device, pipelines_cache.vk_cache, &size, nullptr);
+		ERR_FAIL_COND_V(err != VK_SUCCESS || size > UINT32_MAX || size > SIZE_MAX - sizeof(PipelineCacheHeader), Vector<uint8_t>());
+		ERR_FAIL_COND_V(blob.resize(sizeof(PipelineCacheHeader) + size) != OK, Vector<uint8_t>());
+		data = blob.ptrw() + sizeof(PipelineCacheHeader);
+		err = vkGetPipelineCacheData(vk_device, pipelines_cache.vk_cache, &size, data);
+	}
+	if (err != VK_SUCCESS || size == 0) {
+		return Vector<uint8_t>();
+	}
 
-	VkResult err = vkGetPipelineCacheData(vk_device, pipelines_cache.vk_cache, &pipelines_cache.current_size, pipelines_cache.buffer.ptrw() + sizeof(PipelineCacheHeader));
-	// Incomplete is OK because the cache may have grown since the size was queried (unless when exiting).
-	ERR_FAIL_COND_V_MSG(err != VK_SUCCESS && err != VK_INCOMPLETE, Vector<uint8_t>(), vformat("Couldn't get Vulkan pipeline cache data (VkResult error %d).", err));
-
-	// The real buffer size may now be bigger than the updated current_size.
-	// We take into account the new size but keep the buffer resized in a worst-case fashion.
-
-	PipelineCacheHeader *header = (PipelineCacheHeader *)pipelines_cache.buffer.ptrw();
-	header->data_size = pipelines_cache.current_size;
-	header->data_hash = hash_murmur3_buffer(pipelines_cache.buffer.ptr() + sizeof(PipelineCacheHeader), pipelines_cache.current_size);
-
-	return pipelines_cache.buffer;
+	PipelineCacheHeader header = pipelines_cache.header;
+	header.data_size = size;
+	header.data_hash = hash_murmur3_buffer(data, size);
+	memcpy(blob.ptrw(), &header, sizeof(header));
+	// The file reader checks the size and hash against the entire payload.
+	blob.resize(sizeof(header) + size);
+	return blob;
 }
 
 /*******************/
@@ -6064,15 +6177,13 @@ void RenderingDeviceDriverVulkan::command_bind_render_pipeline(CommandBufferID p
 	vkCmdBindPipeline(command_buffer->vk_command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, (VkPipeline)p_pipeline.id);
 }
 
-void RenderingDeviceDriverVulkan::command_bind_render_uniform_sets(CommandBufferID p_cmd_buffer, VectorView<UniformSetID> p_uniform_sets, ShaderID p_shader, uint32_t p_first_set_index, uint32_t p_set_count, uint32_t p_dynamic_offsets) {
+void RenderingDeviceDriverVulkan::_command_bind_uniform_sets(VkPipelineBindPoint p_bind_point, CommandBufferID p_cmd_buffer, VectorView<UniformSetID> p_uniform_sets, ShaderID p_shader, uint32_t p_first_set_index, uint32_t p_set_count, uint32_t p_dynamic_offsets) {
 	if (p_set_count == 0) {
 		return;
 	}
 
-	thread_local LocalVector<VkDescriptorSet> sets;
-	sets.clear();
-	sets.resize(p_set_count);
-
+	ERR_FAIL_COND(p_set_count > MAX_UNIFORM_SETS);
+	VkDescriptorSet sets[MAX_UNIFORM_SETS];
 	uint32_t dynamic_offsets[MAX_DYNAMIC_BUFFERS];
 	uint32_t shift = 0u;
 	uint32_t curr_dynamic_offset = 0u;
@@ -6095,7 +6206,11 @@ void RenderingDeviceDriverVulkan::command_bind_render_uniform_sets(CommandBuffer
 
 	const CommandBufferInfo *command_buffer = (const CommandBufferInfo *)p_cmd_buffer.id;
 	const ShaderInfo *shader_info = (const ShaderInfo *)p_shader.id;
-	vkCmdBindDescriptorSets(command_buffer->vk_command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, shader_info->vk_pipeline_layout, p_first_set_index, p_set_count, &sets[0], curr_dynamic_offset, dynamic_offsets);
+	vkCmdBindDescriptorSets(command_buffer->vk_command_buffer, p_bind_point, shader_info->vk_pipeline_layout, p_first_set_index, p_set_count, sets, curr_dynamic_offset, dynamic_offsets);
+}
+
+void RenderingDeviceDriverVulkan::command_bind_render_uniform_sets(CommandBufferID p_cmd_buffer, VectorView<UniformSetID> p_uniform_sets, ShaderID p_shader, uint32_t p_first_set_index, uint32_t p_set_count, uint32_t p_dynamic_offsets) {
+	_command_bind_uniform_sets(VK_PIPELINE_BIND_POINT_GRAPHICS, p_cmd_buffer, p_uniform_sets, p_shader, p_first_set_index, p_set_count, p_dynamic_offsets);
 }
 
 void RenderingDeviceDriverVulkan::command_render_draw(CommandBufferID p_cmd_buffer, uint32_t p_vertex_count, uint32_t p_instance_count, uint32_t p_base_vertex, uint32_t p_first_instance) {
@@ -6136,6 +6251,15 @@ void RenderingDeviceDriverVulkan::command_render_draw_indirect_count(CommandBuff
 
 void RenderingDeviceDriverVulkan::command_render_bind_vertex_buffers(CommandBufferID p_cmd_buffer, uint32_t p_binding_count, const BufferID *p_buffers, const uint64_t *p_offsets, uint64_t p_dynamic_offsets) {
 	const CommandBufferInfo *command_buffer = (const CommandBufferInfo *)p_cmd_buffer.id;
+	// The graph already holds the final offsets when all frame indices are zero.
+	if (p_dynamic_offsets == 0 && p_binding_count <= 32) {
+		VkBuffer buffers[32];
+		for (uint32_t i = 0; i < p_binding_count; i++) {
+			buffers[i] = ((const BufferInfo *)p_buffers[i].id)->vk_buffer;
+		}
+		vkCmdBindVertexBuffers(command_buffer->vk_command_buffer, 0, p_binding_count, buffers, p_offsets);
+		return;
+	}
 	VkBuffer *vk_buffers = ALLOCA_ARRAY(VkBuffer, p_binding_count);
 	uint64_t *vk_offsets = ALLOCA_ARRAY(uint64_t, p_binding_count);
 	for (uint32_t i = 0; i < p_binding_count; i++) {
@@ -6146,7 +6270,7 @@ void RenderingDeviceDriverVulkan::command_render_bind_vertex_buffers(CommandBuff
 			p_dynamic_offsets >>= 2;
 			offset += frame_idx * buf_info->size;
 		}
-		vk_buffers[i] = ((const BufferInfo *)p_buffers[i].id)->vk_buffer;
+		vk_buffers[i] = buf_info->vk_buffer;
 		vk_offsets[i] = offset;
 	}
 	vkCmdBindVertexBuffers(command_buffer->vk_command_buffer, 0, p_binding_count, vk_buffers, vk_offsets);
@@ -6474,13 +6598,10 @@ RDD::PipelineID RenderingDeviceDriverVulkan::render_pipeline_create(
 			"Can't create Vulkan pipeline without shader module. Make sure shader modules are destroyed only after all associated pipelines are created.");
 	VkPipelineShaderStageCreateInfo *vk_pipeline_stages = ALLOCA_ARRAY(VkPipelineShaderStageCreateInfo, shader_info->vk_stages_create_info.size());
 
-	thread_local std::vector<uint8_t> respv_optimized_data;
-	thread_local LocalVector<respv::SpecConstant> respv_spec_constants;
 	thread_local LocalVector<VkShaderModule> respv_shader_modules;
 	thread_local LocalVector<VkSpecializationMapEntry> specialization_entries;
 
 #if RECORD_PIPELINE_STATISTICS
-	thread_local LocalVector<uint64_t> respv_run_time;
 	thread_local LocalVector<uint64_t> respv_size;
 	uint32_t stage_count = shader_info->vk_stages_create_info.size();
 	respv_run_time.clear();
@@ -6492,67 +6613,39 @@ RDD::PipelineID RenderingDeviceDriverVulkan::render_pipeline_create(
 	respv_shader_modules.clear();
 	specialization_entries.clear();
 
+	Vector<PackedByteArray> specialized;
+	if (p_specialization_constants.size() && shader_info->specialization) {
+		specialized = shader_info->specialization->specialize(Span(p_specialization_constants.ptr(), p_specialization_constants.size()));
+	}
+
 	for (uint32_t i = 0; i < shader_info->vk_stages_create_info.size(); i++) {
 		vk_pipeline_stages[i] = shader_info->vk_stages_create_info[i];
 
 		if (p_specialization_constants.size()) {
 			bool use_pipeline_spec_constants = true;
-			if ((i < shader_info->respv_stage_shaders.size()) && !shader_info->respv_stage_shaders[i].empty()) {
+			if (!specialized.is_empty() && !specialized[i].is_empty()) {
 #if RECORD_PIPELINE_STATISTICS
-				uint64_t respv_start_time = OS::get_singleton()->get_ticks_usec();
+				const uint64_t respv_start_time = OS::get_singleton()->get_ticks_usec();
 #endif
-				// Attempt to optimize the shader using re-spirv before relying on the driver.
-				respv_spec_constants.resize(p_specialization_constants.size());
-				for (uint32_t j = 0; j < p_specialization_constants.size(); j++) {
-					respv_spec_constants[j].specId = p_specialization_constants[j].constant_id;
-					respv_spec_constants[j].values.resize(1);
-					respv_spec_constants[j].values[0] = p_specialization_constants[j].int_value;
+				VkShaderModule shader_module = VK_NULL_HANDLE;
+				VkShaderModuleCreateInfo shader_module_create_info = {};
+				shader_module_create_info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+				shader_module_create_info.pCode = (const uint32_t *)specialized[i].ptr();
+				shader_module_create_info.codeSize = specialized[i].size();
+
+				POWERVR_ROGUE_SHADER_CRASH_WORKAROUND_MUTEX_LOCK
+				VkResult err = vkCreateShaderModule(vk_device, &shader_module_create_info, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_SHADER_MODULE), &shader_module);
+				POWERVR_ROGUE_SHADER_CRASH_WORKAROUND_MUTEX_UNLOCK
+
+				if (err == VK_SUCCESS) {
+					vk_pipeline_stages[i].module = shader_module;
+					respv_shader_modules.push_back(shader_module);
+					use_pipeline_spec_constants = false;
 				}
-
-				respv::Options respv_options;
-#if RESPV_DONT_REMOVE_DEAD_CODE
-				respv_options.removeDeadCode = false;
-#endif
-				if (respv::Optimizer::run(shader_info->respv_stage_shaders[i], respv_spec_constants.ptr(), respv_spec_constants.size(), respv_optimized_data, respv_options)) {
-#if RESPV_VERBOSE
-					String spec_constants;
-					for (uint32_t j = 0; j < p_specialization_constants.size(); j++) {
-						spec_constants += vformat("%d: %d", p_specialization_constants[j].constant_id, p_specialization_constants[j].int_value);
-						if (j < p_specialization_constants.size() - 1) {
-							spec_constants += ", ";
-						}
-					}
-
-					print_line(vformat("re-spirv transformed the shader from %d bytes to %d bytes with constants %s (%d).", shader_info->respv_stage_shaders[i].inlinedSpirvWords.size() * sizeof(uint32_t), respv_optimized_data.size(), spec_constants, p_shader.id));
-#endif
-
-					// Create the shader module with the optimized output.
-					VkShaderModule shader_module = VK_NULL_HANDLE;
-					VkShaderModuleCreateInfo shader_module_create_info = {};
-					shader_module_create_info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-					shader_module_create_info.pCode = (const uint32_t *)(respv_optimized_data.data());
-					shader_module_create_info.codeSize = respv_optimized_data.size();
-
-					POWERVR_ROGUE_SHADER_CRASH_WORKAROUND_MUTEX_LOCK
-					VkResult err = vkCreateShaderModule(vk_device, &shader_module_create_info, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_SHADER_MODULE), &shader_module);
-					POWERVR_ROGUE_SHADER_CRASH_WORKAROUND_MUTEX_UNLOCK
-
-					if (err == VK_SUCCESS) {
-						// Replace the module used in the creation info.
-						vk_pipeline_stages[i].module = shader_module;
-						respv_shader_modules.push_back(shader_module);
-						use_pipeline_spec_constants = false;
-					}
-
 #if RECORD_PIPELINE_STATISTICS
-					respv_run_time[i] = OS::get_singleton()->get_ticks_usec() - respv_start_time;
-					respv_size[i] = respv_optimized_data.size();
+				respv_run_time[i] += OS::get_singleton()->get_ticks_usec() - respv_start_time;
+				respv_size[i] = specialized[i].size();
 #endif
-				} else {
-#if RESPV_VERBOSE
-					print_line("re-spirv failed to optimize the shader.");
-#endif
-				}
 			}
 
 			if (use_pipeline_spec_constants) {
@@ -6604,6 +6697,11 @@ RDD::PipelineID RenderingDeviceDriverVulkan::render_pipeline_create(
 	VkResult err = vkCreateGraphicsPipelines(vk_device, pipelines_cache.vk_cache, 1, &pipeline_create_info, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_PIPELINE), &vk_pipeline);
 	POWERVR_ROGUE_SHADER_CRASH_WORKAROUND_MUTEX_UNLOCK
 
+	// Release temporary modules even when pipeline creation failed.
+	for (VkShaderModule vk_module : respv_shader_modules) {
+		vkDestroyShaderModule(vk_device, vk_module, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_SHADER_MODULE));
+	}
+
 	// Don't print error for VK_ERROR_UNKNOWN on Adreno 660.
 	if (unlikely(err == VK_ERROR_UNKNOWN && driver_workarounds.dont_print_on_render_pipeline_creation_failure)) {
 		return PipelineID();
@@ -6632,11 +6730,6 @@ RDD::PipelineID RenderingDeviceDriverVulkan::render_pipeline_create(
 		pipeline_statistics.file_access->flush();
 	}
 #endif
-
-	// Destroy any modules created temporarily by re-spirv.
-	for (VkShaderModule vk_module : respv_shader_modules) {
-		vkDestroyShaderModule(vk_device, vk_module, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_SHADER_MODULE));
-	}
 
 	return PipelineID(vk_pipeline);
 }
@@ -6778,7 +6871,7 @@ void RenderingDeviceDriverVulkan::acceleration_structure_instance_write(uint8_t 
 
 	if (p_instance.blas) {
 		const AccelerationStructureInfo *blas_info = (const AccelerationStructureInfo *)p_instance.blas.id;
-		vk_instance.accelerationStructureReference = buffer_get_device_address(blas_info->buffer);
+		vk_instance.accelerationStructureReference = blas_info->instance_reference;
 	} else {
 		vk_instance.accelerationStructureReference = 0;
 	}
@@ -6813,6 +6906,13 @@ void RenderingDeviceDriverVulkan::_acceleration_structure_create(VkAccelerationS
 	VkResult err = device_functions.CreateAccelerationStructureKHR(vk_device, &accel_create_info, nullptr, &r_accel_info->vk_acceleration_structure);
 	ERR_FAIL_COND_MSG(err, vformat("Couldn't create Vulkan raytracing acceleration structure (VkResult error %d).", err));
 	r_accel_info->build_info.dstAccelerationStructure = r_accel_info->vk_acceleration_structure;
+	if (p_type == VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR) {
+		// This address belongs to the BLAS and can differ from that of its backing buffer.
+		VkAccelerationStructureDeviceAddressInfoKHR address_info = {};
+		address_info.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR;
+		address_info.accelerationStructure = r_accel_info->vk_acceleration_structure;
+		r_accel_info->instance_reference = device_functions.GetAccelerationStructureDeviceAddressKHR(vk_device, &address_info);
+	}
 #endif
 }
 
@@ -7050,37 +7150,7 @@ void RenderingDeviceDriverVulkan::command_bind_compute_pipeline(CommandBufferID 
 }
 
 void RenderingDeviceDriverVulkan::command_bind_compute_uniform_sets(CommandBufferID p_cmd_buffer, VectorView<UniformSetID> p_uniform_sets, ShaderID p_shader, uint32_t p_first_set_index, uint32_t p_set_count, uint32_t p_dynamic_offsets) {
-	if (p_set_count == 0) {
-		return;
-	}
-
-	thread_local LocalVector<VkDescriptorSet> sets;
-	sets.clear();
-	sets.resize(p_set_count);
-
-	uint32_t dynamic_offsets[MAX_DYNAMIC_BUFFERS];
-	uint32_t shift = 0u;
-	uint32_t curr_dynamic_offset = 0u;
-
-	for (uint32_t i = 0; i < p_set_count; i++) {
-		const UniformSetInfo *usi = (const UniformSetInfo *)p_uniform_sets[i].id;
-
-		sets[i] = usi->vk_descriptor_set;
-
-		// At this point this assert should already have been validated.
-		DEV_ASSERT(curr_dynamic_offset + usi->dynamic_buffers.size() <= MAX_DYNAMIC_BUFFERS);
-
-		const uint32_t dynamic_offset_count = usi->dynamic_buffers.size();
-		for (uint32_t j = 0u; j < dynamic_offset_count; ++j) {
-			const uint32_t frame_idx = (p_dynamic_offsets >> shift) & 0xFu;
-			shift += 4u;
-			dynamic_offsets[curr_dynamic_offset++] = uint32_t(frame_idx * usi->dynamic_buffers[j]->size);
-		}
-	}
-
-	const CommandBufferInfo *command_buffer = (const CommandBufferInfo *)p_cmd_buffer.id;
-	const ShaderInfo *shader_info = (const ShaderInfo *)p_shader.id;
-	vkCmdBindDescriptorSets(command_buffer->vk_command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, shader_info->vk_pipeline_layout, p_first_set_index, p_set_count, &sets[0], curr_dynamic_offset, dynamic_offsets);
+	_command_bind_uniform_sets(VK_PIPELINE_BIND_POINT_COMPUTE, p_cmd_buffer, p_uniform_sets, p_shader, p_first_set_index, p_set_count, p_dynamic_offsets);
 }
 
 void RenderingDeviceDriverVulkan::command_compute_dispatch(CommandBufferID p_cmd_buffer, uint32_t p_x_groups, uint32_t p_y_groups, uint32_t p_z_groups) {
@@ -7665,6 +7735,26 @@ uint64_t RenderingDeviceDriverVulkan::get_total_memory_used() {
 
 uint64_t RenderingDeviceDriverVulkan::get_lazily_memory_used() {
 	return vmaCalculateLazilyAllocatedBytes(allocator);
+}
+
+uint64_t RenderingDeviceDriverVulkan::get_device_local_memory_bytes() const {
+	if (allocator == nullptr) {
+		return 0;
+	}
+	const VkPhysicalDeviceMemoryProperties *memory_properties = nullptr;
+	vmaGetMemoryProperties(allocator, &memory_properties);
+	if (memory_properties == nullptr) {
+		return 0;
+	}
+	// Take the largest DEVICE_LOCAL heap rather than summing, so a 256 MiB BAR alias heap on discrete GPUs
+	// is not double-counted on top of the primary VRAM heap.
+	uint64_t max_device_local = 0;
+	for (uint32_t i = 0; i < memory_properties->memoryHeapCount; i++) {
+		if ((memory_properties->memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0) {
+			max_device_local = MAX(max_device_local, uint64_t(memory_properties->memoryHeaps[i].size));
+		}
+	}
+	return max_device_local;
 }
 
 uint64_t RenderingDeviceDriverVulkan::limit_get(Limit p_limit) {

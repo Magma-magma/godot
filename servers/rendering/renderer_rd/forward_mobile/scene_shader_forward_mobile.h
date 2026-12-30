@@ -209,8 +209,18 @@ public:
 			uint32_t wireframe = false;
 			uint32_t ubershader = false;
 
+			bool operator==(const PipelineKey &p_other) const {
+				return vertex_format_id == p_other.vertex_format_id && cull_mode == p_other.cull_mode &&
+						primitive_type == p_other.primitive_type && version == p_other.version &&
+						render_pass == p_other.render_pass && ubershader == p_other.ubershader &&
+						shader_specialization.packed_0 == p_other.shader_specialization.packed_0 &&
+						shader_specialization.packed_1 == p_other.shader_specialization.packed_1 &&
+						shader_specialization.packed_2 == p_other.shader_specialization.packed_2 &&
+						framebuffer_format_id == p_other.framebuffer_format_id && wireframe == p_other.wireframe;
+			}
+
 			uint32_t hash() const {
-				uint32_t h = hash_murmur3_one_32(vertex_format_id);
+				uint32_t h = hash_murmur3_one_64(vertex_format_id);
 				h = hash_murmur3_one_32(framebuffer_format_id, h);
 				h = hash_murmur3_one_32(cull_mode, h);
 				h = hash_murmur3_one_32(primitive_type, h);
@@ -225,8 +235,8 @@ public:
 			}
 		};
 
-		void _create_pipeline(PipelineKey p_pipeline_key);
-		PipelineHashMapRD<PipelineKey, ShaderData, void (ShaderData::*)(PipelineKey)> pipeline_hash_map;
+		RID _create_pipeline(PipelineKey p_pipeline_key);
+		PipelineHashMapRD<PipelineKey, ShaderData, RID (ShaderData::*)(PipelineKey)> pipeline_hash_map;
 
 		RID version;
 

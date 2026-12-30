@@ -34,6 +34,7 @@
 #include "core/templates/hash_map.h"
 #include "core/templates/local_vector.h"
 #include "core/templates/rid_owner.h"
+#include "core/templates/safe_refcount.h"
 #include "servers/rendering/rendering_device.h"
 #include "servers/rendering/rendering_server_types.h"
 
@@ -41,6 +42,11 @@ class StringBuilder;
 
 class ShaderRD {
 public:
+	enum class InactiveGroupMode {
+		PLACEHOLDERS,
+		COMPILE_ON_DEMAND,
+	};
+
 	struct VariantDefine {
 		int group = 0;
 		CharString text;
@@ -64,12 +70,13 @@ private:
 	Vector<uint32_t> variant_to_group;
 	HashMap<int, LocalVector<int>> group_to_variant_map;
 	Vector<bool> group_enabled;
+	InactiveGroupMode inactive_group_mode = InactiveGroupMode::PLACEHOLDERS;
 
 	Vector<RD::PipelineImmutableSampler> immutable_samplers;
 	Vector<uint64_t> dynamic_buffers;
 
 	struct Version {
-		Mutex *mutex = nullptr;
+		Mutex mutex;
 		CharString uniforms;
 		CharString vertex_globals;
 		CharString compute_globals;
@@ -81,16 +88,17 @@ private:
 		CharString intersection_globals;
 		HashMap<StringName, CharString> code_sections;
 		Vector<CharString> custom_defines;
+		String cache_sha1;
 		Vector<WorkerThreadPool::GroupID> group_compilation_tasks;
-		Vector<bool> group_loaded_from_cache;
+		LocalVector<SafeFlag> group_loaded_from_cache;
 
 		Vector<Vector<uint8_t>> variant_data;
 		Vector<RID> variants;
 
-		bool valid;
-		bool dirty;
-		bool initialize_needed;
-		bool embedded;
+		bool valid = false;
+		bool dirty = true;
+		bool initialize_needed = true;
+		bool embedded = false;
 	};
 
 	struct CompileData {
@@ -102,15 +110,14 @@ private:
 	void _compile_variant(uint32_t p_variant, CompileData p_data);
 
 	void _initialize_version(Version *p_version);
-	void _clear_version(Version *p_version);
+	void _compile_enabled_groups(Version *p_version);
+	void _free_version_variants(Version *p_version);
 	void _compile_version_start(Version *p_version, int p_group);
 	void _compile_version_end(Version *p_version, int p_group);
 	void _compile_ensure_finished(Version *p_version);
 	void _allocate_placeholders(Version *p_version, int p_group);
 
 	RID_Owner<Version, true> version_owner;
-	Mutex versions_mutex;
-	HashMap<RID, Mutex *> version_mutexes;
 
 	struct StageTemplate {
 		struct Chunk {
@@ -144,6 +151,7 @@ private:
 
 	String base_sha256;
 	LocalVector<String> group_sha256;
+	LocalVector<String> baked_group_sha256;
 
 	static inline ShaderVersionPairSet shader_versions_embedded_set;
 	static inline Mutex shader_versions_embedded_set_mutex;
@@ -176,8 +184,8 @@ private:
 
 	void _add_stage(const char *p_code, StageType p_stage_type);
 
-	String _version_get_sha1(Version *p_version) const;
-	String _get_cache_file_relative_path(Version *p_version, int p_group, const String &p_api_name);
+	const String &_version_get_sha1(Version *p_version) const;
+	String _get_cache_file_relative_path(Version *p_version, int p_group, const String &p_api_name, bool p_user_dir = false);
 	String _get_cache_file_path(Version *p_version, int p_group, const String &p_api_name, bool p_user_dir);
 	void _load_variant_from_cache(uint32_t p_variant, CompileData p_data);
 	bool _load_from_cache(Version *p_version, int p_group);
@@ -206,21 +214,19 @@ public:
 		Version *version = version_owner.get_or_null(p_version);
 		ERR_FAIL_NULL_V(version, RID());
 
-		MutexLock lock(*version->mutex);
+		MutexLock lock(version->mutex);
 
 		if (version->dirty) {
-			_initialize_version(version);
-			for (int i = 0; i < group_enabled.size(); i++) {
-				if (!group_enabled[i]) {
-					_allocate_placeholders(version, i);
-					continue;
-				}
-				_compile_version_start(version, i);
-			}
+			_compile_enabled_groups(version);
 		}
 
 		uint32_t group = variant_to_group[p_variant];
 		if (version->group_compilation_tasks[group] != 0) {
+			_compile_version_end(version, group);
+		} else if (inactive_group_mode == InactiveGroupMode::COMPILE_ON_DEMAND && !version->variants.is_empty() && version->variants[p_variant].is_null()) {
+			// A vertex input lookup can request a group before scene prewarming.
+			// Compile it for this version without enabling it globally.
+			_compile_version_start(version, group);
 			_compile_version_end(version, group);
 		}
 
@@ -243,6 +249,7 @@ public:
 
 	// Enable/disable groups for things that might be enabled at run time.
 	void enable_group(int p_group);
+	void version_precompile_group(RID p_version, int p_group);
 	bool is_group_enabled(int p_group) const;
 	int64_t get_group_count() const;
 	const LocalVector<int> &get_group_to_variants(int p_group) const;
@@ -282,7 +289,7 @@ public:
 	// is created slightly differently and they're bound differently.
 	// On D3D12 the Root Layout is also different.
 	void initialize(const Vector<String> &p_variant_defines, const String &p_general_defines = "", const Vector<RD::PipelineImmutableSampler> &p_immutable_samplers = Vector<RD::PipelineImmutableSampler>(), const Vector<uint64_t> &p_dynamic_buffers = Vector<uint64_t>());
-	void initialize(const Vector<VariantDefine> &p_variant_defines, const String &p_general_defines = "", const Vector<RD::PipelineImmutableSampler> &p_immutable_samplers = Vector<RD::PipelineImmutableSampler>(), const Vector<uint64_t> &p_dynamic_buffers = Vector<uint64_t>());
+	void initialize(const Vector<VariantDefine> &p_variant_defines, const String &p_general_defines = "", const Vector<RD::PipelineImmutableSampler> &p_immutable_samplers = Vector<RD::PipelineImmutableSampler>(), const Vector<uint64_t> &p_dynamic_buffers = Vector<uint64_t>(), InactiveGroupMode p_inactive_group_mode = InactiveGroupMode::PLACEHOLDERS);
 
 	virtual ~ShaderRD();
 };
