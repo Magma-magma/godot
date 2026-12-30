@@ -509,7 +509,7 @@ uint64_t RenderingDevice::blas_get_allocation_size(RID p_blas) {
 	}
 	bytes += blas->get_owned_scratch_size(driver);
 	// Multiple geometries can reference the same input buffer. Count each allocation once.
-	const HashSet<RID> *inputs = reverse_dependency_map.getptr(p_blas);
+	const DependencySet *inputs = reverse_dependency_map.getptr(p_blas);
 	if (inputs) {
 		for (RID input : *inputs) {
 			const Buffer *buffer = vertex_buffer_owner.owns(input) ? vertex_buffer_owner.get_or_null(input) : index_buffer_owner.get_or_null(input);
