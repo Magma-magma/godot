@@ -35,6 +35,7 @@
 #include "core/templates/rb_map.h"
 #include "drivers/vulkan/rendering_context_driver_vulkan.h"
 #include "drivers/vulkan/rendering_shader_container_vulkan.h"
+#include "drivers/vulkan/vulkan_memory_pool_manager.h"
 #include "servers/rendering/rendering_device_driver.h"
 
 #ifdef DEBUG_ENABLED
@@ -127,6 +128,11 @@ class RenderingDeviceDriverVulkan : public RenderingDeviceDriver {
 		// Debug device fault.
 		PFN_vkGetDeviceFaultInfoEXT GetDeviceFaultInfoEXT = nullptr;
 
+#ifdef VK_EXT_PAGEABLE_DEVICE_LOCAL_MEMORY_EXTENSION_NAME
+		// WDDM residency priority hint adjustment.
+		PFN_vkSetDeviceMemoryPriorityEXT SetDeviceMemoryPriorityEXT = nullptr;
+#endif
+
 		// Raytracing extensions.
 		PFN_vkCreateAccelerationStructureKHR CreateAccelerationStructureKHR = nullptr;
 		PFN_vkDestroyAccelerationStructureKHR DestroyAccelerationStructureKHR = nullptr;
@@ -176,6 +182,9 @@ class RenderingDeviceDriverVulkan : public RenderingDeviceDriver {
 	bool device_memory_report_support = false;
 #endif
 	bool device_local_host_visible_host_coherent_memory_support = false;
+	bool memory_budget_support = false;
+	bool memory_priority_support = false;
+	bool pageable_device_local_memory_support = false;
 #if defined(SWAPPY_FRAME_PACING_ENABLED)
 	// Swappy frame pacer for Android.
 	bool swappy_frame_pacer_enable = false;
@@ -225,9 +234,7 @@ private:
 	/****************/
 
 	VmaAllocator allocator = nullptr;
-	HashMap<uint32_t, VmaPool> small_allocs_pools;
-
-	VmaPool _find_or_create_small_allocs_pool(uint32_t p_mem_type_index);
+	VulkanMemoryPoolManager memory_pool_manager;
 
 private:
 #if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
@@ -246,6 +253,7 @@ public:
 		struct {
 			VmaAllocation handle = nullptr;
 			uint64_t size = UINT64_MAX;
+			uint32_t memory_pool_slot = VulkanMemoryPoolManager::INVALID_SLOT;
 		} allocation;
 		uint64_t size = 0;
 		VkBufferView vk_view = VK_NULL_HANDLE; // For texel buffers.
@@ -288,6 +296,7 @@ public:
 		struct {
 			VmaAllocation handle = nullptr;
 			VmaAllocationInfo info = {};
+			uint32_t memory_pool_slot = VulkanMemoryPoolManager::INVALID_SLOT;
 		} allocation; // All 0/null if just a view.
 		bool is_subsampled = false;
 #ifdef DEBUG_ENABLED
@@ -818,6 +827,9 @@ public:
 	virtual uint64_t get_total_memory_used() override final;
 	virtual uint64_t get_lazily_memory_used() override final;
 	virtual uint64_t get_device_local_memory_bytes() const override final;
+	virtual MemoryAllocatorTelemetry get_memory_allocator_telemetry() const override final;
+	virtual uint64_t trim_idle_memory(bool p_force_immediate = false) override final;
+	virtual bool is_memory_budget_under_pressure() const override final;
 	virtual uint64_t limit_get(Limit p_limit) override final;
 	virtual uint64_t api_trait_get(ApiTrait p_trait) override final;
 	virtual bool has_feature(Features p_feature) override final;

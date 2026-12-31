@@ -747,6 +747,12 @@
 				Returns the frame count kept by the graphics API. Higher values result in higher input lag, but with more consistent throughput. For the main [RenderingDevice], frames are cycled (usually 3 with triple-buffered V-Sync enabled). However, local [RenderingDevice]s only have 1 frame.
 			</description>
 		</method>
+		<method name="get_memory_allocator_telemetry" qualifiers="const">
+			<return type="Dictionary" />
+			<description>
+				Returns structured per-heap and per-pool memory allocator telemetry including allocated bytes, block bytes, fragmentation ratio, idle blocks released, [code]VK_EXT_memory_budget[/code] OS heap budget/usage, and Vulkan memory extension flags.
+			</description>
+		</method>
 		<method name="get_memory_usage" qualifiers="const">
 			<return type="int" />
 			<param index="0" name="type" type="int" enum="RenderingDevice.MemoryType" />
@@ -1396,6 +1402,13 @@
 			<description>
 				Creates a new Top-Level Acceleration Structure (TLAS). It can be accessed with the RID that is returned.
 				Once finished with your RID, you will want to free the RID using the RenderingDevice's [method free_rid] method.
+			</description>
+		</method>
+		<method name="trim_idle_memory">
+			<return type="int" />
+			<param index="0" name="force_immediate" type="bool" default="false" />
+			<description>
+				Trims idle allocator memory blocks (and excess staging buffers when [param force_immediate] is [code]true[/code]) to return unused GPU memory blocks back to the operating system. Returns the number of bytes released. Does not alter rendering quality, resolution, mip levels, or LOD.
 			</description>
 		</method>
 		<method name="uniform_buffer_create">

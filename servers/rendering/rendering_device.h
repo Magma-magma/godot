@@ -2039,6 +2039,8 @@ public:
 	};
 
 	uint64_t get_memory_usage(MemoryType p_type) const;
+	Dictionary get_memory_allocator_telemetry() const;
+	uint64_t trim_idle_memory(bool p_force_immediate = false);
 
 	RenderingDevice *create_local_device();
 

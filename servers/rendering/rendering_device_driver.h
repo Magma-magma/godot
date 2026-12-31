@@ -980,11 +980,91 @@ public:
 		uint32_t version_minor = 0;
 	};
 
+	struct MemoryHeapTelemetry {
+		uint32_t heap_index = 0;
+		bool device_local = false;
+		uint64_t heap_size_bytes = 0;
+		uint64_t vma_block_bytes = 0;
+		uint64_t vma_allocation_bytes = 0;
+		uint32_t vma_block_count = 0;
+		uint32_t vma_allocation_count = 0;
+		uint64_t budget_bytes = 0;
+		uint64_t usage_bytes = 0;
+		double usage_ratio = 0.0;
+		double fragmentation_ratio = 1.0;
+		bool fragmentation_flagged = false;
+		bool over_soft_budget = false;
+		bool over_high_budget = false;
+	};
+
+	struct MemoryPoolTelemetry {
+		String name;
+		uint32_t pool_class = 0;
+		uint32_t memory_type_index = 0;
+		uint32_t heap_index = 0;
+		float priority = 0.5f;
+		bool ignores_buffer_image_granularity = false;
+		bool active = false;
+		uint32_t block_count = 0;
+		uint32_t allocation_count = 0;
+		uint64_t block_bytes = 0;
+		uint64_t allocation_bytes = 0;
+		uint64_t unused_bytes = 0;
+		double fragmentation_ratio = 1.0;
+		bool fragmentation_flagged = false;
+		uint64_t idle_frames = 0;
+		uint64_t idle_blocks_released = 0;
+		uint64_t idle_bytes_released = 0;
+		uint64_t idle_pools_destroyed = 0;
+		uint64_t defrag_passes = 0;
+		uint64_t defrag_movable_allocations = 0;
+		uint64_t defrag_movable_bytes = 0;
+	};
+
+	struct MemoryAllocatorTelemetry {
+		String api_name;
+		String allocator_version;
+		bool isolated_pools_enabled = false;
+		bool ext_memory_budget_supported = false;
+		bool ext_memory_priority_supported = false;
+		bool ext_pageable_device_local_memory_supported = false;
+		bool rebar_supported = false;
+		uint64_t buffer_image_granularity = 1;
+		uint64_t preferred_large_heap_block_size = 0;
+		uint32_t idle_release_frames = 0;
+		double fragmentation_threshold = 1.35;
+		uint64_t current_frame = 0;
+		uint64_t total_block_bytes = 0;
+		uint64_t total_allocation_bytes = 0;
+		uint32_t total_block_count = 0;
+		uint32_t total_allocation_count = 0;
+		double total_fragmentation_ratio = 1.0;
+		bool total_fragmentation_flagged = false;
+		uint32_t flagged_pool_count = 0;
+		uint64_t total_idle_blocks_released = 0;
+		uint64_t total_idle_bytes_released = 0;
+		uint64_t total_idle_pools_destroyed = 0;
+		uint64_t total_vk_device_memory_allocs = 0;
+		uint64_t total_vk_device_memory_frees = 0;
+		uint64_t total_vk_device_memory_live_bytes = 0;
+		uint64_t total_defrag_passes = 0;
+		uint64_t total_defrag_movable_allocations = 0;
+		uint64_t total_defrag_movable_bytes = 0;
+		uint64_t priority_demotions = 0;
+		bool under_soft_budget_pressure = false;
+		bool under_high_budget_pressure = false;
+		Vector<MemoryHeapTelemetry> heaps;
+		Vector<MemoryPoolTelemetry> pools;
+	};
+
 	virtual void set_object_name(ObjectType p_type, ID p_driver_id, const String &p_name) = 0;
 	virtual uint64_t get_resource_native_handle(DriverResource p_type, ID p_driver_id) = 0;
 	virtual uint64_t get_total_memory_used() = 0;
 	virtual uint64_t get_lazily_memory_used() = 0;
 	virtual uint64_t get_device_local_memory_bytes() const { return 0; }
+	virtual MemoryAllocatorTelemetry get_memory_allocator_telemetry() const { return MemoryAllocatorTelemetry(); }
+	virtual uint64_t trim_idle_memory(bool p_force_immediate = false) { return 0; }
+	virtual bool is_memory_budget_under_pressure() const { return false; }
 	virtual uint64_t limit_get(Limit p_limit) = 0;
 	virtual uint64_t api_trait_get(ApiTrait p_trait);
 	virtual bool has_feature(Features p_feature) = 0;
