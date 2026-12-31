@@ -31,6 +31,7 @@
 #pragma once
 
 #include "core/os/mutex.h"
+#include "core/os/rw_lock.h"
 #include "core/templates/hash_map.h"
 #include "core/templates/local_vector.h"
 #include "core/templates/safe_refcount.h"
@@ -58,6 +59,12 @@ public:
 
 private:
 	struct PoolSlot {
+		// Shared lock held across concurrent VMA alloc/free/stats on this pool;
+		// exclusive write_try_lock held by trim_idle_pools() across vmaDestroyPool
+		// and vmaBeginDefragmentation..vmaEndDefragmentation + empty-block probe.
+		// Lock order (strict DAG): slot->access_lock < pool_mutex < VMA < device_memory_mutex.
+		mutable RWLock access_lock;
+
 		VulkanMemoryPoolClass pool_class = VULKAN_POOL_DEFAULT_FALLBACK;
 		uint32_t memory_type_index = 0;
 		uint32_t heap_index = 0;
@@ -110,8 +117,8 @@ private:
 	uint64_t total_defrag_passes = 0;
 	uint64_t total_defrag_movable_allocations = 0;
 	uint64_t total_defrag_movable_bytes = 0;
-	uint64_t priority_demotions = 0;
 
+	SafeNumeric<uint64_t> priority_demotions;
 	SafeFlag under_soft_budget_pressure;
 	SafeFlag under_high_budget_pressure;
 
@@ -162,6 +169,10 @@ public:
 
 	bool is_under_budget_pressure() const {
 		return under_soft_budget_pressure.is_set() || under_high_budget_pressure.is_set();
+	}
+
+	bool is_under_high_budget_pressure() const {
+		return under_high_budget_pressure.is_set();
 	}
 
 	RDD::MemoryAllocatorTelemetry get_telemetry() const;

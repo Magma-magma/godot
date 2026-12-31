@@ -2219,10 +2219,11 @@ RDD::BufferID RenderingDeviceDriverVulkan::buffer_create(uint64_t p_size, BitFie
 		} break;
 	}
 
-	const VulkanMemoryPoolClass pool_class = VulkanMemoryPoolPolicy::classify_buffer_pool(
+	VulkanMemoryPoolClass pool_class = VulkanMemoryPoolPolicy::classify_buffer_pool(
 			p_size, p_usage, p_allocation_type, memory_pool_manager.get_config().small_allocation_max_size);
-	alloc_create_info.priority = VulkanMemoryPoolPolicy::get_pool_priority(pool_class, memory_pool_manager.is_under_budget_pressure());
+	alloc_create_info.priority = VulkanMemoryPoolPolicy::get_pool_priority(pool_class, memory_pool_manager.is_under_high_budget_pressure());
 
+	uint32_t mem_type_index = UINT32_MAX;
 	uint32_t pool_slot = VulkanMemoryPoolManager::INVALID_SLOT;
 	{
 		VmaAllocationCreateInfo find_info = alloc_create_info;
@@ -2230,8 +2231,9 @@ RDD::BufferID RenderingDeviceDriverVulkan::buffer_create(uint64_t p_size, BitFie
 			find_info.preferredFlags &= ~vma_flags_to_remove;
 			find_info.usage = vma_usage;
 		}
-		uint32_t mem_type_index = 0;
-		if (vmaFindMemoryTypeIndexForBufferInfo(allocator, &create_info, &find_info, &mem_type_index) == VK_SUCCESS) {
+		uint32_t resolved_mem_type = 0;
+		if (vmaFindMemoryTypeIndexForBufferInfo(allocator, &create_info, &find_info, &resolved_mem_type) == VK_SUCCESS) {
+			mem_type_index = resolved_mem_type;
 			alloc_create_info.pool = memory_pool_manager.acquire_pool_for_allocation(pool_class, mem_type_index, pool_slot);
 		}
 	}
@@ -2240,35 +2242,59 @@ RDD::BufferID RenderingDeviceDriverVulkan::buffer_create(uint64_t p_size, BitFie
 	VmaAllocation allocation = nullptr;
 	VmaAllocationInfo alloc_info = {};
 
-	{
-		VulkanMemoryPoolManager::ScopedPoolClassTag pool_tag(pool_class);
-		if (!extra_gpu_memory_tracking) {
-			alloc_create_info.preferredFlags &= ~vma_flags_to_remove;
-			alloc_create_info.usage = vma_usage;
-			VkResult err = vmaCreateBuffer(allocator, &create_info, &alloc_create_info, &vk_buffer, &allocation, &alloc_info);
-			if (err != VK_SUCCESS) {
-				memory_pool_manager.finish_allocation(pool_slot, false);
-				ERR_FAIL_V_MSG(BufferID(), vformat("Can't create buffer of size: %d (VkResult error %d).", p_size, err));
+	auto try_fallback_from_small_buffer_pool = [&](VkResult p_err) -> bool {
+		if ((p_err != VK_ERROR_OUT_OF_DEVICE_MEMORY && p_err != VK_ERROR_FEATURE_NOT_PRESENT) ||
+				pool_class != VULKAN_POOL_SMALL_BUFFER ||
+				alloc_create_info.pool == VK_NULL_HANDLE) {
+			return false;
+		}
+		memory_pool_manager.finish_allocation(pool_slot, false);
+		pool_slot = VulkanMemoryPoolManager::INVALID_SLOT;
+		pool_class = VulkanMemoryPoolPolicy::get_small_pool_fallback_class(pool_class);
+		alloc_create_info.priority = VulkanMemoryPoolPolicy::get_pool_priority(pool_class, memory_pool_manager.is_under_high_budget_pressure());
+		alloc_create_info.pool = (mem_type_index != UINT32_MAX) ? memory_pool_manager.acquire_pool_for_allocation(pool_class, mem_type_index, pool_slot) : VK_NULL_HANDLE;
+		return true;
+	};
+
+	if (!extra_gpu_memory_tracking) {
+		alloc_create_info.preferredFlags &= ~vma_flags_to_remove;
+		alloc_create_info.usage = vma_usage;
+		VkResult err = VK_ERROR_UNKNOWN;
+		for (int attempt = 0; attempt < 2; attempt++) {
+			VulkanMemoryPoolManager::ScopedPoolClassTag pool_tag(pool_class);
+			err = vmaCreateBuffer(allocator, &create_info, &alloc_create_info, &vk_buffer, &allocation, &alloc_info);
+			if (err == VK_SUCCESS || !try_fallback_from_small_buffer_pool(err)) {
+				break;
 			}
-		} else {
-			VkResult err = vkCreateBuffer(vk_device, &create_info, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_BUFFER), &vk_buffer);
-			if (err != VK_SUCCESS) {
-				memory_pool_manager.finish_allocation(pool_slot, false);
-				ERR_FAIL_V_MSG(BufferID(), vformat("Can't create buffer of size: %d (VkResult error %d).", p_size, err));
-			}
+		}
+		if (err != VK_SUCCESS) {
+			memory_pool_manager.finish_allocation(pool_slot, false);
+			ERR_FAIL_V_MSG(BufferID(), vformat("Can't create buffer of size: %d (VkResult error %d).", p_size, err));
+		}
+	} else {
+		VkResult err = vkCreateBuffer(vk_device, &create_info, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_BUFFER), &vk_buffer);
+		if (err != VK_SUCCESS) {
+			memory_pool_manager.finish_allocation(pool_slot, false);
+			ERR_FAIL_V_MSG(BufferID(), vformat("Can't create buffer of size: %d (VkResult error %d).", p_size, err));
+		}
+		for (int attempt = 0; attempt < 2; attempt++) {
+			VulkanMemoryPoolManager::ScopedPoolClassTag pool_tag(pool_class);
 			err = vmaAllocateMemoryForBuffer(allocator, vk_buffer, &alloc_create_info, &allocation, &alloc_info);
-			if (err != VK_SUCCESS) {
-				vkDestroyBuffer(vk_device, vk_buffer, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_BUFFER));
-				memory_pool_manager.finish_allocation(pool_slot, false);
-				ERR_FAIL_V_MSG(BufferID(), vformat("Can't allocate memory for buffer of size: %d (VkResult error %d).", p_size, err));
+			if (err == VK_SUCCESS || !try_fallback_from_small_buffer_pool(err)) {
+				break;
 			}
-			err = vmaBindBufferMemory2(allocator, allocation, 0, vk_buffer, nullptr);
-			if (err != VK_SUCCESS) {
-				vkDestroyBuffer(vk_device, vk_buffer, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_BUFFER));
-				vmaFreeMemory(allocator, allocation);
-				memory_pool_manager.finish_allocation(pool_slot, false);
-				ERR_FAIL_V_MSG(BufferID(), vformat("Can't bind memory to buffer of size: %d (VkResult error %d).", p_size, err));
-			}
+		}
+		if (err != VK_SUCCESS) {
+			vkDestroyBuffer(vk_device, vk_buffer, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_BUFFER));
+			memory_pool_manager.finish_allocation(pool_slot, false);
+			ERR_FAIL_V_MSG(BufferID(), vformat("Can't allocate memory for buffer of size: %d (VkResult error %d).", p_size, err));
+		}
+		err = vmaBindBufferMemory2(allocator, allocation, 0, vk_buffer, nullptr);
+		if (err != VK_SUCCESS) {
+			vkDestroyBuffer(vk_device, vk_buffer, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_BUFFER));
+			vmaFreeMemory(allocator, allocation);
+			memory_pool_manager.finish_allocation(pool_slot, false);
+			ERR_FAIL_V_MSG(BufferID(), vformat("Can't bind memory to buffer of size: %d (VkResult error %d).", p_size, err));
 		}
 	}
 
@@ -2632,18 +2658,22 @@ RDD::TextureID RenderingDeviceDriverVulkan::texture_create(const TextureFormat &
 		alloc_create_info.preferredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
 	}
 
-	const VulkanMemoryPoolClass pool_class = VulkanMemoryPoolPolicy::classify_texture_pool(
-			image_size, p_format, memory_pool_manager.get_config().small_allocation_max_size);
-	alloc_create_info.priority = VulkanMemoryPoolPolicy::get_pool_priority(pool_class, memory_pool_manager.is_under_budget_pressure());
+	const uint64_t total_image_bytes = VulkanMemoryPoolPolicy::estimate_total_texture_bytes(
+			uint64_t(image_size), p_format.array_layers, p_format.samples);
+	VulkanMemoryPoolClass pool_class = VulkanMemoryPoolPolicy::classify_texture_pool(
+			total_image_bytes, p_format, memory_pool_manager.get_config().small_allocation_max_size);
+	alloc_create_info.priority = VulkanMemoryPoolPolicy::get_pool_priority(pool_class, memory_pool_manager.is_under_high_budget_pressure());
 
+	uint32_t mem_type_index = UINT32_MAX;
 	uint32_t pool_slot = VulkanMemoryPoolManager::INVALID_SLOT;
 	{
 		VmaAllocationCreateInfo find_info = alloc_create_info;
 		if (!extra_gpu_memory_tracking && !use_lazy_memory) {
 			find_info.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
 		}
-		uint32_t mem_type_index = 0;
-		if (vmaFindMemoryTypeIndexForImageInfo(allocator, &create_info, &find_info, &mem_type_index) == VK_SUCCESS) {
+		uint32_t resolved_mem_type = 0;
+		if (vmaFindMemoryTypeIndexForImageInfo(allocator, &create_info, &find_info, &resolved_mem_type) == VK_SUCCESS) {
+			mem_type_index = resolved_mem_type;
 			alloc_create_info.pool = memory_pool_manager.acquire_pool_for_allocation(pool_class, mem_type_index, pool_slot);
 		}
 	}
@@ -2654,36 +2684,60 @@ RDD::TextureID RenderingDeviceDriverVulkan::texture_create(const TextureFormat &
 	VmaAllocation allocation = nullptr;
 	VmaAllocationInfo alloc_info = {};
 
-	{
-		VulkanMemoryPoolManager::ScopedPoolClassTag pool_tag(pool_class);
-		if (!extra_gpu_memory_tracking) {
-			if (!use_lazy_memory) {
-				alloc_create_info.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+	auto try_fallback_from_small_image_pool = [&](VkResult p_err) -> bool {
+		if ((p_err != VK_ERROR_OUT_OF_DEVICE_MEMORY && p_err != VK_ERROR_FEATURE_NOT_PRESENT) ||
+				pool_class != VULKAN_POOL_SMALL_IMAGE ||
+				alloc_create_info.pool == VK_NULL_HANDLE) {
+			return false;
+		}
+		memory_pool_manager.finish_allocation(pool_slot, false);
+		pool_slot = VulkanMemoryPoolManager::INVALID_SLOT;
+		pool_class = VulkanMemoryPoolPolicy::get_small_pool_fallback_class(pool_class);
+		alloc_create_info.priority = VulkanMemoryPoolPolicy::get_pool_priority(pool_class, memory_pool_manager.is_under_high_budget_pressure());
+		alloc_create_info.pool = (mem_type_index != UINT32_MAX) ? memory_pool_manager.acquire_pool_for_allocation(pool_class, mem_type_index, pool_slot) : VK_NULL_HANDLE;
+		return true;
+	};
+
+	if (!extra_gpu_memory_tracking) {
+		if (!use_lazy_memory) {
+			alloc_create_info.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+		}
+		VkResult err = VK_ERROR_UNKNOWN;
+		for (int attempt = 0; attempt < 2; attempt++) {
+			VulkanMemoryPoolManager::ScopedPoolClassTag pool_tag(pool_class);
+			err = vmaCreateImage(allocator, &create_info, &alloc_create_info, &vk_image, &allocation, &alloc_info);
+			if (err == VK_SUCCESS || !try_fallback_from_small_image_pool(err)) {
+				break;
 			}
-			VkResult err = vmaCreateImage(allocator, &create_info, &alloc_create_info, &vk_image, &allocation, &alloc_info);
-			if (err != VK_SUCCESS) {
-				memory_pool_manager.finish_allocation(pool_slot, false);
-				ERR_FAIL_V_MSG(TextureID(), vformat("Couldn't create Vulkan image in memory (VkResult error %d).", err));
-			}
-		} else {
-			VkResult err = vkCreateImage(vk_device, &create_info, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_IMAGE), &vk_image);
-			if (err != VK_SUCCESS) {
-				memory_pool_manager.finish_allocation(pool_slot, false);
-				ERR_FAIL_V_MSG(TextureID(), vformat("Couldn't create Vulkan image (VkResult error %d).", err));
-			}
+		}
+		if (err != VK_SUCCESS) {
+			memory_pool_manager.finish_allocation(pool_slot, false);
+			ERR_FAIL_V_MSG(TextureID(), vformat("Couldn't create Vulkan image in memory (VkResult error %d).", err));
+		}
+	} else {
+		VkResult err = vkCreateImage(vk_device, &create_info, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_IMAGE), &vk_image);
+		if (err != VK_SUCCESS) {
+			memory_pool_manager.finish_allocation(pool_slot, false);
+			ERR_FAIL_V_MSG(TextureID(), vformat("Couldn't create Vulkan image (VkResult error %d).", err));
+		}
+		for (int attempt = 0; attempt < 2; attempt++) {
+			VulkanMemoryPoolManager::ScopedPoolClassTag pool_tag(pool_class);
 			err = vmaAllocateMemoryForImage(allocator, vk_image, &alloc_create_info, &allocation, &alloc_info);
-			if (err != VK_SUCCESS) {
-				vkDestroyImage(vk_device, vk_image, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_IMAGE));
-				memory_pool_manager.finish_allocation(pool_slot, false);
-				ERR_FAIL_V_MSG(TextureID(), vformat("Couldn't allocate memory for Vulkan image (VkResult error %d).", err));
+			if (err == VK_SUCCESS || !try_fallback_from_small_image_pool(err)) {
+				break;
 			}
-			err = vmaBindImageMemory2(allocator, allocation, 0, vk_image, nullptr);
-			if (err != VK_SUCCESS) {
-				vkDestroyImage(vk_device, vk_image, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_IMAGE));
-				vmaFreeMemory(allocator, allocation);
-				memory_pool_manager.finish_allocation(pool_slot, false);
-				ERR_FAIL_V_MSG(TextureID(), vformat("Couldn't bind memory to Vulkan image (VkResult error %d).", err));
-			}
+		}
+		if (err != VK_SUCCESS) {
+			vkDestroyImage(vk_device, vk_image, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_IMAGE));
+			memory_pool_manager.finish_allocation(pool_slot, false);
+			ERR_FAIL_V_MSG(TextureID(), vformat("Couldn't allocate memory for Vulkan image (VkResult error %d).", err));
+		}
+		err = vmaBindImageMemory2(allocator, allocation, 0, vk_image, nullptr);
+		if (err != VK_SUCCESS) {
+			vkDestroyImage(vk_device, vk_image, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_IMAGE));
+			vmaFreeMemory(allocator, allocation);
+			memory_pool_manager.finish_allocation(pool_slot, false);
+			ERR_FAIL_V_MSG(TextureID(), vformat("Couldn't bind memory to Vulkan image (VkResult error %d).", err));
 		}
 	}
 

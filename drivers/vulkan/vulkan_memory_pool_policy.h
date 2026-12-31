@@ -185,7 +185,30 @@ inline VulkanMemoryPoolClass classify_buffer_pool(uint64_t p_size, BitField<RDD:
 	}
 }
 
-inline VulkanMemoryPoolClass classify_texture_pool(uint64_t p_image_size, const RDD::TextureFormat &p_format, uint32_t p_small_threshold = VulkanMemoryPoolConfig::DEFAULT_SMALL_ALLOCATION_MAX_SIZE) {
+inline uint64_t estimate_total_texture_bytes(uint64_t p_single_layer_bytes, uint32_t p_array_layers, RDD::TextureSamples p_samples) {
+	if (p_single_layer_bytes == 0) {
+		return 0;
+	}
+	const uint64_t layers = MAX(uint64_t(1), uint64_t(p_array_layers));
+	const uint32_t sample_shift = (uint32_t(p_samples) < uint32_t(RDD::TEXTURE_SAMPLES_MAX)) ? uint32_t(p_samples) : 0u;
+	const uint64_t sample_count = (sample_shift < 31u) ? (uint64_t(1) << sample_shift) : 1ull;
+
+	uint64_t total = (p_single_layer_bytes > UINT64_MAX / layers) ? UINT64_MAX : (p_single_layer_bytes * layers);
+	total = (total > UINT64_MAX / sample_count) ? UINT64_MAX : (total * sample_count);
+	return total;
+}
+
+inline VulkanMemoryPoolClass get_small_pool_fallback_class(VulkanMemoryPoolClass p_class) {
+	if (p_class == VULKAN_POOL_SMALL_IMAGE) {
+		return VULKAN_POOL_STATIC_IMAGE;
+	}
+	if (p_class == VULKAN_POOL_SMALL_BUFFER) {
+		return VULKAN_POOL_STATIC_BUFFER;
+	}
+	return p_class;
+}
+
+inline VulkanMemoryPoolClass classify_texture_pool(uint64_t p_total_image_size, const RDD::TextureFormat &p_format, uint32_t p_small_threshold = VulkanMemoryPoolConfig::DEFAULT_SMALL_ALLOCATION_MAX_SIZE) {
 	if ((p_format.usage_bits & RDD::TEXTURE_USAGE_CPU_READ_BIT) != 0) {
 		return VULKAN_POOL_HOST_READBACK;
 	}
@@ -208,7 +231,7 @@ inline VulkanMemoryPoolClass classify_texture_pool(uint64_t p_image_size, const 
 		return VULKAN_POOL_TRANSIENT_IMAGE;
 	}
 
-	if (p_image_size <= p_small_threshold) {
+	if (p_total_image_size <= p_small_threshold) {
 		return VULKAN_POOL_SMALL_IMAGE;
 	}
 	return VULKAN_POOL_STATIC_IMAGE;

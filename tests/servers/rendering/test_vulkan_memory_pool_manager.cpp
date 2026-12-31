@@ -104,6 +104,65 @@ TEST_CASE("[VulkanMemoryPoolManager] Texture lifetime and tiling classification"
 	CHECK(classify_texture_pool(4 * MiB, fmt) == VULKAN_POOL_HOST_READBACK);
 }
 
+TEST_CASE("[VulkanMemoryPoolManager] Multi-layer array, cubemap array, MSAA texture size estimation and small-pool fallback") {
+	// Single-layer 16x16 RGBA8 stays small (1024 B <= 4096 B).
+	RDD::TextureFormat fmt;
+	fmt.width = 16;
+	fmt.height = 16;
+	fmt.array_layers = 1;
+	fmt.samples = RDD::TEXTURE_SAMPLES_1;
+	fmt.usage_bits = RDD::TEXTURE_USAGE_SAMPLING_BIT | RDD::TEXTURE_USAGE_CAN_UPDATE_BIT;
+	const uint64_t small_1layer = estimate_total_texture_bytes(16 * 16 * 4, fmt.array_layers, fmt.samples);
+	CHECK(small_1layer == 1024ull);
+	CHECK(classify_texture_pool(small_1layer, fmt) == VULKAN_POOL_SMALL_IMAGE);
+
+	// 32x32 RGBA8 2D_ARRAY with 256 layers (1 MiB total) must NOT route to small_image.
+	fmt.width = 32;
+	fmt.height = 32;
+	fmt.texture_type = RDD::TEXTURE_TYPE_2D_ARRAY;
+	fmt.array_layers = 256;
+	const uint64_t arr_256 = estimate_total_texture_bytes(32 * 32 * 4, fmt.array_layers, fmt.samples);
+	CHECK(arr_256 == 1 * MiB);
+	CHECK(classify_texture_pool(arr_256, fmt) == VULKAN_POOL_STATIC_IMAGE);
+
+	// 32x32 RGBA8 2D_ARRAY with 32 layers (128 KiB total) must route to static_image.
+	fmt.array_layers = 32;
+	const uint64_t arr_32 = estimate_total_texture_bytes(32 * 32 * 4, fmt.array_layers, fmt.samples);
+	CHECK(arr_32 == 128 * KiB);
+	CHECK(classify_texture_pool(arr_32, fmt) == VULKAN_POOL_STATIC_IMAGE);
+
+	// 16x16 RGBA32F CUBE_ARRAY with 132 layers (22 cubemaps, 528 KiB total) must route to static_image.
+	fmt.width = 16;
+	fmt.height = 16;
+	fmt.texture_type = RDD::TEXTURE_TYPE_CUBE_ARRAY;
+	fmt.array_layers = 132;
+	const uint64_t cube_arr_132 = estimate_total_texture_bytes(16 * 16 * 16, fmt.array_layers, fmt.samples);
+	CHECK(cube_arr_132 == 528 * KiB);
+	CHECK(classify_texture_pool(cube_arr_132, fmt) == VULKAN_POOL_STATIC_IMAGE);
+
+	// 32x32 RGBA8 4x MSAA sampled image (16 KiB total) must route to static_image.
+	fmt.width = 32;
+	fmt.height = 32;
+	fmt.texture_type = RDD::TEXTURE_TYPE_2D;
+	fmt.array_layers = 1;
+	fmt.samples = RDD::TEXTURE_SAMPLES_4;
+	const uint64_t msaa_4x = estimate_total_texture_bytes(32 * 32 * 4, fmt.array_layers, fmt.samples);
+	CHECK(msaa_4x == 16 * KiB);
+	CHECK(classify_texture_pool(msaa_4x, fmt) == VULKAN_POOL_STATIC_IMAGE);
+
+	// Zero layers clamps to 1 layer; zero bytes stays 0; huge products saturate without wraparound.
+	CHECK(estimate_total_texture_bytes(1024, 0, RDD::TEXTURE_SAMPLES_1) == 1024ull);
+	CHECK(estimate_total_texture_bytes(0, 256, RDD::TEXTURE_SAMPLES_8) == 0ull);
+	CHECK(estimate_total_texture_bytes(UINT64_MAX / 4, 8, RDD::TEXTURE_SAMPLES_1) == UINT64_MAX);
+	CHECK(estimate_total_texture_bytes(UINT64_MAX / 2, 1, RDD::TEXTURE_SAMPLES_4) == UINT64_MAX);
+
+	// Small-pool overflow fallback maps strictly to the matching static auto-block pool class.
+	CHECK(get_small_pool_fallback_class(VULKAN_POOL_SMALL_IMAGE) == VULKAN_POOL_STATIC_IMAGE);
+	CHECK(get_small_pool_fallback_class(VULKAN_POOL_SMALL_BUFFER) == VULKAN_POOL_STATIC_BUFFER);
+	CHECK(get_small_pool_fallback_class(VULKAN_POOL_STATIC_IMAGE) == VULKAN_POOL_STATIC_IMAGE);
+	CHECK(get_small_pool_fallback_class(VULKAN_POOL_RENDER_TARGET) == VULKAN_POOL_RENDER_TARGET);
+}
+
 TEST_CASE("[VulkanMemoryPoolManager] Strict bufferImageGranularity linear vs optimal separation") {
 	for (uint32_t i = 0; i < uint32_t(VULKAN_POOL_DEFAULT_FALLBACK); i++) {
 		const VulkanMemoryPoolClass pool_class = VulkanMemoryPoolClass(i);
