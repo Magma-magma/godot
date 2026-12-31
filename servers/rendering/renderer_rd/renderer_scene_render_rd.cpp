@@ -314,6 +314,10 @@ void RendererSceneRenderRD::_process_compositor_effects(RSE::CompositorEffectCal
 	for (RID rid : re_rids) {
 		Callable callback = comp_storage->compositor_effect_get_callback(rid);
 		Array arr = { p_callback_type, p_render_data };
+		if (p_render_data->external_gi_coverage) {
+			// A later effect can overwrite either buffer. Only the last effect can certify the result.
+			p_render_data->external_gi_coverage->complete = false;
+		}
 		callback.callv(arr);
 	}
 }

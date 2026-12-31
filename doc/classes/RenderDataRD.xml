@@ -9,4 +9,15 @@
 	</description>
 	<tutorials>
 	</tutorials>
+	<methods>
+		<method name="declare_external_gi_opaque_coverage" qualifiers="const">
+			<return type="bool" />
+			<param index="0" name="ambient" type="RID" />
+			<param index="1" name="reflection" type="RID" />
+			<description>
+				Call from the final [constant CompositorEffect.EFFECT_CALLBACK_TYPE_PRE_OPAQUE] effect after scheduling full-resolution writes to both external GI buffers. Both layer-zero texture slices must have alpha 1 at every valid opaque depth sample. Do not declare partial coverage or a skipped update.
+				Returns [code]true[/code] if Forward+ accepts the slices for this render. A later effect invalidates the declaration. Without a declaration, or with MSAA or multiview, the renderer retains the environment and blends each channel by its own alpha.
+			</description>
+		</method>
+	</methods>
 </class>
