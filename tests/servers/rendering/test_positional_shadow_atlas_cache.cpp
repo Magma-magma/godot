@@ -32,8 +32,11 @@
 
 TEST_FORCE_LINK(test_positional_shadow_atlas_cache)
 
+#include "core/config/project_settings.h"
+#include "core/os/os.h"
 #include "core/templates/hash_set.h"
 #include "servers/rendering/renderer_rd/positional_shadow_atlas_cache.h"
+#include "servers/rendering/renderer_scene_cull.h"
 
 namespace TestPositionalShadowAtlasCache {
 
@@ -573,6 +576,82 @@ TEST_CASE("[PositionalShadowAtlasCache] Omni cubemap per-face caching, VRAM LRU 
 	CHECK(cache.get_active_slice_count() == 0);
 	CHECK(cache.get_vram_bytes() == 0);
 	CHECK(pool.double_free_errors == 0);
+}
+
+TEST_CASE("[PositionalShadowAtlasCache] Camera-frustum caster culling bypass matches static-cache eligibility gate") {
+	const RID valid_atlas = RID::from_uint64(1);
+	const RID valid_probe = RID::from_uint64(2);
+	const RID null_rid;
+
+	// Default disabled static cache keeps stock tighter_shadow_caster_culling 100% untouched.
+	CHECK_FALSE(RendererSceneCull::should_skip_regular_light_camera_cull(
+			false, true, valid_atlas, null_rid, RSE::VIEWPORT_DEBUG_DRAW_DISABLED));
+
+	// Backends without positional static cache support (e.g. Mobile, GLES3, Dummy) never skip culling.
+	CHECK_FALSE(RendererSceneCull::should_skip_regular_light_camera_cull(
+			true, false, valid_atlas, null_rid, RSE::VIEWPORT_DEBUG_DRAW_DISABLED));
+
+	// Missing shadow atlas, reflection probe render, or any viewport debug draw disables the bypass
+	// to match RenderForwardClustered::_prepare_positional_shadow_cache()'s exact gate.
+	CHECK_FALSE(RendererSceneCull::should_skip_regular_light_camera_cull(
+			true, true, null_rid, null_rid, RSE::VIEWPORT_DEBUG_DRAW_DISABLED));
+	CHECK_FALSE(RendererSceneCull::should_skip_regular_light_camera_cull(
+			true, true, valid_atlas, valid_probe, RSE::VIEWPORT_DEBUG_DRAW_DISABLED));
+	CHECK_FALSE(RendererSceneCull::should_skip_regular_light_camera_cull(
+			true, true, valid_atlas, null_rid, RSE::VIEWPORT_DEBUG_DRAW_SHADOW_ATLAS));
+	CHECK_FALSE(RendererSceneCull::should_skip_regular_light_camera_cull(
+			true, true, valid_atlas, null_rid, RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME));
+	CHECK_FALSE(RendererSceneCull::should_skip_regular_light_camera_cull(
+			true, true, valid_atlas, null_rid, RSE::VIEWPORT_DEBUG_DRAW_DISABLE_LOD));
+
+	// Active Forward+ viewport with valid shadow atlas, no reflection probe, and normal draw enables the bypass.
+	CHECK(RendererSceneCull::should_skip_regular_light_camera_cull(
+			true, true, valid_atlas, null_rid, RSE::VIEWPORT_DEBUG_DRAW_DISABLED));
+}
+
+TEST_CASE("[PositionalShadowAtlasCache] Runtime ProjectSettings sync toggles enabled state and clears slices on disable") {
+	ProjectSettings *ps = ProjectSettings::get_singleton();
+	OS *os = OS::get_singleton();
+	if (ps == nullptr || (os != nullptr && os->has_environment("HAKUREI_RENDER_OPT_POSITIONAL_SHADOW_CACHE"))) {
+		return;
+	}
+
+	const String setting_name = "rendering/lights_and_shadows/positional_shadow/static_cache_enabled";
+	const bool had_setting = ps->has_setting(setting_name);
+	const Variant prev_value = had_setting ? ps->get_setting(setting_name) : Variant();
+
+	MockTexturePool pool;
+	Cache cache;
+	cache.set_texture_ops(pool.make_ops());
+	CHECK_FALSE(cache.is_enabled());
+
+	// Runtime override to true takes effect immediately via sync_runtime_settings() (Frame 0 live state).
+	ps->set_setting(setting_name, true);
+	cache.sync_runtime_settings();
+	CHECK(cache.is_enabled());
+
+	LocalVector<Cache::PassPlanInput> inputs;
+	LocalVector<Cache::PassPlanDecision> decisions;
+	inputs.push_back(make_spot_input(1, 0, 0, 10, 0.5f, 3, 1, 256));
+	cache.plan_passes(1, inputs, decisions);
+	CHECK(decisions[0].action == Cache::SliceAction::REBUILD_STATIC);
+	CHECK(cache.get_active_slice_count() == 1);
+	CHECK(pool.live_ids.size() == 1);
+
+	// Runtime override back to false immediately disables caching and frees cached textures.
+	ps->set_setting(setting_name, false);
+	cache.sync_runtime_settings();
+	CHECK_FALSE(cache.is_enabled());
+	CHECK(cache.get_active_slice_count() == 0);
+	CHECK(cache.get_vram_bytes() == 0);
+	CHECK(pool.live_ids.is_empty());
+	CHECK(pool.double_free_errors == 0);
+
+	if (had_setting) {
+		ps->set_setting(setting_name, prev_value);
+	} else {
+		ps->clear(setting_name);
+	}
 }
 
 } // namespace TestPositionalShadowAtlasCache

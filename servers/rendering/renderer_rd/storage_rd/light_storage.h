@@ -1224,6 +1224,10 @@ public:
 
 	PositionalShadowAtlasCache &get_positional_shadow_cache() { return positional_shadow_cache; }
 	const PositionalShadowAtlasCache &get_positional_shadow_cache() const { return positional_shadow_cache; }
+	virtual bool positional_shadow_static_cache_is_enabled() override {
+		positional_shadow_cache.sync_runtime_settings();
+		return positional_shadow_cache.is_enabled();
+	}
 
 	_FORCE_INLINE_ int shadow_atlas_get_quadrant_shadow_size(RID p_atlas, uint32_t p_quadrant) {
 		ShadowAtlas *atlas = shadow_atlas_owner.get_or_null(p_atlas);

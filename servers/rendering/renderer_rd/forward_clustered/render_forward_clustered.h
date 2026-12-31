@@ -1139,6 +1139,7 @@ protected:
 public:
 	static RenderForwardClustered *get_singleton() { return singleton; }
 	virtual bool uses_static_csm_box() const override { return opt_static_csm_cache; }
+	virtual bool supports_positional_shadow_static_cache() const override { return true; }
 
 	ClusterBuilderSharedDataRD *get_cluster_builder_shared() { return &cluster_builder_shared; }
 	RendererRD::SSEffects *get_ss_effects() { return ss_effects; }
