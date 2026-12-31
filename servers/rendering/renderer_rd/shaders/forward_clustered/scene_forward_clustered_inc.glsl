@@ -154,6 +154,10 @@ bool sc_material_feedback() {
 	return ((sc_packed_1() >> 7) & 1U) != 0;
 }
 
+bool sc_use_external_gi_opaque() {
+	return ((sc_packed_1() >> 8) & 1U) != 0;
+}
+
 bool sc_cluster_has_decal() {
 	return ((sc_packed_1() >> 9) & 1U) != 0;
 }

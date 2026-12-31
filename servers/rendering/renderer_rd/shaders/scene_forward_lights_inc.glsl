@@ -512,10 +512,20 @@ half get_omni_attenuation(float distance, float inv_range, float decay) {
 	return half(nd * pow(max(distance, 0.0001), -decay));
 }
 
-#if !defined(LIGHT_CODE_USED) && !defined(AREA_LIGHT_CODE_USED) && !defined(SPECULAR_TOON) && !defined(LIGHT_TRANSMITTANCE_USED) && !defined(LIGHT_RIM_USED) && !defined(USE_SHADOW_TO_OPACITY)
+#if !defined(SPECULAR_TOON) && !defined(LIGHT_TRANSMITTANCE_USED) && !defined(LIGHT_RIM_USED) && !defined(USE_SHADOW_TO_OPACITY)
+#if !defined(LIGHT_CODE_USED) && !defined(AREA_LIGHT_CODE_USED)
 #define CAN_SKIP_ZERO_LIGHT
+#define ZERO_LIGHT(value) ((value) <= HALF_FLT_MIN)
+#elif defined(LIGHT_CODE_USED) && defined(LIGHT_SKIP_ZERO_AND_BACK_FACING)
+// The material guarantees that zero attenuation leaves all light outputs unchanged.
+// A custom light() can amplify small positive values, so only skip exact zeros.
+#define CAN_SKIP_ZERO_LIGHT
+#define ZERO_LIGHT(value) ((value) == half(0.0))
+#endif
+#ifdef CAN_SKIP_ZERO_LIGHT
 #if !defined(LIGHT_BACKLIGHT_USED) && !defined(LIGHT_CLEARCOAT_USED) && !defined(DIFFUSE_LAMBERT_WRAP) && !defined(DIFFUSE_TOON)
 #define CAN_SKIP_BACK_FACING_LIGHT
+#endif
 #endif
 #endif
 
@@ -544,7 +554,7 @@ void light_process_omni(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 	float light_length = length(light_rel_vec);
 	half omni_attenuation = get_omni_attenuation(light_length, omni_lights.data[idx].inv_radius, omni_lights.data[idx].attenuation);
 #ifdef CAN_SKIP_ZERO_LIGHT
-	if (omni_attenuation <= HALF_FLT_MIN) {
+	if (ZERO_LIGHT(omni_attenuation)) {
 		return;
 	}
 #endif
@@ -714,7 +724,7 @@ void light_process_omni(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 #endif
 	}
 #ifdef CAN_SKIP_ZERO_LIGHT
-	if (shadow <= HALF_FLT_MIN) {
+	if (ZERO_LIGHT(shadow)) {
 		return;
 	}
 #endif
@@ -890,7 +900,7 @@ void light_process_spot(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 	float spot_rim = max(1e-4, (1.0 - scos) / (1.0 - cone_angle));
 	spot_attenuation *= half(1.0 - pow(spot_rim, spot_lights.data[idx].cone_attenuation));
 #ifdef CAN_SKIP_ZERO_LIGHT
-	if (spot_attenuation <= HALF_FLT_MIN) {
+	if (ZERO_LIGHT(spot_attenuation)) {
 		return;
 	}
 #endif
@@ -1004,7 +1014,7 @@ void light_process_spot(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 #endif
 	}
 #ifdef CAN_SKIP_ZERO_LIGHT
-	if (shadow <= HALF_FLT_MIN) {
+	if (ZERO_LIGHT(shadow)) {
 		return;
 	}
 #endif
@@ -1135,11 +1145,12 @@ void light_process_area(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 	half light_attenuation_raw = saturateHalf(get_omni_attenuation(light_length, area_lights.data[idx].inv_radius, area_lights.data[idx].attenuation));
 	half light_attenuation_ltc = saturateHalf(light_attenuation_raw * light_length * light_length); // solid angle already decreases by inverse square, so attenuation power is 2.0 by default -> subtract 2.0
 #ifdef CAN_SKIP_ZERO_LIGHT
-	if (light_attenuation_raw <= HALF_FLT_MIN && light_attenuation_ltc <= HALF_FLT_MIN) {
+	if (ZERO_LIGHT(light_attenuation_raw) && ZERO_LIGHT(light_attenuation_ltc)) {
 		return;
 	}
 #endif
-#ifdef CAN_SKIP_BACK_FACING_LIGHT
+// A custom area light may use its LTC integrals independently of the center direction.
+#if defined(CAN_SKIP_BACK_FACING_LIGHT) && !defined(LIGHT_CODE_USED)
 	if (dot(vec3(normal), area_lights.data[idx].position - vertex) + abs(dot(vec3(normal), vec3(area_width))) * 0.5 + abs(dot(vec3(normal), vec3(area_height))) * 0.5 <= 0.0) {
 		return;
 	}
@@ -1286,7 +1297,7 @@ void light_process_area(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 	light_attenuation_ltc = light_attenuation_ltc * shadow;
 	half light_attenuation = light_attenuation_raw * shadow;
 #ifdef CAN_SKIP_ZERO_LIGHT
-	if (light_attenuation <= HALF_FLT_MIN && light_attenuation_ltc <= HALF_FLT_MIN) {
+	if (ZERO_LIGHT(light_attenuation) && ZERO_LIGHT(light_attenuation_ltc)) {
 		return;
 	}
 #endif

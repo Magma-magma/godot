@@ -641,6 +641,7 @@ private:
 
 				// This value is not part of the sort key as there are no more available bits.
 				uint32_t uses_lightmap_specular : 1;
+				uint32_t uses_gi_buffers : 1;
 			};
 			uint32_t value;
 		};
@@ -1030,6 +1031,9 @@ private:
 	bool opt_shared_shadow_cull_disabled = false;
 	bool opt_far_shadow_shared_wind = false;
 	bool opt_shadow_filter_tier = false;
+	bool opt_external_gi_coverage = true;
+	bool trace_external_gi_coverage = false;
+	int last_traced_gi_coverage = -1;
 	bool opt_hiz_occlusion = false;
 	bool opt_static_csm_cache = false;
 	int gpu_hardware_tier = RD::GPU_TIER_HIGH;

@@ -610,6 +610,13 @@ void RenderForwardClustered::_render_list_template(RenderingDevice::DrawListID p
 			pipeline_specialization.use_light_projector = element_info.uses_projector;
 			pipeline_specialization.use_directional_soft_shadows = p_params->use_directional_soft_shadow;
 			pipeline_specialization.use_lightmap_specular = element_info.uses_lightmap_specular;
+			if (pipeline_specialization.use_external_gi_opaque) {
+				// Only solid surfaces that participated in the matching depth prepass.
+				pipeline_specialization.use_external_gi_opaque = element_info.uses_gi_buffers && !element_info.uses_lightmap &&
+						!element_info.uses_forward_gi && (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_PASS_OPAQUE) &&
+						!shader->writes_depth && !shader->uses_discard && !shader->uses_alpha_clip &&
+						!shader->uses_depth_prepass_alpha && !shader->uses_alpha_antialiasing && !shader->stencil_enabled;
+			}
 		}
 
 		pipeline_key.color_pass_flags = 0;
@@ -1168,7 +1175,8 @@ void RenderForwardClustered::_fill_instance_data(RenderListType p_render_list, i
 		}
 
 		const bool cant_repeat = (inst->flags_cache & INSTANCE_DATA_FLAG_MULTIMESH) || inst->mesh_instance.is_valid();
-		if (prev_surface != nullptr && !cant_repeat && prev_surface->sort.sort_key1 == surface->sort.sort_key1 && prev_surface->sort.sort_key2 == surface->sort.sort_key2 && prev_surface->uses_lightmap_specular == surface->uses_lightmap_specular && inst->mirror == prev_surface->owner->mirror && repeats < RenderElementInfo::MAX_REPEATS) {
+		const bool uses_gi_buffers = inst->flags_cache & INSTANCE_DATA_FLAG_USE_GI_BUFFERS;
+		if (prev_surface != nullptr && !cant_repeat && info_ptr[i - 1].uses_gi_buffers == uses_gi_buffers && prev_surface->sort.sort_key1 == surface->sort.sort_key1 && prev_surface->sort.sort_key2 == surface->sort.sort_key2 && prev_surface->uses_lightmap_specular == surface->uses_lightmap_specular && inst->mirror == prev_surface->owner->mirror && repeats < RenderElementInfo::MAX_REPEATS) {
 			repeats++;
 		} else {
 			if (repeats > 0) {
@@ -1181,6 +1189,7 @@ void RenderForwardClustered::_fill_instance_data(RenderListType p_render_list, i
 		}
 
 		info_ptr[i].value = uint32_t(surface->sort.sort_key1 & 0xFFF) | (uint32_t(surface->uses_lightmap_specular) << 12);
+		info_ptr[i].uses_gi_buffers = uses_gi_buffers;
 		prev_surface = cant_repeat ? nullptr : surface;
 	}
 
@@ -2931,6 +2940,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	bool using_sdfgi = false;
 	bool using_voxelgi = false;
 	bool using_external_gi = false;
+	RenderDataRD::ExternalGICoverage gi_coverage;
 	bool using_pre_opaque_motion = false;
 	bool color_pass_needs_motion_vectors = false;
 	bool reverse_cull = p_render_data->scene_data->cam_transform.basis.determinant() < 0;
@@ -3690,10 +3700,16 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 			}
 			RD::get_singleton()->texture_clear(rb->get_texture(RB_SCOPE_GI, RB_TEX_AMBIENT), Color(0, 0, 0, 0), 0, 1, 0, rb->get_view_count());
 			RD::get_singleton()->texture_clear(rb->get_texture(RB_SCOPE_GI, RB_TEX_REFLECTION), Color(0, 0, 0, 0), 0, 1, 0, rb->get_view_count());
+			if (opt_external_gi_coverage && depth_pre_pass && !use_msaa && rb->get_view_count() == 1 && get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_DISABLED) {
+				gi_coverage.ambient = rb->get_texture_slice(RB_SCOPE_GI, RB_TEX_AMBIENT, 0, 0, 1, 1);
+				gi_coverage.reflection = rb->get_texture_slice(RB_SCOPE_GI, RB_TEX_REFLECTION, 0, 0, 1, 1);
+				p_render_data->external_gi_coverage = &gi_coverage;
+			}
 		}
 
 		RENDER_TIMESTAMP("Process Pre Opaque Compositor Effects");
 		_process_compositor_effects(RSE::COMPOSITOR_EFFECT_CALLBACK_TYPE_PRE_OPAQUE, p_render_data);
+		p_render_data->external_gi_coverage = nullptr;
 	}
 
 	RID normal_roughness_views[RendererSceneRender::MAX_RENDER_VIEWS];
@@ -3724,6 +3740,11 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	base_specialization.use_volumetric_fog = p_render_data->environment.is_valid() && environment_get_volumetric_fog_enabled(p_render_data->environment);
 
 	SceneShaderForwardClustered::ShaderSpecialization opaque_specialization = base_specialization;
+	opaque_specialization.use_external_gi_opaque = gi_coverage.complete;
+	if (trace_external_gi_coverage && using_external_gi && last_traced_gi_coverage != int(gi_coverage.complete)) {
+		print_line(gi_coverage.complete ? "External GI: full opaque coverage declared." : "External GI: using per-channel coverage.");
+		last_traced_gi_coverage = int(gi_coverage.complete);
+	}
 
 	// If a PRE_OPAQUE compositor effect (e.g. SWRT GI) ran on the async compute queue,
 	// flush Shadows/SSAO/SSCS/Cluster on graphics now and synchronize before Opaque Pass reads GI outputs.
@@ -6954,6 +6975,8 @@ RenderForwardClustered::RenderForwardClustered() {
 	opt_shared_shadow_cull_disabled = _is_p3a_opt_enabled("HAKUREI_RENDER_OPT_SHARED_SHADOW");
 	opt_far_shadow_shared_wind = _is_render_opt_enabled("HAKUREI_RENDER_OPT_FAR_SHADOW_WIND");
 	opt_shadow_filter_tier = _is_render_opt_enabled("HAKUREI_RENDER_OPT_SHADOW_TIER");
+	opt_external_gi_coverage = _is_p3b_opt_enabled("HAKUREI_RENDER_OPT_EXTERNAL_GI_COVERAGE", true);
+	trace_external_gi_coverage = _is_p3b_opt_enabled("HAKUREI_RENDER_TRACE_EXTERNAL_GI", false);
 	opt_hiz_occlusion = _is_p3b_opt_enabled("HAKUREI_RENDER_OPT_HIZ_OCCLUSION", false);
 	instance_cull.enabled = _is_p3b_opt_enabled("HAKUREI_RENDER_OPT_INSTANCE_CULL", true);
 	instance_cull.use_shadows = _is_p3b_opt_enabled("HAKUREI_RENDER_OPT_INSTANCE_SHADOWS", true);

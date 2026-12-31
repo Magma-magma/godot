@@ -30,6 +30,7 @@
 
 #pragma once
 
+#include "core/object/class_db.h"
 #include "servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/render_scene_data_rd.h"
 #include "servers/rendering/rendering_server_types.h"
@@ -38,7 +39,29 @@
 class RenderDataRD : public RenderData {
 	GDCLASS(RenderDataRD, RenderData);
 
+protected:
+	static void _bind_methods() {
+		ClassDB::bind_method(D_METHOD("declare_external_gi_opaque_coverage", "ambient", "reflection"), &RenderDataRD::declare_external_gi_opaque_coverage);
+	}
+
 public:
+	struct ExternalGICoverage {
+		RID ambient;
+		RID reflection;
+		bool complete = false;
+	};
+	// Owned by Forward+ only while invoking PRE_OPAQUE for this render.
+	ExternalGICoverage *external_gi_coverage = nullptr;
+
+	bool declare_external_gi_opaque_coverage(RID p_ambient, RID p_reflection) const {
+		if (!external_gi_coverage) {
+			return false;
+		}
+		external_gi_coverage->complete = p_ambient.is_valid() && p_reflection.is_valid() &&
+				p_ambient == external_gi_coverage->ambient && p_reflection == external_gi_coverage->reflection;
+		return external_gi_coverage->complete;
+	}
+
 	// Access methods to expose data externally
 	virtual Ref<RenderSceneBuffers> get_render_scene_buffers() const override { return render_buffers; }
 	virtual RenderSceneData *get_render_scene_data() const override { return scene_data; }

@@ -142,7 +142,7 @@ public:
 				uint32_t cluster_has_area_light : 1;
 				uint32_t use_lightmap_specular : 1;
 				uint32_t material_feedback : 1;
-				uint32_t : 1; // Keep the remaining offsets in sync with scene_forward_clustered_inc.glsl.
+				uint32_t use_external_gi_opaque : 1;
 				uint32_t cluster_has_decal : 1;
 				uint32_t cluster_has_omni_light : 1;
 				uint32_t cluster_has_spot_light : 1;

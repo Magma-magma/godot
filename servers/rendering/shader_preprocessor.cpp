@@ -1349,6 +1349,7 @@ void ShaderPreprocessor::_prepare_state(ShaderPreprocessor::State &rp_state, con
 
 		if (rendering_method == "forward_plus") {
 			insert_builtin_define("CURRENT_RENDERER", _MKSTR(2), rp_state);
+			insert_builtin_define("HAS_LIGHT_SKIP_ZERO_AND_BACK_FACING", _MKSTR(1), rp_state);
 		} else if (rendering_method == "mobile") {
 			insert_builtin_define("CURRENT_RENDERER", _MKSTR(1), rp_state);
 		} else { // gl_compatibility
