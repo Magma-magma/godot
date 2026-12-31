@@ -44,6 +44,7 @@
 #include "servers/rendering/renderer_rd/shaders/forward_clustered/hiz_cull.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/forward_clustered/hiz_downsample.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/forward_clustered/instance_cull.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/forward_clustered/instance_depth.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/forward_clustered/integrate_dfg.glsl.gen.h"
 #include "servers/rendering/renderer_rd/storage_rd/mesh_storage.h"
 
@@ -342,8 +343,36 @@ private:
 		LocalVector<uint32_t> shadow_jobs;
 	} instance_cull;
 
+	struct InstanceDepth {
+		enum Mode { OFF, COLOR, TEMPORAL };
+		Mode mode = OFF;
+		bool compare = false;
+		bool active = false;
+		bool predict = false;
+		InstanceDepthShaderRD shader;
+		RID version;
+		RID reduce_pipeline;
+		RID predict_pipeline;
+		RID resolve_pipeline;
+		RID history;
+		RID view_buffer;
+		RID late_output;
+		RID late_commands;
+		RID late_transforms;
+		RID history_set;
+		RID reduce_set;
+		RID resolve_set;
+		RID previous_depth;
+		HizDownsamplePushConstant tiles = {};
+		LocalVector<uint32_t> late_order;
+	} instance_depth;
+
 	void _queue_instance_culling(const RenderDataRD *p_render_data, const Size2i &p_size, uint32_t p_from, uint32_t p_count, bool p_far = false, bool p_pancake = false);
-	void _dispatch_instance_culling(InstanceCullBatch &p_batch, bool p_shadow);
+	void _dispatch_instance_culling(InstanceCullBatch &p_batch, bool p_shadow, const RenderDataRD *p_depth_data = nullptr);
+	bool _prepare_instance_depth(const RenderDataRD *p_render_data);
+	void _resolve_instance_depth();
+	void _free_instance_depth_buffers();
+	void _trace_instance_culling(InstanceCullBatch &p_batch, const char *p_phase, RID p_commands);
 	void _free_instance_cull_buffers();
 
 	void _hiz_ensure_buffers(uint32_t p_slot_count);
@@ -396,6 +425,7 @@ private:
 		RID hiz_indirect_buffer;
 		const uint32_t *hiz_slots = nullptr;
 		const uint32_t *shadow_jobs = nullptr;
+		bool late_instance_depth = false;
 
 		RenderListParameters(GeometryInstanceSurfaceDataCache **p_elements, RenderElementInfo *p_element_info, int p_element_count, bool p_reverse_cull, PassMode p_pass_mode, uint32_t p_color_pass_flags, bool p_no_gi, bool p_use_directional_soft_shadows, RID p_render_pass_uniform_set, bool p_force_wireframe = false, const Vector2 &p_uv_offset = Vector2(), float p_lod_distance_multiplier = 0.0, float p_screen_mesh_lod_threshold = 0.0, uint32_t p_view_count = 1, uint32_t p_element_offset = 0, SceneShaderForwardClustered::ShaderSpecialization p_base_specialization = {}, bool p_use_material_feedback = false, const uint32_t *p_element_order = nullptr, bool p_far_shadow_pass = false, RID p_hiz_indirect_buffer = RID(), const uint32_t *p_hiz_slots = nullptr) {
 			elements = p_elements;

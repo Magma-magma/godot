@@ -596,7 +596,7 @@ void RenderForwardClustered::_render_list_template(RenderingDevice::DrawListID p
 				job = &batch.jobs[slot];
 			}
 		}
-		RID xforms_uniform_set = job ? batch.transforms : surf->owner->transforms_uniform_set;
+		RID xforms_uniform_set = job ? (p_params->late_instance_depth ? instance_depth.late_transforms : batch.transforms) : surf->owner->transforms_uniform_set;
 
 		SceneShaderForwardClustered::ShaderSpecialization pipeline_specialization = p_params->base_specialization;
 		pipeline_specialization.multimesh = bool(surf->owner->base_flags & INSTANCE_DATA_FLAG_MULTIMESH);
@@ -837,7 +837,8 @@ void RenderForwardClustered::_render_list_template(RenderingDevice::DrawListID p
 						push_constant.multimesh_motion_vectors_previous_offset = first;
 						RD::get_singleton()->draw_list_set_push_constant(draw_list, &push_constant, push_constant_size);
 					}
-					RD::get_singleton()->draw_list_draw_indirect(draw_list, true, batch.commands, (job->first_command + level) * 20, 1, 0);
+					RID commands = p_params->late_instance_depth ? instance_depth.late_commands : batch.commands;
+					RD::get_singleton()->draw_list_draw_indirect(draw_list, true, commands, (job->first_command + level) * 20, 1, 0);
 				}
 			} else if (indirect) {
 				RD::get_singleton()->draw_list_draw_indirect(draw_list, index_array_rd.is_valid(), mesh_storage->_multimesh_get_command_buffer_rd_rid(surf->owner->data->base), surf->sort.surface_index * sizeof(uint32_t) * mesh_storage->INDIRECT_MULTIMESH_COMMAND_STRIDE, 1, 0);
@@ -3228,10 +3229,17 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	bool force_depth_pre_pass = scene_state.used_opaque_stencil || using_ssao || using_ssr || using_sscs || using_ssil || using_external_gi;
 	bool depth_pre_pass = (force_depth_pre_pass || scene_shader.depth_prepass_enabled) && depth_framebuffer.is_valid();
 	instance_cull.camera.clear();
+	instance_depth.active = false;
 	const bool has_cull_sources = RendererRD::MeshStorage::get_singleton()->has_cull_multimeshes();
 	if (instance_cull.enabled && has_cull_sources && !is_reflection_probe && (!depth_pre_pass || depth_pass_mode != PASS_MODE_DEPTH)) {
 		_queue_instance_culling(p_render_data, screen_size, 0, render_list[RENDER_LIST_OPAQUE].elements.size());
-		_dispatch_instance_culling(instance_cull.camera, false);
+		const bool allow_depth = instance_depth.mode != InstanceDepth::OFF && !opt_hiz_occlusion && !instance_cull.use_lod &&
+				depth_pre_pass && depth_pass_mode == PASS_MODE_DEPTH_NORMAL_ROUGHNESS && rb_data.is_valid() &&
+				!is_multiview && !use_msaa && !scene_state.used_opaque_stencil && p_render_data->render_region == Rect2();
+		_dispatch_instance_culling(instance_cull.camera, false, allow_depth ? p_render_data : nullptr);
+	}
+	if (!instance_depth.active) {
+		instance_depth.previous_depth = RID();
 	}
 
 	SceneShaderForwardClustered::ShaderSpecialization base_specialization = scene_shader.default_specialization;
@@ -3626,6 +3634,16 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		} else {
 			RenderListParameters render_list_params(render_list[RENDER_LIST_OPAQUE].elements.ptr(), render_list[RENDER_LIST_OPAQUE].element_info.ptr(), depth_element_count, reverse_cull, depth_pass_mode, 0, rb_data.is_null(), p_render_data->directional_light_soft_shadows, rp_uniform_set, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, base_specialization, !is_reflection_probe, depth_order_ptr);
 			_render_list_with_draw_list(&render_list_params, depth_framebuffer, RD::DrawFlags(needs_pre_resolve ? RD::DRAW_DEFAULT_ALL : RD::DRAW_CLEAR_ALL), depth_pass_clear, 0.0f, 0u, p_render_data->render_region);
+			if (instance_depth.active) {
+				_resolve_instance_depth();
+				if (instance_depth.predict) {
+					// Preserve the existing depth and normals. Only newly exposed instances need this draw.
+					render_list_params.element_order = instance_depth.late_order.ptr();
+					render_list_params.element_count = instance_depth.late_order.size();
+					render_list_params.late_instance_depth = true;
+					_render_list_with_draw_list(&render_list_params, depth_framebuffer, RD::DRAW_DEFAULT_ALL, Vector<Color>(), 0.0f, 0u, p_render_data->render_region);
+				}
+			}
 		}
 
 		RD::get_singleton()->draw_command_end_label();
@@ -6983,6 +7001,13 @@ RenderForwardClustered::RenderForwardClustered() {
 	// Per-instance LOD changes leaf coverage and the shadows cast by nearby canopies.
 	instance_cull.use_lod = _is_p3b_opt_enabled("HAKUREI_RENDER_OPT_INSTANCE_LOD", false);
 	instance_cull.trace = _is_p3b_opt_enabled("HAKUREI_RENDER_TRACE_INSTANCE_CULL", false);
+	const String instance_hiz = OS::get_singleton()->get_environment("HAKUREI_RENDER_OPT_INSTANCE_HIZ").strip_edges().to_lower();
+	instance_depth.compare = instance_hiz == "compare";
+	if (instance_hiz == "color") {
+		instance_depth.mode = InstanceDepth::COLOR;
+	} else if (instance_depth.compare || instance_hiz == "temporal" || instance_hiz == "1") {
+		instance_depth.mode = InstanceDepth::TEMPORAL;
+	}
 	opt_static_csm_cache = opt_shadow_far_cache && _is_render_opt_enabled("HAKUREI_RENDER_OPT_STATIC_CSM");
 	opt_shadow_layers = _is_p3b_opt_enabled("HAKUREI_RENDER_OPT_SHADOW_LAYERS", false);
 	opt_shadow_hold = _is_render_opt_enabled("HAKUREI_RENDER_OPT_SHADOW_HOLD");
@@ -7209,6 +7234,14 @@ RenderForwardClustered::RenderForwardClustered() {
 
 RenderForwardClustered::~RenderForwardClustered() {
 	_free_instance_cull_buffers();
+	for (RID pipeline : { instance_depth.reduce_pipeline, instance_depth.predict_pipeline, instance_depth.resolve_pipeline }) {
+		if (pipeline.is_valid()) {
+			RD::get_singleton()->free_rid(pipeline);
+		}
+	}
+	if (instance_depth.version.is_valid()) {
+		instance_depth.shader.version_free(instance_depth.version);
+	}
 	if (instance_cull.pipeline.is_valid()) {
 		RD::get_singleton()->free_rid(instance_cull.pipeline);
 	}
