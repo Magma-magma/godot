@@ -34,6 +34,7 @@
 #include "core/templates/rid_owner.h"
 #include "servers/rendering/renderer_rd/cluster_builder_rd.h"
 #include "servers/rendering/renderer_rd/environment/sky.h"
+#include "servers/rendering/renderer_rd/positional_shadow_atlas_cache.h"
 #include "servers/rendering/renderer_rd/storage_rd/forward_id_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
@@ -427,6 +428,8 @@ private:
 				uint64_t version = 0;
 				uint64_t fog_version = 0; // used for fog
 				uint64_t alloc_tick = 0;
+				uint64_t alloc_epoch = 0;
+				float last_coverage = 0.0f;
 
 				Shadow() {}
 			};
@@ -448,9 +451,11 @@ private:
 		HashMap<RID, uint32_t> shadow_owners;
 		bool ranked = false;
 		RID preferred[4];
+		uint64_t next_slot_epoch = 1;
 	};
 
 	RID_Owner<ShadowAtlas> shadow_atlas_owner;
+	PositionalShadowAtlasCache positional_shadow_cache;
 
 	void _update_shadow_atlas(ShadowAtlas *shadow_atlas);
 
@@ -1184,6 +1189,41 @@ public:
 		ERR_FAIL_NULL_V(atlas, 0);
 		return atlas->size;
 	}
+
+	_FORCE_INLINE_ bool shadow_atlas_is_using_16_bits(RID p_atlas) {
+		ShadowAtlas *atlas = shadow_atlas_owner.get_or_null(p_atlas);
+		ERR_FAIL_NULL_V(atlas, true);
+		return atlas->use_16_bits;
+	}
+
+	_FORCE_INLINE_ float shadow_atlas_get_light_coverage(RID p_atlas, RID p_light_instance) {
+		ShadowAtlas *atlas = shadow_atlas_owner.get_or_null(p_atlas);
+		ERR_FAIL_NULL_V(atlas, 0.0f);
+		const uint32_t *key_ptr = atlas->shadow_owners.getptr(p_light_instance);
+		if (key_ptr == nullptr) {
+			return 0.0f;
+		}
+		const uint32_t quadrant = (*key_ptr >> QUADRANT_SHIFT) & 0x3;
+		const uint32_t shadow = *key_ptr & SHADOW_INDEX_MASK;
+		ERR_FAIL_UNSIGNED_INDEX_V(shadow, (uint32_t)atlas->quadrants[quadrant].shadows.size(), 0.0f);
+		return atlas->quadrants[quadrant].shadows[shadow].last_coverage;
+	}
+
+	_FORCE_INLINE_ uint64_t shadow_atlas_get_light_slot_epoch(RID p_atlas, RID p_light_instance) {
+		ShadowAtlas *atlas = shadow_atlas_owner.get_or_null(p_atlas);
+		ERR_FAIL_NULL_V(atlas, 0);
+		const uint32_t *key_ptr = atlas->shadow_owners.getptr(p_light_instance);
+		if (key_ptr == nullptr) {
+			return 0;
+		}
+		const uint32_t quadrant = (*key_ptr >> QUADRANT_SHIFT) & 0x3;
+		const uint32_t shadow = *key_ptr & SHADOW_INDEX_MASK;
+		ERR_FAIL_UNSIGNED_INDEX_V(shadow, (uint32_t)atlas->quadrants[quadrant].shadows.size(), 0);
+		return atlas->quadrants[quadrant].shadows[shadow].alloc_epoch;
+	}
+
+	PositionalShadowAtlasCache &get_positional_shadow_cache() { return positional_shadow_cache; }
+	const PositionalShadowAtlasCache &get_positional_shadow_cache() const { return positional_shadow_cache; }
 
 	_FORCE_INLINE_ int shadow_atlas_get_quadrant_shadow_size(RID p_atlas, uint32_t p_quadrant) {
 		ShadowAtlas *atlas = shadow_atlas_owner.get_or_null(p_atlas);

@@ -46,6 +46,7 @@
 #include "servers/rendering/renderer_rd/shaders/forward_clustered/instance_cull.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/forward_clustered/integrate_dfg.glsl.gen.h"
 #include "servers/rendering/renderer_rd/storage_rd/mesh_storage.h"
+#include "servers/rendering/renderer_rd/positional_shadow_atlas_cache.h"
 
 #ifdef METAL_ENABLED
 #include "servers/rendering/renderer_rd/effects/metal_fx.h"
@@ -615,6 +616,14 @@ private:
 			bool far_shadow_pass = false;
 			int8_t static_layer = -1;
 
+			RID positional_static_depth;
+			RID positional_target_texture;
+			Rect2i positional_copy_rect;
+			uint32_t positional_dst_layer = 0;
+			RendererRD::PositionalShadowAtlasCache::SliceKey positional_slice_key;
+			bool positional_copy_before_draw = false;
+			bool positional_copy_after_draw = false;
+
 			uint32_t uniform_buffer_index;
 		};
 
@@ -1005,6 +1014,49 @@ private:
 	bool _render_shadow_layer(const SceneState::ShadowPass &p_pass, RenderListParameters &p_params);
 	void _free_shadow_layers();
 
+	struct PositionalShadowPassPlan {
+		RendererRD::PositionalShadowAtlasCache::SliceAction action = RendererRD::PositionalShadowAtlasCache::SliceAction::FULL_REDRAW;
+		RendererRD::PositionalShadowAtlasCache::SliceKey slice_key;
+		RID static_depth_texture;
+		uint32_t static_from = 0;
+		uint32_t static_count = 0;
+		uint32_t dynamic_from = 0;
+		uint32_t dynamic_count = 0;
+		bool valid = false;
+	};
+	LocalVector<PositionalShadowPassPlan> positional_shadow_plans;
+	LocalVector<uint32_t> positional_shadow_plan_indices;
+	LocalVector<RendererRD::PositionalShadowAtlasCache::PassPlanInput> positional_shadow_plan_inputs;
+	LocalVector<RendererRD::PositionalShadowAtlasCache::PassPlanDecision> positional_shadow_plan_decisions;
+	LocalVector<RenderGeometryInstance *> positional_shadow_static_instances;
+	LocalVector<RenderGeometryInstance *> positional_shadow_dynamic_instances;
+	PagedArrayPool<RenderGeometryInstance *> positional_shadow_instance_pool;
+	PagedArray<RenderGeometryInstance *> positional_shadow_append_list;
+	uint32_t positional_rebuilds_executed_this_frame = 0;
+
+	void _prepare_positional_shadow_cache(const RenderDataRD *p_render_data, float p_lod_distance_multiplier);
+	void _free_positional_shadow_cache_scratch();
+	bool _append_positional_cached_shadow_pass(
+			const PositionalShadowPassPlan &p_plan,
+			RID p_render_fb,
+			RID p_target_texture,
+			const Rect2i &p_target_rect,
+			const Rect2i &p_copy_rect,
+			uint32_t p_dst_layer,
+			const Projection &p_light_projection,
+			const Transform3D &p_light_transform,
+			float p_zfar,
+			bool p_reverse_cull_face,
+			bool p_using_dual_paraboloid,
+			bool p_using_dual_paraboloid_flip,
+			bool p_use_pancake,
+			float p_lod_distance_multiplier,
+			float p_screen_mesh_lod_threshold,
+			bool p_flip_y,
+			RenderingServerTypes::RenderInfo *p_render_info,
+			const Size2i &p_viewport_size,
+			const Transform3D &p_main_cam_transform);
+
 	struct DirectionalCascadeCache {
 		ObjectID buffers;
 		uint32_t visible_layers = 0;
@@ -1042,7 +1094,7 @@ private:
 	uint64_t directional_shadow_cache_frame = 0;
 	void _invalidate_directional_shadow_cache();
 
-	void _render_shadow_pass(RID p_light, RID p_shadow_atlas, int p_pass, const PagedArray<RenderGeometryInstance *> &p_instances, float p_lod_distance_multiplier = 0, float p_screen_mesh_lod_threshold = 0.0, bool p_open_pass = true, bool p_close_pass = true, bool p_clear_region = true, RenderingServerTypes::RenderInfo *p_render_info = nullptr, const Size2i &p_viewport_size = Size2i(1, 1), const Transform3D &p_main_cam_transform = Transform3D());
+	void _render_shadow_pass(RID p_light, RID p_shadow_atlas, int p_pass, const PagedArray<RenderGeometryInstance *> &p_instances, float p_lod_distance_multiplier = 0, float p_screen_mesh_lod_threshold = 0.0, bool p_open_pass = true, bool p_close_pass = true, bool p_clear_region = true, RenderingServerTypes::RenderInfo *p_render_info = nullptr, const Size2i &p_viewport_size = Size2i(1, 1), const Transform3D &p_main_cam_transform = Transform3D(), int p_render_shadow_index = -1);
 	void _render_shadow_begin();
 	void _render_shadow_append(RID p_framebuffer, const PagedArray<RenderGeometryInstance *> &p_instances, const Projection &p_projection, const Transform3D &p_transform, float p_zfar, float p_bias, float p_normal_bias, bool p_reverse_cull_face, bool p_use_dp, bool p_use_dp_flip, bool p_use_pancake, float p_lod_distance_multiplier = 0.0, float p_screen_mesh_lod_threshold = 0.0, const Rect2i &p_rect = Rect2i(), bool p_flip_y = false, bool p_clear_region = true, bool p_begin = true, bool p_end = true, RenderingServerTypes::RenderInfo *p_render_info = nullptr, const Size2i &p_viewport_size = Size2i(1, 1), const Transform3D &p_main_cam_transform = Transform3D(), bool p_far_shadow_pass = false);
 	void _render_shadow_process();
