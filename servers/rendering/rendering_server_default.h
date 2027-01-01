@@ -83,12 +83,13 @@ class RenderingServerDefault : public RenderingServer {
 	WorkerThreadPool::TaskID server_task_id = WorkerThreadPool::INVALID_TASK_ID;
 	bool exit = false;
 	bool create_thread = false;
+	ObjectID shadow_frame_owner;
 
 	void _assign_mt_ids(WorkerThreadPool::TaskID p_pump_task_id);
 	void _thread_exit();
 	void _thread_loop();
 
-	void _draw(bool p_swap_buffers, double frame_step, void *p_frame_token);
+	void _draw(bool p_swap_buffers, double frame_step, void *p_frame_token, bool p_shadow_prep);
 	void _run_post_draw_steps();
 	void _init();
 	void _finish();

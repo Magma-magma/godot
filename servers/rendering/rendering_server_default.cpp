@@ -30,6 +30,7 @@
 
 #include "rendering_server_default.h"
 
+#include "core/config/engine.h"
 #include "core/object/callable_mp.h"
 #include "core/os/os.h"
 #include "core/profiling/profiling.h"
@@ -38,6 +39,7 @@
 #include "servers/rendering/renderer_scene_cull.h"
 #include "servers/rendering/rendering_device.h"
 #include "servers/rendering/rendering_server_globals.h"
+#include "servers/rendering/shadow_prep.h"
 
 #ifndef XR_DISABLED
 #include "servers/xr/xr_server.h"
@@ -77,7 +79,7 @@ void RenderingServerDefault::request_frame_drawn_callback(const Callable &p_call
 	frame_drawn_callbacks.push_back(p_callable);
 }
 
-void RenderingServerDefault::_draw(bool p_swap_buffers, double frame_step, void *p_frame_token) {
+void RenderingServerDefault::_draw(bool p_swap_buffers, double frame_step, void *p_frame_token, bool p_shadow_prep) {
 #ifdef STREAMLINE_ENABLED
 	StreamlineContext::get().render_token = (sl::FrameToken *)p_frame_token;
 #endif
@@ -114,7 +116,9 @@ void RenderingServerDefault::_draw(bool p_swap_buffers, double frame_step, void 
 	RSG::scene->render_probes();
 
 	GodotProfileZoneGrouped(_profile_zone, "viewport->draw_viewports");
+	ShadowPrep::enabled = p_shadow_prep;
 	RSG::viewport->draw_viewports(p_swap_buffers);
+	ShadowPrep::enabled = false;
 
 	GodotProfileZoneGrouped(_profile_zone, "canvas_render->update");
 	RSG::canvas_render->update();
@@ -298,6 +302,9 @@ void RenderingServerDefault::init() {
 
 void RenderingServerDefault::finish() {
 	if (create_thread) {
+		if (shadow_frame_owner.is_valid()) {
+			sync();
+		}
 		command_queue.push(this, &RenderingServerDefault::_finish);
 		command_queue.push(this, &RenderingServerDefault::_thread_exit);
 		if (server_task_id != WorkerThreadPool::INVALID_TASK_ID) {
@@ -377,7 +384,8 @@ void RenderingServerDefault::sdfgi_set_debug_probe_select(const Vector3 &p_posit
 
 void RenderingServerDefault::set_print_gpu_profile(bool p_enable) {
 	RSG::utilities->capturing_timestamps = p_enable;
-	print_gpu_profile = p_enable;
+	// Benchmarks read the per-frame timestamps directly. Avoid periodic console I/O.
+	print_gpu_profile = p_enable && OS::get_singleton()->get_environment("HAKUREI_TIMESTAMPS_ONLY") != "1";
 }
 
 RID RenderingServerDefault::get_test_cube() {
@@ -451,6 +459,13 @@ void RenderingServerDefault::set_physics_interpolation_enabled(bool p_enabled) {
 void RenderingServerDefault::sync() {
 	if (create_thread) {
 		command_queue.sync();
+		if (Thread::is_main_thread() && shadow_frame_owner.is_valid()) {
+			Object *scheduler = ObjectDB::get_instance(shadow_frame_owner);
+			shadow_frame_owner = ObjectID();
+			if (scheduler) {
+				scheduler->call(SNAME("_release_shadow_frame"));
+			}
+		}
 	} else {
 		command_queue.flush_all(); // Flush all pending from other threads.
 	}
@@ -467,9 +482,18 @@ void RenderingServerDefault::draw(bool p_present, double frame_step) {
 	frame_token = StreamlineContext::get().last_token;
 #endif
 	if (create_thread) {
-		command_queue.push(this, &RenderingServerDefault::_draw, p_present, frame_step, frame_token);
+		static const bool use_shadow_task = OS::get_singleton()->get_environment("HAKUREI_SHADOW_TASK") == "1";
+		if (use_shadow_task && !shadow_frame_owner.is_valid() && WorkerThreadPool::get_singleton()->get_thread_count() > 1 &&
+				Engine::get_singleton()->has_singleton(SNAME("WorldTasks"))) {
+			Object *scheduler = Engine::get_singleton()->get_singleton_object(SNAME("WorldTasks"));
+			if (scheduler->has_method(SNAME("_acquire_shadow_frame")) && scheduler->has_method(SNAME("_release_shadow_frame")) &&
+					bool(scheduler->call(SNAME("_acquire_shadow_frame")))) {
+				shadow_frame_owner = scheduler->get_instance_id();
+			}
+		}
+		command_queue.push(this, &RenderingServerDefault::_draw, p_present, frame_step, frame_token, shadow_frame_owner.is_valid());
 	} else {
-		_draw(p_present, frame_step, frame_token);
+		_draw(p_present, frame_step, frame_token, false);
 	}
 }
 
