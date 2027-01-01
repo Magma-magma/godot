@@ -19,10 +19,12 @@
 #define FLAG_NORMAL (1 << 7)
 #define FLAG_USE_SRC_SECTION (1 << 8)
 
+#ifndef MODE_COPY_DEPTH
 #ifdef USE_MULTIVIEW
 layout(location = 0) out vec3 uv_interp;
 #else
 layout(location = 0) out vec2 uv_interp;
+#endif
 #endif
 
 layout(push_constant, std430) uniform Params {
@@ -37,17 +39,20 @@ params;
 
 void main() {
 	vec2 base_arr[4] = vec2[](vec2(0.0, 0.0), vec2(0.0, 1.0), vec2(1.0, 1.0), vec2(1.0, 0.0));
-	uv_interp.xy = base_arr[gl_VertexIndex];
+	vec2 vpos = base_arr[gl_VertexIndex];
+#ifndef MODE_COPY_DEPTH
+	uv_interp.xy = vpos;
 #ifdef USE_MULTIVIEW
 	uv_interp.z = ViewIndex;
 #endif
-	vec2 vpos = uv_interp.xy;
+#endif
 	if (bool(params.flags & FLAG_USE_SECTION)) {
 		vpos = params.section.xy + vpos * params.section.zw;
 	}
 
 	gl_Position = vec4(vpos * 2.0 - 1.0, 0.0, 1.0);
 
+#ifndef MODE_COPY_DEPTH
 	if (bool(params.flags & FLAG_FLIP_Y)) {
 		uv_interp.y = 1.0 - uv_interp.y;
 	}
@@ -55,6 +60,7 @@ void main() {
 	if (bool(params.flags & FLAG_USE_SRC_SECTION)) {
 		uv_interp.xy = params.section.xy + uv_interp.xy * params.section.zw;
 	}
+#endif
 }
 
 #[fragment]
@@ -81,6 +87,15 @@ layout(push_constant, std430) uniform Params {
 	vec4 color;
 }
 params;
+
+#ifdef MODE_COPY_DEPTH
+layout(set = 0, binding = 0) uniform sampler2D source_depth;
+
+void main() {
+	ivec2 coord = ivec2(gl_FragCoord.xy) + ivec2(round(params.section.xy));
+	gl_FragDepth = texelFetch(source_depth, coord, 0).r;
+}
+#else
 
 #ifndef MODE_SET_COLOR
 #ifdef USE_MULTIVIEW
@@ -192,3 +207,4 @@ void main() {
 	frag_color = color / params.luminance_multiplier;
 #endif // MODE_SET_COLOR
 }
+#endif // MODE_COPY_DEPTH

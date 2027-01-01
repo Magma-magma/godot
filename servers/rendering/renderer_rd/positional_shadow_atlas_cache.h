@@ -68,6 +68,36 @@ public:
 		float coverage = 0.0f;
 		uint64_t elapsed_msec = 0;
 		uint64_t default_tolerance_msec = 500;
+		bool renderer_supports_cache = true;
+	};
+
+	struct DrawBatchKey {
+		uint64_t key1 = 0;
+		uint64_t key2 = 0;
+		uint32_t mirror_spec = 0;
+
+		bool operator<(const DrawBatchKey &p_other) const {
+			if (key2 != p_other.key2) {
+				return key2 < p_other.key2;
+			}
+			if (key1 != p_other.key1) {
+				return key1 < p_other.key1;
+			}
+			return mirror_spec < p_other.mirror_spec;
+		}
+
+		bool operator==(const DrawBatchKey &p_other) const {
+			return key1 == p_other.key1 && key2 == p_other.key2 && mirror_spec == p_other.mirror_spec;
+		}
+	};
+
+	struct DrawBatch {
+		DrawBatchKey key;
+		uint32_t count = 1;
+
+		bool operator<(const DrawBatch &p_other) const {
+			return key < p_other.key;
+		}
 	};
 
 	struct SliceKey {
@@ -162,17 +192,21 @@ public:
 	struct PassPlanInput {
 		SliceDescriptor desc;
 		LocalVector<StaticCasterRecord> static_casters;
+		LocalVector<DrawBatch> static_draw_batches;
+		LocalVector<DrawBatch> dynamic_draw_batches;
 		float screen_coverage = 0.0f;
 		uint32_t static_instance_count = 0;
 		uint32_t static_draw_count = 0;
 		uint32_t static_primitive_count = 0;
 		uint32_t dynamic_instance_count = 0;
+		bool defer_hit_draw_accounting = false;
 	};
 
 	struct PassPlanDecision {
 		SliceAction action = SliceAction::FULL_REDRAW;
 		RID static_depth_texture;
 		uint64_t slice_bytes = 0;
+		uint32_t rebuild_priority_rank = UINT32_MAX;
 	};
 
 	struct Stats {
@@ -209,22 +243,48 @@ private:
 	struct SliceEntry {
 		SliceDescriptor desc;
 		LocalVector<StaticCasterRecord> casters;
+		LocalVector<DrawBatch> static_draw_batches;
 		RID depth_texture;
 		Size2i tex_size;
 		RD::DataFormat tex_format = RD::DATA_FORMAT_MAX;
 		uint64_t tex_bytes = 0;
 		uint64_t last_used_frame = 0;
 		uint32_t deferred_frames = 0;
+		uint32_t pending_deferred_frames = 0;
 		uint32_t cached_static_draw_count = 0;
 		uint32_t cached_static_primitive_count = 0;
 		uint32_t cached_static_instance_count = 0;
 		bool casters_sorted = false;
+		bool pending_rebuild = false;
 		bool valid = false;
 
 		bool matches_casters_ordered(const LocalVector<StaticCasterRecord> &p_current) const;
 	};
 
+	struct EnvOverrides {
+		bool initialized = false;
+		bool has_enabled = false;
+		bool enabled = false;
+		bool has_rebuild_budget_slices = false;
+		uint32_t rebuild_budget_slices = 0;
+		bool has_rebuild_budget_msec = false;
+		float rebuild_budget_msec = 0.0f;
+		bool has_hysteresis_margin = false;
+		float hysteresis_margin = 0.0f;
+		bool has_hysteresis_msec = false;
+		uint64_t hysteresis_msec = 0;
+		bool has_max_vram_bytes = false;
+		uint64_t max_vram_bytes = 0;
+		bool has_settle_frames = false;
+		uint32_t settle_frames = 0;
+		bool has_trace = false;
+		bool trace = false;
+		bool has_trace_interval_frames = false;
+		uint32_t trace_interval_frames = 60;
+	};
+
 	Config config;
+	EnvOverrides env_overrides;
 	TextureOps texture_ops;
 	HashMap<SliceKey, SliceEntry, SliceKeyHasher> slices;
 
@@ -237,11 +297,15 @@ private:
 	uint64_t frame_rebuild_usec = 0;
 	uint64_t vram_bytes = 0;
 	uint64_t active_slices = 0;
+	uint32_t synced_project_settings_version = 0;
+	uint64_t runtime_settings_refresh_count = 0;
 	mutable bool summary_printed = false;
 
+	void _load_env_overrides();
 	RID _create_texture(const Size2i &p_size, RD::DataFormat p_format, bool p_is_cubemap_slice);
 	void _free_texture(RID p_texture);
 	void _release_entry_texture(SliceEntry &p_entry);
+	void _enforce_vram_budget(uint64_t p_protected_frame);
 	bool _evict_for_budget(uint64_t p_needed_bytes, const SliceKey &p_protected_key);
 	bool _ensure_entry_texture(SliceEntry &p_entry, const SliceDescriptor &p_desc);
 
@@ -249,10 +313,14 @@ public:
 	static Config load_config_from_project_settings();
 	static bool should_reallocate_slot(const Config &p_config, const HysteresisQuery &p_query);
 	static uint64_t estimate_texture_bytes(const Size2i &p_size, RD::DataFormat p_format);
+	static void normalize_draw_batches(LocalVector<DrawBatch> &r_batches);
+	static uint32_t compute_saved_draw_calls(const LocalVector<DrawBatch> &p_static_batches, const LocalVector<DrawBatch> &p_dynamic_batches, uint32_t p_max_repeats = (1u << 20) - 1u);
 
 	PositionalShadowAtlasCache() = default;
 	~PositionalShadowAtlasCache();
 
+	void init_from_project_settings();
+	void reload_env_overrides();
 	void set_config(const Config &p_config);
 	const Config &get_config() const { return config; }
 	bool is_enabled() const { return config.enabled; }
@@ -261,6 +329,9 @@ public:
 	void begin_frame(uint64_t p_frame);
 	void plan_passes(uint64_t p_frame, LocalVector<PassPlanInput> &p_inputs, LocalVector<PassPlanDecision> &r_decisions);
 	void set_slice_static_metrics(const SliceKey &p_key, uint32_t p_draws, uint32_t p_primitives, uint32_t p_instances);
+	void set_slice_static_metrics(const SliceKey &p_key, const LocalVector<DrawBatch> &p_static_batches, uint32_t p_primitives, uint32_t p_instances);
+	uint32_t record_hit_dynamic_batches(const SliceKey &p_key, const LocalVector<DrawBatch> &p_dynamic_batches);
+	void commit_rebuild(const SliceKey &p_key);
 	void downgrade_rebuild_to_fallback(const SliceKey &p_key);
 	void record_rebuild_time_usec(uint64_t p_elapsed_usec);
 	bool is_within_time_budget() const;
@@ -277,6 +348,8 @@ public:
 	const Stats &get_frame_stats() const { return frame_stats; }
 	uint64_t get_active_slice_count() const { return active_slices; }
 	uint64_t get_vram_bytes() const { return vram_bytes; }
+	uint32_t get_slice_deferred_frames(const SliceKey &p_key) const;
+	uint64_t get_runtime_settings_refresh_count() const { return runtime_settings_refresh_count; }
 
 	void maybe_print_trace(uint64_t p_frame) const;
 	void print_summary_trace() const;

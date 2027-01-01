@@ -456,6 +456,7 @@ private:
 
 	RID_Owner<ShadowAtlas> shadow_atlas_owner;
 	PositionalShadowAtlasCache positional_shadow_cache;
+	bool positional_shadow_static_cache_supported = false;
 
 	void _update_shadow_atlas(ShadowAtlas *shadow_atlas);
 
@@ -1224,7 +1225,12 @@ public:
 
 	PositionalShadowAtlasCache &get_positional_shadow_cache() { return positional_shadow_cache; }
 	const PositionalShadowAtlasCache &get_positional_shadow_cache() const { return positional_shadow_cache; }
+	void set_positional_shadow_static_cache_supported(bool p_supported) { positional_shadow_static_cache_supported = p_supported; }
+	bool is_positional_shadow_static_cache_supported() const { return positional_shadow_static_cache_supported; }
 	virtual bool positional_shadow_static_cache_is_enabled() override {
+		if (!positional_shadow_static_cache_supported) {
+			return false;
+		}
 		positional_shadow_cache.sync_runtime_settings();
 		return positional_shadow_cache.is_enabled();
 	}

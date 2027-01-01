@@ -1376,7 +1376,13 @@ bool RenderingDeviceDriverD3D12::_unordered_access_supported_by_format(DataForma
 		case DATA_FORMAT_A2B10G10R10_SINT_PACK32:
 		case DATA_FORMAT_B10G11R11_UFLOAT_PACK32:
 		case DATA_FORMAT_E5B9G9R9_UFLOAT_PACK32:
+		case DATA_FORMAT_D16_UNORM:
 		case DATA_FORMAT_X8_D24_UNORM_PACK32:
+		case DATA_FORMAT_D32_SFLOAT:
+		case DATA_FORMAT_S8_UINT:
+		case DATA_FORMAT_D16_UNORM_S8_UINT:
+		case DATA_FORMAT_D24_UNORM_S8_UINT:
+		case DATA_FORMAT_D32_SFLOAT_S8_UINT:
 		case DATA_FORMAT_R10X6_UNORM_PACK16:
 		case DATA_FORMAT_R10X6G10X6_UNORM_2PACK16:
 		case DATA_FORMAT_R10X6G10X6B10X6A10X6_UNORM_4PACK16:
@@ -1405,7 +1411,7 @@ bool RenderingDeviceDriverD3D12::_unordered_access_supported_by_format(DataForma
 
 RDD::TextureSamples RenderingDeviceDriverD3D12::texture_get_nearest_supported_samples(const TextureFormat &p_format) {
 	bool depth_stencil = p_format.usage_bits & TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
-	bool unordered_access = (p_format.usage_bits & TEXTURE_USAGE_STORAGE_BIT) || (!(p_format.usage_bits & TEXTURE_USAGE_COLOR_ATTACHMENT_BIT) && (p_format.usage_bits & TEXTURE_USAGE_CAN_COPY_TO_BIT) && _unordered_access_supported_by_format(p_format.format));
+	bool unordered_access = (p_format.usage_bits & TEXTURE_USAGE_STORAGE_BIT) || (!(p_format.usage_bits & (TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) && (p_format.usage_bits & TEXTURE_USAGE_CAN_COPY_TO_BIT) && _unordered_access_supported_by_format(p_format.format));
 	if (unordered_access) {
 		// No MSAA in D3D12 if storage. May have become possible recently where supported, though.
 		return TEXTURE_SAMPLES_1;
@@ -1484,7 +1490,7 @@ RDD::TextureID RenderingDeviceDriverD3D12::texture_create(const TextureFormat &p
 	// Usage.
 	if ((p_format.usage_bits & TEXTURE_USAGE_COLOR_ATTACHMENT_BIT)) {
 		resource_desc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
-	} else {
+	} else if (!(p_format.usage_bits & TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) {
 		if ((p_format.usage_bits & TEXTURE_USAGE_CAN_COPY_TO_BIT) && _unordered_access_supported_by_format(p_format.format)) {
 			resource_desc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS; // For clearing via UAV.
 		}

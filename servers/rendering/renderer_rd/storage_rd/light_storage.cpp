@@ -48,7 +48,7 @@ LightStorage *LightStorage::get_singleton() {
 LightStorage::LightStorage() {
 	singleton = this;
 	prioritize_local_shadows = GLOBAL_GET("rendering/lights_and_shadows/positional_shadow/prioritize_nearby_lights");
-	positional_shadow_cache.set_config(PositionalShadowAtlasCache::load_config_from_project_settings());
+	positional_shadow_cache.init_from_project_settings();
 
 	TextureStorage *texture_storage = TextureStorage::get_singleton();
 
@@ -2891,7 +2891,7 @@ bool LightStorage::shadow_atlas_update_light(RID p_atlas, RID p_light_instance, 
 		old_slot.last_coverage = p_coverage;
 
 		const uint64_t elapsed_msec = tick >= old_slot.alloc_tick ? (tick - old_slot.alloc_tick) : 0;
-		if (shadow_atlas->ranked) {
+		if (shadow_atlas->ranked || !positional_shadow_static_cache_supported) {
 			should_realloc = shadow_atlas->quadrants[old_quadrant].subdivision != (uint32_t)best_subdiv && (elapsed_msec > shadow_atlas_realloc_tolerance_msec);
 		} else {
 			PositionalShadowAtlasCache::HysteresisQuery hq;
@@ -2901,6 +2901,7 @@ bool LightStorage::shadow_atlas_update_light(RID p_atlas, RID p_light_instance, 
 			hq.coverage = p_coverage;
 			hq.elapsed_msec = elapsed_msec;
 			hq.default_tolerance_msec = shadow_atlas_realloc_tolerance_msec;
+			hq.renderer_supports_cache = positional_shadow_static_cache_supported;
 			should_realloc = PositionalShadowAtlasCache::should_reallocate_slot(positional_shadow_cache.get_config(), hq);
 		}
 		should_redraw = old_slot.version != p_light_version;

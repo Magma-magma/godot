@@ -121,6 +121,63 @@ constexpr uint32_t SHADOW_SLICE_USAGE_BITS =
 		RD::TEXTURE_USAGE_CAN_COPY_TO_BIT |
 		RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT;
 
+bool _slice_key_less(const PositionalShadowAtlasCache::SliceKey &p_a, const PositionalShadowAtlasCache::SliceKey &p_b) {
+	if (p_a.atlas_id != p_b.atlas_id) {
+		return p_a.atlas_id < p_b.atlas_id;
+	}
+	if (p_a.quadrant != p_b.quadrant) {
+		return p_a.quadrant < p_b.quadrant;
+	}
+	if (p_a.slot != p_b.slot) {
+		return p_a.slot < p_b.slot;
+	}
+	if (p_a.pass != p_b.pass) {
+		return p_a.pass < p_b.pass;
+	}
+	return p_a.is_cubemap < p_b.is_cubemap;
+}
+
+bool _draw_batches_are_normalized(const LocalVector<PositionalShadowAtlasCache::DrawBatch> &p_batches) {
+	for (uint32_t i = 0; i < p_batches.size(); i++) {
+		if (p_batches[i].count == 0) {
+			return false;
+		}
+		if (i > 0 && !(p_batches[i - 1].key < p_batches[i].key)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+uint32_t _compute_saved_draw_calls_normalized(
+		const LocalVector<PositionalShadowAtlasCache::DrawBatch> &p_static_batches,
+		const LocalVector<PositionalShadowAtlasCache::DrawBatch> &p_dynamic_batches,
+		uint32_t p_max_repeats) {
+	const uint32_t max_repeats = MAX(1u, p_max_repeats);
+	uint32_t saved = 0;
+	uint32_t d_idx = 0;
+	for (uint32_t s_idx = 0; s_idx < p_static_batches.size(); s_idx++) {
+		const PositionalShadowAtlasCache::DrawBatch &sb = p_static_batches[s_idx];
+		if (sb.count == 0) {
+			continue;
+		}
+		while (d_idx < p_dynamic_batches.size() && p_dynamic_batches[d_idx].key < sb.key) {
+			d_idx++;
+		}
+		uint32_t dyn_count = 0;
+		if (d_idx < p_dynamic_batches.size() && p_dynamic_batches[d_idx].key == sb.key) {
+			dyn_count = p_dynamic_batches[d_idx].count;
+		}
+		const uint64_t full_total = uint64_t(sb.count) + uint64_t(dyn_count);
+		const uint64_t full_draws = (full_total + max_repeats - 1u) / max_repeats;
+		const uint64_t dyn_draws = dyn_count > 0 ? (uint64_t(dyn_count) + max_repeats - 1u) / max_repeats : 0u;
+		if (full_draws > dyn_draws) {
+			saved += uint32_t(full_draws - dyn_draws);
+		}
+	}
+	return saved;
+}
+
 } // namespace PositionalShadowAtlasCacheInternal
 
 using namespace PositionalShadowAtlasCacheInternal;
@@ -190,7 +247,7 @@ bool PositionalShadowAtlasCache::should_reallocate_slot(const Config &p_config, 
 		return false;
 	}
 
-	if (!p_config.enabled) {
+	if (!p_config.enabled || !p_query.renderer_supports_cache) {
 		return p_query.elapsed_msec > p_query.default_tolerance_msec;
 	}
 
@@ -219,6 +276,113 @@ uint64_t PositionalShadowAtlasCache::estimate_texture_bytes(const Size2i &p_size
 	return uint64_t(p_size.width) * uint64_t(p_size.height) * uint64_t(_depth_format_bytes_per_pixel(p_format));
 }
 
+void PositionalShadowAtlasCache::normalize_draw_batches(LocalVector<DrawBatch> &r_batches) {
+	if (r_batches.is_empty()) {
+		return;
+	}
+	if (r_batches.size() > 1) {
+		SortArray<DrawBatch> sorter;
+		sorter.sort(r_batches.ptr(), r_batches.size());
+	}
+	uint32_t write_idx = 0;
+	for (uint32_t i = 0; i < r_batches.size(); i++) {
+		if (r_batches[i].count == 0) {
+			continue;
+		}
+		if (write_idx > 0 && r_batches[write_idx - 1].key == r_batches[i].key) {
+			r_batches[write_idx - 1].count += r_batches[i].count;
+		} else {
+			r_batches[write_idx++] = r_batches[i];
+		}
+	}
+	r_batches.resize(write_idx);
+}
+
+uint32_t PositionalShadowAtlasCache::compute_saved_draw_calls(const LocalVector<DrawBatch> &p_static_batches, const LocalVector<DrawBatch> &p_dynamic_batches, uint32_t p_max_repeats) {
+	if (p_static_batches.is_empty()) {
+		return 0;
+	}
+	const bool static_ok = _draw_batches_are_normalized(p_static_batches);
+	const bool dyn_ok = _draw_batches_are_normalized(p_dynamic_batches);
+	if (static_ok && dyn_ok) {
+		return _compute_saved_draw_calls_normalized(p_static_batches, p_dynamic_batches, p_max_repeats);
+	}
+	LocalVector<DrawBatch> static_copy;
+	const LocalVector<DrawBatch> *static_ptr = &p_static_batches;
+	if (!static_ok) {
+		static_copy = p_static_batches;
+		normalize_draw_batches(static_copy);
+		static_ptr = &static_copy;
+	}
+	LocalVector<DrawBatch> dyn_copy;
+	const LocalVector<DrawBatch> *dyn_ptr = &p_dynamic_batches;
+	if (!dyn_ok) {
+		dyn_copy = p_dynamic_batches;
+		normalize_draw_batches(dyn_copy);
+		dyn_ptr = &dyn_copy;
+	}
+	return _compute_saved_draw_calls_normalized(*static_ptr, *dyn_ptr, p_max_repeats);
+}
+
+void PositionalShadowAtlasCache::_load_env_overrides() {
+	env_overrides = {};
+	env_overrides.initialized = true;
+	OS *os = OS::get_singleton();
+	if (os == nullptr) {
+		return;
+	}
+	if (os->has_environment("HAKUREI_RENDER_OPT_POSITIONAL_SHADOW_CACHE")) {
+		env_overrides.has_enabled = true;
+		env_overrides.enabled = _parse_env_bool("HAKUREI_RENDER_OPT_POSITIONAL_SHADOW_CACHE", false);
+	}
+	if (os->has_environment("HAKUREI_RENDER_OPT_POSITIONAL_SHADOW_CACHE_BUDGET_SLICES")) {
+		env_overrides.has_rebuild_budget_slices = true;
+		env_overrides.rebuild_budget_slices = _parse_env_uint("HAKUREI_RENDER_OPT_POSITIONAL_SHADOW_CACHE_BUDGET_SLICES", config.rebuild_budget_slices);
+	}
+	if (os->has_environment("HAKUREI_RENDER_OPT_POSITIONAL_SHADOW_CACHE_BUDGET_MSEC")) {
+		env_overrides.has_rebuild_budget_msec = true;
+		env_overrides.rebuild_budget_msec = MAX(0.0f, _parse_env_float("HAKUREI_RENDER_OPT_POSITIONAL_SHADOW_CACHE_BUDGET_MSEC", config.rebuild_budget_msec));
+	}
+	if (os->has_environment("HAKUREI_RENDER_OPT_POSITIONAL_SHADOW_CACHE_HYSTERESIS_MARGIN")) {
+		env_overrides.has_hysteresis_margin = true;
+		env_overrides.hysteresis_margin = CLAMP(_parse_env_float("HAKUREI_RENDER_OPT_POSITIONAL_SHADOW_CACHE_HYSTERESIS_MARGIN", config.hysteresis_margin), 0.0f, 0.5f);
+	}
+	if (os->has_environment("HAKUREI_RENDER_OPT_POSITIONAL_SHADOW_CACHE_HYSTERESIS_MSEC")) {
+		env_overrides.has_hysteresis_msec = true;
+		env_overrides.hysteresis_msec = uint64_t(_parse_env_uint("HAKUREI_RENDER_OPT_POSITIONAL_SHADOW_CACHE_HYSTERESIS_MSEC", uint32_t(config.hysteresis_msec)));
+	}
+	if (os->has_environment("HAKUREI_RENDER_OPT_POSITIONAL_SHADOW_CACHE_MAX_VRAM_MB")) {
+		env_overrides.has_max_vram_bytes = true;
+		const uint32_t env_vram_mb = _parse_env_uint("HAKUREI_RENDER_OPT_POSITIONAL_SHADOW_CACHE_MAX_VRAM_MB", uint32_t(config.max_vram_bytes / (1024ULL * 1024ULL)));
+		env_overrides.max_vram_bytes = uint64_t(env_vram_mb) * 1024ULL * 1024ULL;
+	}
+	if (os->has_environment("HAKUREI_RENDER_OPT_POSITIONAL_SHADOW_CACHE_SETTLE_FRAMES")) {
+		env_overrides.has_settle_frames = true;
+		env_overrides.settle_frames = _parse_env_uint("HAKUREI_RENDER_OPT_POSITIONAL_SHADOW_CACHE_SETTLE_FRAMES", config.settle_frames);
+	}
+	if (os->has_environment("HAKUREI_RENDER_TRACE_POSITIONAL_SHADOW_CACHE")) {
+		env_overrides.has_trace = true;
+		env_overrides.trace = _parse_env_bool("HAKUREI_RENDER_TRACE_POSITIONAL_SHADOW_CACHE", false);
+	}
+	if (os->has_environment("HAKUREI_RENDER_TRACE_POSITIONAL_SHADOW_CACHE_INTERVAL")) {
+		env_overrides.has_trace_interval_frames = true;
+		env_overrides.trace_interval_frames = MAX(1u, _parse_env_uint("HAKUREI_RENDER_TRACE_POSITIONAL_SHADOW_CACHE_INTERVAL", config.trace_interval_frames));
+	}
+}
+
+void PositionalShadowAtlasCache::init_from_project_settings() {
+	_load_env_overrides();
+	set_config(load_config_from_project_settings());
+	if (ProjectSettings *ps = ProjectSettings::get_singleton()) {
+		synced_project_settings_version = ps->get_version();
+	}
+}
+
+void PositionalShadowAtlasCache::reload_env_overrides() {
+	_load_env_overrides();
+	synced_project_settings_version = 0;
+}
+
 PositionalShadowAtlasCache::~PositionalShadowAtlasCache() {
 	clear();
 }
@@ -228,6 +392,8 @@ void PositionalShadowAtlasCache::set_config(const Config &p_config) {
 	config = p_config;
 	if (was_enabled && !config.enabled) {
 		clear();
+	} else if (config.enabled && config.max_vram_bytes > 0 && vram_bytes > config.max_vram_bytes) {
+		_enforce_vram_budget(last_planned_frame != UINT64_MAX ? current_frame : UINT64_MAX);
 	}
 }
 
@@ -278,11 +444,49 @@ void PositionalShadowAtlasCache::_release_entry_texture(SliceEntry &p_entry) {
 	p_entry.tex_bytes = 0;
 	p_entry.valid = false;
 	p_entry.casters.clear();
+	p_entry.static_draw_batches.clear();
 	p_entry.casters_sorted = false;
+	p_entry.pending_deferred_frames = 0;
+	p_entry.pending_rebuild = false;
 	total_stats.active_slices = active_slices;
 	total_stats.vram_bytes = vram_bytes;
 	frame_stats.active_slices = active_slices;
 	frame_stats.vram_bytes = vram_bytes;
+}
+
+void PositionalShadowAtlasCache::_enforce_vram_budget(uint64_t p_protected_frame) {
+	if (config.max_vram_bytes == 0 || vram_bytes <= config.max_vram_bytes) {
+		return;
+	}
+	while (vram_bytes > config.max_vram_bytes) {
+		bool found_victim = false;
+		SliceKey victim_key;
+		uint64_t oldest_frame = UINT64_MAX;
+		for (const KeyValue<SliceKey, SliceEntry> &E : slices) {
+			if (E.value.depth_texture.is_null()) {
+				continue;
+			}
+			// Never free a texture already scheduled for copy/draw in the protected frame.
+			if (p_protected_frame != UINT64_MAX && E.value.last_used_frame == p_protected_frame) {
+				continue;
+			}
+			if (!found_victim || E.value.last_used_frame < oldest_frame || (E.value.last_used_frame == oldest_frame && _slice_key_less(E.key, victim_key))) {
+				found_victim = true;
+				victim_key = E.key;
+				oldest_frame = E.value.last_used_frame;
+			}
+		}
+		if (!found_victim) {
+			break;
+		}
+		SliceEntry *victim = slices.getptr(victim_key);
+		if (victim != nullptr) {
+			_release_entry_texture(*victim);
+			slices.erase(victim_key);
+			total_stats.evictions_vram++;
+			frame_stats.evictions_vram++;
+		}
+	}
 }
 
 bool PositionalShadowAtlasCache::_evict_for_budget(uint64_t p_needed_bytes, const SliceKey &p_protected_key) {
@@ -304,7 +508,7 @@ bool PositionalShadowAtlasCache::_evict_for_budget(uint64_t p_needed_bytes, cons
 			if (E.value.last_used_frame == current_frame) {
 				continue;
 			}
-			if (!found_victim || E.value.last_used_frame < oldest_frame) {
+			if (!found_victim || E.value.last_used_frame < oldest_frame || (E.value.last_used_frame == oldest_frame && _slice_key_less(E.key, victim_key))) {
 				found_victim = true;
 				victim_key = E.key;
 				oldest_frame = E.value.last_used_frame;
@@ -373,6 +577,8 @@ void PositionalShadowAtlasCache::begin_frame(uint64_t p_frame) {
 	frame_stats.vram_bytes = vram_bytes;
 	total_stats.frames_evaluated++;
 	frame_stats.frames_evaluated = 1;
+	// Safely enforce any lowered VRAM cap before any slice is bound for p_frame.
+	_enforce_vram_budget(p_frame);
 }
 
 bool PositionalShadowAtlasCache::is_within_time_budget() const {
@@ -387,13 +593,30 @@ void PositionalShadowAtlasCache::record_rebuild_time_usec(uint64_t p_elapsed_use
 	frame_rebuild_usec += p_elapsed_usec;
 }
 
+void PositionalShadowAtlasCache::commit_rebuild(const SliceKey &p_key) {
+	SliceEntry *entry = slices.getptr(p_key);
+	if (entry == nullptr) {
+		return;
+	}
+	entry->pending_rebuild = false;
+	entry->pending_deferred_frames = 0;
+	entry->deferred_frames = 0;
+}
+
 void PositionalShadowAtlasCache::downgrade_rebuild_to_fallback(const SliceKey &p_key) {
 	SliceEntry *entry = slices.getptr(p_key);
 	if (entry != nullptr) {
 		entry->valid = false;
 		entry->casters.clear();
+		entry->static_draw_batches.clear();
 		entry->casters_sorted = false;
-		entry->deferred_frames++;
+		if (entry->pending_rebuild) {
+			entry->deferred_frames = entry->pending_deferred_frames + 1;
+			entry->pending_deferred_frames = 0;
+			entry->pending_rebuild = false;
+		} else {
+			entry->deferred_frames++;
+		}
 		entry->last_used_frame = current_frame;
 	}
 	if (frame_rebuilds_used > 0) {
@@ -414,44 +637,65 @@ void PositionalShadowAtlasCache::sync_runtime_settings() {
 	if (ps == nullptr) {
 		return;
 	}
-	OS *os = OS::get_singleton();
-	Config updated = config;
-	if (os == nullptr || !os->has_environment("HAKUREI_RENDER_OPT_POSITIONAL_SHADOW_CACHE")) {
-		if (ps->has_setting("rendering/lights_and_shadows/positional_shadow/static_cache_enabled")) {
-			updated.enabled = bool(ps->get_setting_with_override("rendering/lights_and_shadows/positional_shadow/static_cache_enabled"));
-		}
+	if (!env_overrides.initialized) {
+		_load_env_overrides();
 	}
-	if (os == nullptr || !os->has_environment("HAKUREI_RENDER_OPT_POSITIONAL_SHADOW_CACHE_BUDGET_SLICES")) {
-		if (ps->has_setting("rendering/lights_and_shadows/positional_shadow/static_cache_rebuild_budget_slices")) {
+	const uint32_t ps_version = ps->get_version();
+	if (synced_project_settings_version == ps_version) {
+		return;
+	}
+	synced_project_settings_version = ps_version;
+	runtime_settings_refresh_count++;
+
+	Config updated = config;
+	if (env_overrides.has_enabled) {
+		updated.enabled = env_overrides.enabled;
+	} else if (ps->has_setting("rendering/lights_and_shadows/positional_shadow/static_cache_enabled")) {
+		updated.enabled = bool(ps->get_setting_with_override("rendering/lights_and_shadows/positional_shadow/static_cache_enabled"));
+	}
+
+	if (env_overrides.has_trace) {
+		updated.trace = env_overrides.trace;
+	} else if (ps->has_setting("rendering/lights_and_shadows/positional_shadow/static_cache_trace")) {
+		updated.trace = bool(ps->get_setting_with_override("rendering/lights_and_shadows/positional_shadow/static_cache_trace"));
+	}
+
+	if (env_overrides.has_trace_interval_frames) {
+		updated.trace_interval_frames = env_overrides.trace_interval_frames;
+	}
+	if (env_overrides.has_settle_frames) {
+		updated.settle_frames = env_overrides.settle_frames;
+	}
+
+	if (updated.enabled) {
+		if (env_overrides.has_rebuild_budget_slices) {
+			updated.rebuild_budget_slices = env_overrides.rebuild_budget_slices;
+		} else if (ps->has_setting("rendering/lights_and_shadows/positional_shadow/static_cache_rebuild_budget_slices")) {
 			updated.rebuild_budget_slices = uint32_t(MAX(0, int(ps->get_setting_with_override("rendering/lights_and_shadows/positional_shadow/static_cache_rebuild_budget_slices"))));
 		}
-	}
-	if (os == nullptr || !os->has_environment("HAKUREI_RENDER_OPT_POSITIONAL_SHADOW_CACHE_BUDGET_MSEC")) {
-		if (ps->has_setting("rendering/lights_and_shadows/positional_shadow/static_cache_rebuild_budget_msec")) {
+		if (env_overrides.has_rebuild_budget_msec) {
+			updated.rebuild_budget_msec = env_overrides.rebuild_budget_msec;
+		} else if (ps->has_setting("rendering/lights_and_shadows/positional_shadow/static_cache_rebuild_budget_msec")) {
 			updated.rebuild_budget_msec = MAX(0.0f, float(ps->get_setting_with_override("rendering/lights_and_shadows/positional_shadow/static_cache_rebuild_budget_msec")));
 		}
-	}
-	if (os == nullptr || !os->has_environment("HAKUREI_RENDER_OPT_POSITIONAL_SHADOW_CACHE_HYSTERESIS_MARGIN")) {
-		if (ps->has_setting("rendering/lights_and_shadows/positional_shadow/static_cache_hysteresis_margin")) {
+		if (env_overrides.has_hysteresis_margin) {
+			updated.hysteresis_margin = env_overrides.hysteresis_margin;
+		} else if (ps->has_setting("rendering/lights_and_shadows/positional_shadow/static_cache_hysteresis_margin")) {
 			updated.hysteresis_margin = CLAMP(float(ps->get_setting_with_override("rendering/lights_and_shadows/positional_shadow/static_cache_hysteresis_margin")), 0.0f, 0.5f);
 		}
-	}
-	if (os == nullptr || !os->has_environment("HAKUREI_RENDER_OPT_POSITIONAL_SHADOW_CACHE_HYSTERESIS_MSEC")) {
-		if (ps->has_setting("rendering/lights_and_shadows/positional_shadow/static_cache_hysteresis_msec")) {
+		if (env_overrides.has_hysteresis_msec) {
+			updated.hysteresis_msec = env_overrides.hysteresis_msec;
+		} else if (ps->has_setting("rendering/lights_and_shadows/positional_shadow/static_cache_hysteresis_msec")) {
 			updated.hysteresis_msec = uint64_t(MAX(0, int(ps->get_setting_with_override("rendering/lights_and_shadows/positional_shadow/static_cache_hysteresis_msec"))));
 		}
-	}
-	if (os == nullptr || !os->has_environment("HAKUREI_RENDER_OPT_POSITIONAL_SHADOW_CACHE_MAX_VRAM_MB")) {
-		if (ps->has_setting("rendering/lights_and_shadows/positional_shadow/static_cache_max_vram_mb")) {
+		if (env_overrides.has_max_vram_bytes) {
+			updated.max_vram_bytes = env_overrides.max_vram_bytes;
+		} else if (ps->has_setting("rendering/lights_and_shadows/positional_shadow/static_cache_max_vram_mb")) {
 			const uint64_t max_mb = uint64_t(MAX(0, int(ps->get_setting_with_override("rendering/lights_and_shadows/positional_shadow/static_cache_max_vram_mb"))));
 			updated.max_vram_bytes = max_mb * 1024ULL * 1024ULL;
 		}
 	}
-	if (os == nullptr || !os->has_environment("HAKUREI_RENDER_TRACE_POSITIONAL_SHADOW_CACHE")) {
-		if (ps->has_setting("rendering/lights_and_shadows/positional_shadow/static_cache_trace")) {
-			updated.trace = bool(ps->get_setting_with_override("rendering/lights_and_shadows/positional_shadow/static_cache_trace"));
-		}
-	}
+
 	set_config(updated);
 }
 
@@ -505,8 +749,11 @@ void PositionalShadowAtlasCache::plan_passes(uint64_t p_frame, LocalVector<PassP
 				frame_stats.invalidations_caster_change++;
 				existing->valid = false;
 				existing->casters.clear();
+				existing->static_draw_batches.clear();
 				existing->casters_sorted = false;
 				existing->deferred_frames = 0;
+				existing->pending_deferred_frames = 0;
+				existing->pending_rebuild = false;
 			}
 			total_stats.full_redraws_no_static++;
 			frame_stats.full_redraws_no_static++;
@@ -528,6 +775,8 @@ void PositionalShadowAtlasCache::plan_passes(uint64_t p_frame, LocalVector<PassP
 			if (casters_match) {
 				entry->last_used_frame = p_frame;
 				entry->deferred_frames = 0;
+				entry->pending_deferred_frames = 0;
+				entry->pending_rebuild = false;
 
 				r_decisions[i].action = SliceAction::USE_CACHED_STATIC;
 				r_decisions[i].static_depth_texture = entry->depth_texture;
@@ -539,11 +788,18 @@ void PositionalShadowAtlasCache::plan_passes(uint64_t p_frame, LocalVector<PassP
 					total_stats.dynamic_only_redraws++;
 					frame_stats.dynamic_only_redraws++;
 				}
-				const uint32_t draws_skipped = input.static_draw_count > 0 ? input.static_draw_count : entry->cached_static_draw_count;
+				if (!input.defer_hit_draw_accounting) {
+					uint32_t draws_skipped = 0;
+					if (!entry->static_draw_batches.is_empty()) {
+						draws_skipped = compute_saved_draw_calls(entry->static_draw_batches, input.dynamic_draw_batches);
+					} else {
+						draws_skipped = input.static_draw_count > 0 ? input.static_draw_count : entry->cached_static_draw_count;
+					}
+					total_stats.static_draws_skipped += draws_skipped;
+					frame_stats.static_draws_skipped += draws_skipped;
+				}
 				const uint32_t prims_skipped = input.static_primitive_count > 0 ? input.static_primitive_count : entry->cached_static_primitive_count;
 				const uint32_t insts_skipped = input.static_instance_count > 0 ? input.static_instance_count : entry->cached_static_instance_count;
-				total_stats.static_draws_skipped += draws_skipped;
-				frame_stats.static_draws_skipped += draws_skipped;
 				total_stats.static_primitives_skipped += prims_skipped;
 				frame_stats.static_primitives_skipped += prims_skipped;
 				total_stats.static_instances_skipped += insts_skipped;
@@ -581,6 +837,7 @@ void PositionalShadowAtlasCache::plan_passes(uint64_t p_frame, LocalVector<PassP
 		sorter.sort(rebuild_candidates.ptr(), rebuild_candidates.size());
 	}
 
+	uint32_t next_rebuild_rank = 0;
 	for (const RebuildCandidate &cand : rebuild_candidates) {
 		PassPlanInput &input = p_inputs[cand.input_index];
 		SliceEntry &entry = slices[input.desc.key];
@@ -591,13 +848,22 @@ void PositionalShadowAtlasCache::plan_passes(uint64_t p_frame, LocalVector<PassP
 		if (within_slice_budget && within_time_budget && _ensure_entry_texture(entry, input.desc)) {
 			entry.desc = input.desc;
 			SWAP(entry.casters, input.static_casters);
-			entry.cached_static_draw_count = input.static_draw_count;
+			entry.static_draw_batches.clear();
+			if (!input.static_draw_batches.is_empty()) {
+				SWAP(entry.static_draw_batches, input.static_draw_batches);
+				normalize_draw_batches(entry.static_draw_batches);
+				entry.cached_static_draw_count = compute_saved_draw_calls(entry.static_draw_batches, {});
+			} else {
+				entry.cached_static_draw_count = input.static_draw_count;
+			}
 			entry.cached_static_primitive_count = input.static_primitive_count;
 			entry.cached_static_instance_count = input.static_instance_count;
 			entry.casters_sorted = false;
 			entry.valid = true;
 			entry.last_used_frame = p_frame;
+			entry.pending_deferred_frames = entry.deferred_frames;
 			entry.deferred_frames = 0;
+			entry.pending_rebuild = true;
 
 			frame_rebuilds_used++;
 			total_stats.static_rebuilds++;
@@ -606,11 +872,15 @@ void PositionalShadowAtlasCache::plan_passes(uint64_t p_frame, LocalVector<PassP
 			r_decisions[cand.input_index].action = SliceAction::REBUILD_STATIC;
 			r_decisions[cand.input_index].static_depth_texture = entry.depth_texture;
 			r_decisions[cand.input_index].slice_bytes = entry.tex_bytes;
+			r_decisions[cand.input_index].rebuild_priority_rank = next_rebuild_rank++;
 		} else {
 			// Over budget or unable to allocate: never reuse stale depth; fall back to full redraw.
 			entry.valid = false;
 			entry.casters.clear();
+			entry.static_draw_batches.clear();
 			entry.casters_sorted = false;
+			entry.pending_deferred_frames = 0;
+			entry.pending_rebuild = false;
 			if (entry.depth_texture.is_valid() && (entry.tex_size != input.desc.slice_size || entry.tex_format != RD::DataFormat(input.desc.depth_format))) {
 				_release_entry_texture(entry);
 			}
@@ -633,9 +903,46 @@ void PositionalShadowAtlasCache::set_slice_static_metrics(const SliceKey &p_key,
 	if (entry == nullptr || !entry->valid) {
 		return;
 	}
+	entry->static_draw_batches.clear();
 	entry->cached_static_draw_count = p_draws;
 	entry->cached_static_primitive_count = p_primitives;
 	entry->cached_static_instance_count = p_instances;
+}
+
+void PositionalShadowAtlasCache::set_slice_static_metrics(const SliceKey &p_key, const LocalVector<DrawBatch> &p_static_batches, uint32_t p_primitives, uint32_t p_instances) {
+	SliceEntry *entry = slices.getptr(p_key);
+	if (entry == nullptr || !entry->valid) {
+		return;
+	}
+	entry->static_draw_batches = p_static_batches;
+	normalize_draw_batches(entry->static_draw_batches);
+	entry->cached_static_draw_count = compute_saved_draw_calls(entry->static_draw_batches, {});
+	entry->cached_static_primitive_count = p_primitives;
+	entry->cached_static_instance_count = p_instances;
+}
+
+uint32_t PositionalShadowAtlasCache::record_hit_dynamic_batches(const SliceKey &p_key, const LocalVector<DrawBatch> &p_dynamic_batches) {
+	SliceEntry *entry = slices.getptr(p_key);
+	if (entry == nullptr || !entry->valid) {
+		return 0;
+	}
+	uint32_t saved = 0;
+	if (!entry->static_draw_batches.is_empty()) {
+		saved = compute_saved_draw_calls(entry->static_draw_batches, p_dynamic_batches);
+	} else if (p_dynamic_batches.is_empty()) {
+		saved = entry->cached_static_draw_count;
+	}
+	total_stats.static_draws_skipped += saved;
+	frame_stats.static_draws_skipped += saved;
+	return saved;
+}
+
+uint32_t PositionalShadowAtlasCache::get_slice_deferred_frames(const SliceKey &p_key) const {
+	const SliceEntry *entry = slices.getptr(p_key);
+	if (entry == nullptr) {
+		return 0;
+	}
+	return entry->deferred_frames;
 }
 
 void PositionalShadowAtlasCache::invalidate_slice(const SliceKey &p_key) {
@@ -645,7 +952,10 @@ void PositionalShadowAtlasCache::invalidate_slice(const SliceKey &p_key) {
 	}
 	entry->valid = false;
 	entry->casters.clear();
+	entry->static_draw_batches.clear();
 	entry->casters_sorted = false;
+	entry->pending_deferred_frames = 0;
+	entry->pending_rebuild = false;
 }
 
 void PositionalShadowAtlasCache::invalidate_slot(uint64_t p_atlas_id, uint8_t p_quadrant, uint32_t p_slot) {
@@ -712,26 +1022,31 @@ void PositionalShadowAtlasCache::free_atlas(uint64_t p_atlas_id) {
 }
 
 void PositionalShadowAtlasCache::evict_idle(uint64_t p_current_frame) {
-	if (config.idle_evict_frames == 0 || slices.is_empty()) {
+	if (slices.is_empty()) {
 		return;
 	}
-	LocalVector<SliceKey> to_erase;
-	for (const KeyValue<SliceKey, SliceEntry> &E : slices) {
-		if (p_current_frame > E.value.last_used_frame && (p_current_frame - E.value.last_used_frame) > config.idle_evict_frames) {
-			to_erase.push_back(E.key);
-		}
-	}
-	for (const SliceKey &key : to_erase) {
-		SliceEntry *entry = slices.getptr(key);
-		if (entry != nullptr) {
-			const bool had_texture = entry->depth_texture.is_valid();
-			_release_entry_texture(*entry);
-			slices.erase(key);
-			if (had_texture) {
-				total_stats.evictions_idle++;
-				frame_stats.evictions_idle++;
+	if (config.idle_evict_frames > 0) {
+		LocalVector<SliceKey> to_erase;
+		for (const KeyValue<SliceKey, SliceEntry> &E : slices) {
+			if (p_current_frame > E.value.last_used_frame && (p_current_frame - E.value.last_used_frame) > config.idle_evict_frames) {
+				to_erase.push_back(E.key);
 			}
 		}
+		for (const SliceKey &key : to_erase) {
+			SliceEntry *entry = slices.getptr(key);
+			if (entry != nullptr) {
+				const bool had_texture = entry->depth_texture.is_valid();
+				_release_entry_texture(*entry);
+				slices.erase(key);
+				if (had_texture) {
+					total_stats.evictions_idle++;
+					frame_stats.evictions_idle++;
+				}
+			}
+		}
+	}
+	if (config.max_vram_bytes > 0 && vram_bytes > config.max_vram_bytes) {
+		_enforce_vram_budget(p_current_frame);
 	}
 }
 

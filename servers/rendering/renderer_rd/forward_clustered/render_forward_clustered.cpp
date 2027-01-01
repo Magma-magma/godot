@@ -2399,6 +2399,7 @@ void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, boo
 		}
 
 		_prepare_positional_shadow_cache(p_render_data, lod_distance_multiplier);
+		_execute_positional_shadow_rebuilds(p_render_data, lod_distance_multiplier, viewport_size);
 
 		if (p_render_data->cube_shadows.size()) {
 			RENDER_TIMESTAMP("Render OmniLight Shadows");
@@ -2608,6 +2609,10 @@ void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, boo
 			}
 
 			_render_shadow_process();
+		}
+
+		if (!positional_shadow_plans.is_empty()) {
+			light_storage->get_positional_shadow_cache().maybe_print_trace(RSG::rasterizer->get_frame_number());
 		}
 
 		if (render_gi) {
@@ -4591,25 +4596,33 @@ void RenderForwardClustered::_render_shadow_end() {
 		if (!shadow_pass.positional_copy_before_draw) {
 			continue;
 		}
-		const Vector3 dst(shadow_pass.positional_copy_rect.position.x, shadow_pass.positional_copy_rect.position.y, 0);
-		const Vector3 copy_size(shadow_pass.positional_copy_rect.size.x, shadow_pass.positional_copy_rect.size.y, 1);
-		const Error copy_err = RD::get_singleton()->texture_copy(
-				shadow_pass.positional_static_depth,
-				shadow_pass.positional_target_texture,
-				Vector3(0, 0, 0),
-				dst,
-				copy_size,
-				0,
-				0,
-				0,
-				shadow_pass.positional_dst_layer);
-		if (copy_err != OK) {
-			ERR_PRINT_ONCE("Positional shadow atlas static cache copy failed; invalidating cached slice.");
-			RendererRD::LightStorage::get_singleton()->get_positional_shadow_cache().invalidate_slice(shadow_pass.positional_slice_key);
-			shadow_pass.positional_copy_before_draw = false;
-			if (shadow_pass.element_count > 0) {
-				shadow_pass.clear_depth = true;
+		if (shadow_pass.positional_copy_whole_subresource || supports_subregion_depth_copy) {
+			const Vector3 dst(shadow_pass.positional_copy_rect.position.x, shadow_pass.positional_copy_rect.position.y, 0);
+			const Vector3 copy_size(shadow_pass.positional_copy_rect.size.x, shadow_pass.positional_copy_rect.size.y, 1);
+			const Error copy_err = RD::get_singleton()->texture_copy(
+					shadow_pass.positional_static_depth,
+					shadow_pass.positional_target_texture,
+					Vector3(0, 0, 0),
+					dst,
+					copy_size,
+					0,
+					0,
+					0,
+					shadow_pass.positional_dst_layer);
+			if (copy_err != OK) {
+				ERR_PRINT_ONCE("Positional shadow atlas static cache copy failed; invalidating cached slice.");
+				RendererRD::LightStorage::get_singleton()->get_positional_shadow_cache().invalidate_slice(shadow_pass.positional_slice_key);
+				shadow_pass.positional_copy_before_draw = false;
+				if (shadow_pass.element_count > 0) {
+					shadow_pass.clear_depth = true;
+				}
 			}
+		} else {
+			copy_effects->copy_depth_region(
+					shadow_pass.positional_static_depth,
+					shadow_pass.framebuffer,
+					Vector2i(0, 0),
+					shadow_pass.positional_copy_rect);
 		}
 	}
 
@@ -4626,21 +4639,35 @@ void RenderForwardClustered::_render_shadow_end() {
 			_render_list_with_draw_list(&render_list_parameters, shadow_pass.framebuffer, shadow_pass.clear_depth ? RD::DRAW_CLEAR_DEPTH : RD::DRAW_DEFAULT_ALL, Vector<Color>(), 0.0f, 0, shadow_pass.rect);
 		}
 		if (shadow_pass.positional_copy_after_draw) {
-			const Vector3 src(shadow_pass.positional_copy_rect.position.x, shadow_pass.positional_copy_rect.position.y, 0);
-			const Vector3 copy_size(shadow_pass.positional_copy_rect.size.x, shadow_pass.positional_copy_rect.size.y, 1);
-			const Error snap_err = RD::get_singleton()->texture_copy(
-					shadow_pass.positional_target_texture,
-					shadow_pass.positional_static_depth,
-					src,
-					Vector3(0, 0, 0),
-					copy_size,
-					0,
-					0,
-					shadow_pass.positional_dst_layer,
-					0);
-			if (snap_err != OK) {
-				ERR_PRINT_ONCE("Positional shadow atlas static cache snapshot copy failed; invalidating cached slice.");
-				RendererRD::LightStorage::get_singleton()->get_positional_shadow_cache().invalidate_slice(shadow_pass.positional_slice_key);
+			if (shadow_pass.positional_copy_whole_subresource || supports_subregion_depth_copy) {
+				const Vector3 src(shadow_pass.positional_copy_rect.position.x, shadow_pass.positional_copy_rect.position.y, 0);
+				const Vector3 copy_size(shadow_pass.positional_copy_rect.size.x, shadow_pass.positional_copy_rect.size.y, 1);
+				const Error snap_err = RD::get_singleton()->texture_copy(
+						shadow_pass.positional_target_texture,
+						shadow_pass.positional_static_depth,
+						src,
+						Vector3(0, 0, 0),
+						copy_size,
+						0,
+						0,
+						shadow_pass.positional_dst_layer,
+						0);
+				if (snap_err != OK) {
+					ERR_PRINT_ONCE("Positional shadow atlas static cache snapshot copy failed; invalidating cached slice.");
+					RendererRD::LightStorage::get_singleton()->get_positional_shadow_cache().invalidate_slice(shadow_pass.positional_slice_key);
+				}
+			} else {
+				const RID slice_fb = FramebufferCacheRD::get_singleton()->get_cache(shadow_pass.positional_static_depth);
+				if (slice_fb.is_valid()) {
+					copy_effects->copy_depth_region(
+							shadow_pass.positional_target_texture,
+							slice_fb,
+							shadow_pass.positional_copy_rect.position,
+							Rect2i(Point2i(0, 0), shadow_pass.positional_copy_rect.size));
+				} else {
+					ERR_PRINT_ONCE("Positional shadow atlas static cache snapshot framebuffer creation failed; invalidating cached slice.");
+					RendererRD::LightStorage::get_singleton()->get_positional_shadow_cache().invalidate_slice(shadow_pass.positional_slice_key);
+				}
 			}
 		}
 	}
@@ -7022,6 +7049,8 @@ void RenderForwardClustered::_update_shader_quality_settings() {
 RenderForwardClustered::RenderForwardClustered() {
 	singleton = this;
 	positional_shadow_append_list.set_page_pool(&positional_shadow_instance_pool);
+	const String api_name = RD::get_singleton()->get_device_api_name();
+	supports_subregion_depth_copy = (api_name == "Vulkan" || api_name == "Metal");
 	opt_fast_depth_normals = _is_render_opt_enabled("HAKUREI_RENDER_OPT_FAST_DEPTH");
 	opt_plain_area_lights = _is_p3b_opt_enabled("HAKUREI_RENDER_OPT_AREA_PLAIN", true);
 	opt_shadow_lod_bias = _is_render_opt_enabled("HAKUREI_RENDER_OPT_SHADOW_LOD");

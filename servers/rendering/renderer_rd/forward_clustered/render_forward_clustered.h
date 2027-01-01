@@ -623,6 +623,7 @@ private:
 			RendererRD::PositionalShadowAtlasCache::SliceKey positional_slice_key;
 			bool positional_copy_before_draw = false;
 			bool positional_copy_after_draw = false;
+			bool positional_copy_whole_subresource = false;
 
 			uint32_t uniform_buffer_index;
 		};
@@ -1018,23 +1019,40 @@ private:
 		RendererRD::PositionalShadowAtlasCache::SliceAction action = RendererRD::PositionalShadowAtlasCache::SliceAction::FULL_REDRAW;
 		RendererRD::PositionalShadowAtlasCache::SliceKey slice_key;
 		RID static_depth_texture;
+		Rect2i atlas_rect;
+		Size2i slice_size;
+		Projection light_projection;
+		Transform3D light_transform;
+		float zfar = 0.0f;
+		uint32_t rebuild_priority_rank = UINT32_MAX;
 		uint32_t static_from = 0;
 		uint32_t static_count = 0;
 		uint32_t dynamic_from = 0;
 		uint32_t dynamic_count = 0;
+		bool is_cubemap = false;
+		bool using_dp = false;
+		bool dp_flip = false;
+		bool flip_y = false;
+		bool reverse_cull = false;
+		bool rebuilt_this_frame = false;
 		bool valid = false;
 	};
 	LocalVector<PositionalShadowPassPlan> positional_shadow_plans;
 	LocalVector<uint32_t> positional_shadow_plan_indices;
+	LocalVector<uint32_t> positional_shadow_rebuild_order;
 	LocalVector<RendererRD::PositionalShadowAtlasCache::PassPlanInput> positional_shadow_plan_inputs;
 	LocalVector<RendererRD::PositionalShadowAtlasCache::PassPlanDecision> positional_shadow_plan_decisions;
+	LocalVector<RendererRD::PositionalShadowAtlasCache::DrawBatch> positional_shadow_batch_scratch;
 	LocalVector<RenderGeometryInstance *> positional_shadow_static_instances;
 	LocalVector<RenderGeometryInstance *> positional_shadow_dynamic_instances;
 	PagedArrayPool<RenderGeometryInstance *> positional_shadow_instance_pool;
 	PagedArray<RenderGeometryInstance *> positional_shadow_append_list;
 	uint32_t positional_rebuilds_executed_this_frame = 0;
+	bool supports_subregion_depth_copy = false;
 
 	void _prepare_positional_shadow_cache(const RenderDataRD *p_render_data, float p_lod_distance_multiplier);
+	void _execute_positional_shadow_rebuilds(const RenderDataRD *p_render_data, float p_lod_distance_multiplier, const Size2i &p_viewport_size);
+	void _extract_positional_shadow_draw_batches(uint32_t p_element_from, uint32_t p_element_count, float p_lod_distance_multiplier, float p_screen_mesh_lod_threshold, const Vector3 &p_cam_origin, LocalVector<RendererRD::PositionalShadowAtlasCache::DrawBatch> &r_batches, uint32_t *r_primitives = nullptr);
 	void _free_positional_shadow_cache_scratch();
 	bool _append_positional_cached_shadow_pass(
 			const PositionalShadowPassPlan &p_plan,

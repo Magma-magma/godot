@@ -176,6 +176,23 @@ TEST_CASE("[PositionalShadowAtlasCache] Resolution hysteresis suppresses boundar
 	// Same subdivision never reallocates.
 	q.candidate_subdivision = 2;
 	CHECK_FALSE(Cache::should_reallocate_slot(cfg, q));
+
+	// Unsupported renderer (e.g. Mobile) keeps stock 500 ms reallocation with no deadband
+	// even when static_cache_enabled is true in ProjectSettings.
+	q.current_subdivision = 4; // 512px
+	q.candidate_subdivision = 2; // 1024px
+	q.coverage = 514.0f / 2048.0f; // Inside 15% deadband.
+	q.renderer_supports_cache = false;
+	q.elapsed_msec = 500;
+	CHECK_FALSE(Cache::should_reallocate_slot(cfg, q));
+	q.elapsed_msec = 501;
+	CHECK(Cache::should_reallocate_slot(cfg, q));
+
+	q.current_subdivision = 2;
+	q.candidate_subdivision = 4;
+	q.coverage = 510.0f / 2048.0f; // Inside downgrade deadband.
+	q.elapsed_msec = 501;
+	CHECK(Cache::should_reallocate_slot(cfg, q));
 }
 
 TEST_CASE("[PositionalShadowAtlasCache] Static cache hit, reordered caster parity, and dynamic-only telemetry") {
@@ -626,9 +643,24 @@ TEST_CASE("[PositionalShadowAtlasCache] Runtime ProjectSettings sync toggles ena
 	CHECK_FALSE(cache.is_enabled());
 
 	// Runtime override to true takes effect immediately via sync_runtime_settings() (Frame 0 live state).
+	cache.init_from_project_settings();
+	const uint64_t initial_refreshes = cache.get_runtime_settings_refresh_count();
+	// Steady-state calls without ProjectSettings mutations perform zero refreshes.
+	for (int i = 0; i < 8; i++) {
+		cache.sync_runtime_settings();
+	}
+	CHECK(cache.get_runtime_settings_refresh_count() == initial_refreshes);
+
 	ps->set_setting(setting_name, true);
 	cache.sync_runtime_settings();
 	CHECK(cache.is_enabled());
+	CHECK(cache.get_runtime_settings_refresh_count() == initial_refreshes + 1);
+
+	// Subsequent steady-state calls while enabled also skip redundant refreshes.
+	for (int i = 0; i < 8; i++) {
+		cache.sync_runtime_settings();
+	}
+	CHECK(cache.get_runtime_settings_refresh_count() == initial_refreshes + 1);
 
 	LocalVector<Cache::PassPlanInput> inputs;
 	LocalVector<Cache::PassPlanDecision> decisions;
@@ -642,6 +674,7 @@ TEST_CASE("[PositionalShadowAtlasCache] Runtime ProjectSettings sync toggles ena
 	ps->set_setting(setting_name, false);
 	cache.sync_runtime_settings();
 	CHECK_FALSE(cache.is_enabled());
+	CHECK(cache.get_runtime_settings_refresh_count() == initial_refreshes + 2);
 	CHECK(cache.get_active_slice_count() == 0);
 	CHECK(cache.get_vram_bytes() == 0);
 	CHECK(pool.live_ids.is_empty());
@@ -652,6 +685,281 @@ TEST_CASE("[PositionalShadowAtlasCache] Runtime ProjectSettings sync toggles ena
 	} else {
 		ps->clear(setting_name);
 	}
+}
+
+TEST_CASE("[PositionalShadowAtlasCache] Execution-time ms budget follows priority rank and accumulates starvation boost") {
+	MockTexturePool pool;
+	Cache cache;
+	Cache::Config cfg;
+	cfg.enabled = true;
+	cfg.rebuild_budget_slices = 4;
+	cfg.rebuild_budget_msec = 0.5f; // 500 usec
+	cfg.starvation_boost_frames = 3;
+	cache.set_config(cfg);
+	cache.set_texture_ops(pool.make_ops());
+
+	// Render order has lowest coverage first (slot 0: 0.10, slot 1: 0.50, slot 2: 0.90).
+	const float coverages[3] = { 0.10f, 0.50f, 0.90f };
+	LocalVector<Cache::PassPlanInput> inputs;
+	LocalVector<Cache::PassPlanDecision> decisions;
+
+	// Helper simulating priority-ordered execution where each executed rebuild spends 600 usec
+	// (> 500 usec budget), so only the rank-0 slice commits per frame and lower ranks downgrade.
+	auto run_budgeted_frame = [&](uint64_t p_frame, bool p_churn_slot1, bool p_churn_slot2) -> int {
+		inputs.clear();
+		for (uint32_t s = 0; s < 3; s++) {
+			Cache::PassPlanInput in = make_spot_input(1, 0, s, 100 + s, coverages[s], 3, 1, 512);
+			if ((s == 1 && p_churn_slot1) || (s == 2 && p_churn_slot2)) {
+				in.desc.light_version = 10 + p_frame;
+			}
+			inputs.push_back(std::move(in));
+		}
+		cache.plan_passes(p_frame, inputs, decisions);
+
+		int rebuilt_order[3] = { -1, -1, -1 };
+		for (uint32_t s = 0; s < 3; s++) {
+			if (decisions[s].action == Cache::SliceAction::REBUILD_STATIC) {
+				REQUIRE(decisions[s].rebuild_priority_rank < 3);
+				rebuilt_order[decisions[s].rebuild_priority_rank] = int(s);
+			}
+		}
+
+		int committed_slot = -1;
+		uint32_t executed = 0;
+		for (int rank = 0; rank < 3; rank++) {
+			const int s = rebuilt_order[rank];
+			if (s < 0) {
+				continue;
+			}
+			if (executed > 0 && !cache.is_within_time_budget()) {
+				cache.downgrade_rebuild_to_fallback(inputs[s].desc.key);
+				continue;
+			}
+			cache.commit_rebuild(inputs[s].desc.key);
+			cache.record_rebuild_time_usec(600);
+			committed_slot = s;
+			executed++;
+		}
+		return committed_slot;
+	};
+
+	Cache::SliceKey key0 = make_spot_input(1, 0, 0, 100, 0.10f).desc.key;
+	Cache::SliceKey key1 = make_spot_input(1, 0, 1, 101, 0.50f).desc.key;
+	Cache::SliceKey key2 = make_spot_input(1, 0, 2, 102, 0.90f).desc.key;
+
+	// Frame 1: highest coverage (slot 2) gets rank 0 and survives ms budget; slots 1 and 0 downgrade (deferred=1).
+	CHECK(run_budgeted_frame(1, true, true) == 2);
+	CHECK(cache.get_slice_deferred_frames(key2) == 0);
+	CHECK(cache.get_slice_deferred_frames(key1) == 1);
+	CHECK(cache.get_slice_deferred_frames(key0) == 1);
+
+	// Frame 2: slot 2 still leads (0.901 > 0.501 * 1.5 = 0.7515); slots 1 and 0 accumulate deferred=2!
+	CHECK(run_budgeted_frame(2, true, true) == 2);
+	CHECK(cache.get_slice_deferred_frames(key1) == 2);
+	CHECK(cache.get_slice_deferred_frames(key0) == 2);
+
+	// Frame 3: slot 1's deferred boost (0.501 * 2.0 = 1.002) beats slot 2 (0.901); slot 0 reaches deferred=3!
+	CHECK(run_budgeted_frame(3, true, true) == 1);
+	CHECK(cache.get_slice_deferred_frames(key1) == 0);
+	CHECK(cache.get_slice_deferred_frames(key2) == 1);
+	CHECK(cache.get_slice_deferred_frames(key0) == 3);
+
+	// Frame 4: slot 0 hit starvation_boost_frames (3) -> promoted to rank 0 and commits first!
+	CHECK(run_budgeted_frame(4, true, true) == 0);
+	CHECK(cache.get_slice_deferred_frames(key0) == 0);
+
+	// Frame 5: slot 0 now HITs the static cache cleanly.
+	inputs.clear();
+	inputs.push_back(make_spot_input(1, 0, 0, 100, coverages[0], 3, 1, 512));
+	cache.plan_passes(5, inputs, decisions);
+	CHECK(decisions[0].action == Cache::SliceAction::USE_CACHED_STATIC);
+
+	cache.clear();
+	CHECK(pool.live_ids.is_empty());
+	CHECK(pool.double_free_errors == 0);
+}
+
+TEST_CASE("[PositionalShadowAtlasCache] Lowering max_vram_bytes at runtime evicts continuously hit slices safely") {
+	MockTexturePool pool;
+	Cache cache;
+	Cache::Config cfg;
+	cfg.enabled = true;
+	cfg.rebuild_budget_slices = 8;
+	cfg.rebuild_budget_msec = 0.0f;
+	cfg.max_vram_bytes = 4ULL * 1024ULL * 1024ULL; // 4 MiB: room for 4x 512x512 D32 slices (1 MiB each).
+	cfg.idle_evict_frames = 180;
+	cache.set_config(cfg);
+	cache.set_texture_ops(pool.make_ops());
+
+	auto make_1mib_inputs = [&]() {
+		LocalVector<Cache::PassPlanInput> res;
+		for (uint32_t s = 0; s < 4; s++) {
+			Cache::PassPlanInput in = make_spot_input(1, 0, s, 500 + s, 0.8f - 0.1f * float(s), 3, 1, 512);
+			in.desc.depth_format = uint32_t(RD::DATA_FORMAT_D32_SFLOAT); // 512*512*4 = 1 MiB
+			res.push_back(std::move(in));
+		}
+		return res;
+	};
+
+	LocalVector<Cache::PassPlanDecision> decisions;
+
+	// Frame 1: allocate all 4 slices (4 MiB).
+	LocalVector<Cache::PassPlanInput> inputs = make_1mib_inputs();
+	cache.plan_passes(1, inputs, decisions);
+	CHECK(cache.get_active_slice_count() == 4);
+	CHECK(cache.get_vram_bytes() == 4ULL * 1024ULL * 1024ULL);
+	CHECK(pool.live_ids.size() == 4);
+
+	// Frame 2: all 4 slices hit continuously.
+	inputs = make_1mib_inputs();
+	cache.plan_passes(2, inputs, decisions);
+	for (uint32_t s = 0; s < 4; s++) {
+		CHECK(decisions[s].action == Cache::SliceAction::USE_CACHED_STATIC);
+	}
+
+	// Lower VRAM cap at runtime from 4 MiB -> 1 MiB while all 4 slices were used in frame 2.
+	cfg.max_vram_bytes = 1ULL * 1024ULL * 1024ULL;
+	cache.set_config(cfg);
+	// Slices already scheduled in frame 2 remain protected until the next frame begins.
+	CHECK(pool.live_ids.size() == 4);
+	CHECK(pool.double_free_errors == 0);
+
+	// Frame 3: begin_frame() safely evicts 3 slices down to the 1 MiB cap BEFORE binding frame 3!
+	inputs = make_1mib_inputs();
+	cache.plan_passes(3, inputs, decisions);
+	CHECK(cache.get_vram_bytes() <= cfg.max_vram_bytes);
+	CHECK(cache.get_active_slice_count() == 1);
+	CHECK(pool.live_ids.size() == 1);
+	CHECK(cache.get_stats().evictions_vram == 3);
+	CHECK(pool.double_free_errors == 0);
+
+	// Frame 4: continuous hits keep VRAM strictly within the reduced 1 MiB cap.
+	inputs = make_1mib_inputs();
+	cache.plan_passes(4, inputs, decisions);
+	CHECK(cache.get_vram_bytes() <= cfg.max_vram_bytes);
+	CHECK(cache.get_active_slice_count() == 1);
+	CHECK(pool.live_ids.size() == 1);
+	CHECK(pool.double_free_errors == 0);
+
+	cache.clear();
+	CHECK(pool.live_ids.is_empty());
+	CHECK(pool.double_free_errors == 0);
+}
+
+TEST_CASE("[PositionalShadowAtlasCache] Cache hit counts only draw calls actually saved over full redraw") {
+	auto make_batch = [](uint64_t p_key1, uint64_t p_key2, uint32_t p_mirror_spec, uint32_t p_count) {
+		Cache::DrawBatch b;
+		b.key.key1 = p_key1;
+		b.key.key2 = p_key2;
+		b.key.mirror_spec = p_mirror_spec;
+		b.count = p_count;
+		return b;
+	};
+
+	// 1) One static + one dynamic instance sharing the exact same batch key -> 0 draws saved.
+	{
+		LocalVector<Cache::DrawBatch> static_batches;
+		static_batches.push_back(make_batch(10, 20, 0, 1));
+		LocalVector<Cache::DrawBatch> dynamic_batches;
+		dynamic_batches.push_back(make_batch(10, 20, 0, 1));
+		CHECK(Cache::compute_saved_draw_calls(static_batches, dynamic_batches) == 0);
+	}
+
+	// 2) Mixed workload: key A shared (10 static + 2 dynamic -> 0 saved), keys B & C static-only (-> 2 saved).
+	{
+		LocalVector<Cache::DrawBatch> static_batches;
+		static_batches.push_back(make_batch(10, 20, 0, 10));
+		static_batches.push_back(make_batch(11, 20, 0, 4));
+		static_batches.push_back(make_batch(12, 21, 1, 2));
+		LocalVector<Cache::DrawBatch> dynamic_batches;
+		dynamic_batches.push_back(make_batch(10, 20, 0, 2));
+		CHECK(Cache::compute_saved_draw_calls(static_batches, dynamic_batches) == 2);
+	}
+
+	// 3) Same sort keys but different mirror/lightmap_specular state cannot batch -> 1 draw saved.
+	{
+		LocalVector<Cache::DrawBatch> static_batches;
+		static_batches.push_back(make_batch(10, 20, 0, 1));
+		LocalVector<Cache::DrawBatch> dynamic_batches;
+		dynamic_batches.push_back(make_batch(10, 20, 1, 1));
+		CHECK(Cache::compute_saved_draw_calls(static_batches, dynamic_batches) == 1);
+	}
+
+	// 4) MAX_REPEATS overflow boundary: full redraw needs 2 draws, dynamic-only needs 1 -> 1 saved.
+	{
+		LocalVector<Cache::DrawBatch> static_batches;
+		static_batches.push_back(make_batch(10, 20, 0, 100));
+		LocalVector<Cache::DrawBatch> dynamic_batches;
+		dynamic_batches.push_back(make_batch(10, 20, 0, 100));
+		CHECK(Cache::compute_saved_draw_calls(static_batches, dynamic_batches, 128) == 1);
+	}
+
+	// 5) End-to-end cache telemetry via plan_passes() + set_slice_static_metrics() + record_hit_dynamic_batches().
+	MockTexturePool pool;
+	Cache cache;
+	Cache::Config cfg;
+	cfg.enabled = true;
+	cfg.rebuild_budget_slices = 4;
+	cfg.rebuild_budget_msec = 0.0f;
+	cache.set_config(cfg);
+	cache.set_texture_ops(pool.make_ops());
+
+	LocalVector<Cache::PassPlanInput> inputs;
+	LocalVector<Cache::PassPlanDecision> decisions;
+
+	// Frame 1: rebuild slice with 2 static batches (key A and key B).
+	Cache::PassPlanInput f1 = make_spot_input(1, 0, 0, 10, 0.5f, 3, 1, 256);
+	const Cache::SliceKey slice_key = f1.desc.key;
+	inputs.push_back(std::move(f1));
+	cache.plan_passes(1, inputs, decisions);
+	REQUIRE(decisions[0].action == Cache::SliceAction::REBUILD_STATIC);
+
+	LocalVector<Cache::DrawBatch> static_batches;
+	static_batches.push_back(make_batch(100, 200, 0, 2)); // Key A
+	static_batches.push_back(make_batch(101, 200, 0, 1)); // Key B
+	cache.set_slice_static_metrics(slice_key, static_batches, 360, 3);
+	cache.commit_rebuild(slice_key);
+
+	// Frame 2: cache hit with 1 dynamic instance sharing Key A -> only Key B (1 draw) is actually saved.
+	inputs.clear();
+	Cache::PassPlanInput f2 = make_spot_input(1, 0, 0, 10, 0.5f, 3, 1, 256);
+	f2.defer_hit_draw_accounting = true;
+	inputs.push_back(std::move(f2));
+	cache.plan_passes(2, inputs, decisions);
+	REQUIRE(decisions[0].action == Cache::SliceAction::USE_CACHED_STATIC);
+	CHECK(cache.get_stats().static_draws_skipped == 0); // Deferred until dynamic batches are recorded.
+
+	LocalVector<Cache::DrawBatch> dyn_shared_a;
+	dyn_shared_a.push_back(make_batch(100, 200, 0, 1));
+	CHECK(cache.record_hit_dynamic_batches(slice_key, dyn_shared_a) == 1);
+	CHECK(cache.get_stats().static_draws_skipped == 1);
+
+	// Frame 3: cache hit with dynamic instances sharing BOTH Key A and Key B -> 0 draws saved.
+	inputs.clear();
+	Cache::PassPlanInput f3 = make_spot_input(1, 0, 0, 10, 0.5f, 3, 2, 256);
+	f3.defer_hit_draw_accounting = true;
+	inputs.push_back(std::move(f3));
+	cache.plan_passes(3, inputs, decisions);
+	REQUIRE(decisions[0].action == Cache::SliceAction::USE_CACHED_STATIC);
+
+	LocalVector<Cache::DrawBatch> dyn_shared_both;
+	dyn_shared_both.push_back(make_batch(100, 200, 0, 1));
+	dyn_shared_both.push_back(make_batch(101, 200, 0, 1));
+	CHECK(cache.record_hit_dynamic_batches(slice_key, dyn_shared_both) == 0);
+	CHECK(cache.get_stats().static_draws_skipped == 1);
+
+	// Frame 4: cache hit with 0 dynamic instances -> both Key A and Key B (2 draws) saved immediately.
+	inputs.clear();
+	Cache::PassPlanInput f4 = make_spot_input(1, 0, 0, 10, 0.5f, 3, 0, 256);
+	f4.defer_hit_draw_accounting = false;
+	inputs.push_back(std::move(f4));
+	cache.plan_passes(4, inputs, decisions);
+	REQUIRE(decisions[0].action == Cache::SliceAction::USE_CACHED_STATIC);
+	CHECK(cache.get_stats().static_draws_skipped == 3);
+
+	cache.clear();
+	CHECK(pool.live_ids.is_empty());
+	CHECK(pool.double_free_errors == 0);
 }
 
 } // namespace TestPositionalShadowAtlasCache
