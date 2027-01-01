@@ -70,7 +70,14 @@ void WindowsTerminalLogger::logv(const char *p_format, va_list p_list, bool p_er
 	WriteFile(h, cstr_buf.ptr(), cstr_buf.length(), &written, nullptr);
 
 #ifdef DEBUG_ENABLED
-	FlushFileBuffers(h);
+	// Keep errors synchronous, but don't force redirected benchmark output to disk per line.
+	static const bool flush_stdout = []() {
+		wchar_t flag[2] = {};
+		return GetEnvironmentVariableW(L"HAKUREI_TIMESTAMPS_ONLY", flag, 2) != 1 || flag[0] != L'1';
+	}();
+	if (p_err || flush_stdout) {
+		FlushFileBuffers(h);
+	}
 #endif
 }
 

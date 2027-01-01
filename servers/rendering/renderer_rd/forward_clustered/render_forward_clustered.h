@@ -768,7 +768,7 @@ private:
 	void _render_list(RenderingDevice::DrawListID p_draw_list, RenderingDevice::FramebufferFormatID p_framebuffer_Format, RenderListParameters *p_params, uint32_t p_from_element, uint32_t p_to_element);
 	void _render_list_with_draw_list(RenderListParameters *p_params, RID p_framebuffer, BitField<RD::DrawFlags> p_draw_flags = RD::DRAW_DEFAULT_ALL, const Vector<Color> &p_clear_color_values = Vector<Color>(), float p_clear_depth_value = 0.0, uint32_t p_clear_stencil_value = 0, const Rect2 &p_region = Rect2());
 
-	void _fill_instance_data(RenderListType p_render_list, int *p_render_info = nullptr, uint32_t p_offset = 0, int32_t p_max_elements = -1, bool p_update_buffer = true);
+	void _fill_instance_data(RenderListType p_render_list, int *p_render_info = nullptr, uint32_t p_offset = 0, int32_t p_max_elements = -1, bool p_update_buffer = true, int p_prepared_draws = -1);
 	void _sort_render_list_by_key(RenderListType p_render_list, uint32_t p_from = 0, int32_t p_size = -1);
 	void _fill_render_list(RenderListType p_render_list, const RenderDataRD *p_render_data, PassMode p_pass_mode, bool p_using_sdfgi = false, bool p_using_opaque_gi = false, bool p_using_motion_pass = false, bool p_append = false, bool p_fill_motion_list = false);
 
@@ -1043,6 +1043,46 @@ private:
 	};
 
 	RenderList render_list[RENDER_LIST_MAX];
+
+	// A frame-local permutation and draw groups for each shadow pass. The worker reads copied
+	// values only. It never dereferences the instance list or a surface cache.
+	struct ShadowOrder {
+		struct Entry {
+			decltype(GeometryInstanceSurfaceDataCache::sort) key;
+			Vector3 center;
+			float offset;
+			uint16_t source;
+			bool mirror;
+			bool cant_repeat;
+			bool operator<(const Entry &p_other) const {
+				return key.sort_key2 == p_other.key.sort_key2 ? key.sort_key1 < p_other.key.sort_key1 : key.sort_key2 < p_other.key.sort_key2;
+			}
+		};
+		struct Pass {
+			const PagedArray<RenderGeometryInstance *> *instances;
+			Vector3 origin;
+			float range;
+			uint32_t from;
+			uint32_t count;
+			int draws = 0;
+		};
+		LocalVector<Pass> passes;
+		LocalVector<Entry> entries;
+		LocalVector<RenderElementInfo> groups;
+		LocalVector<GeometryInstanceSurfaceDataCache *> sorted;
+		bool diagnostic = false;
+		bool early_commands = false;
+		uint64_t worker_id = 0;
+		uint64_t begin_us = 0;
+		uint64_t end_us = 0;
+		uint32_t applied = 0;
+		uint32_t draw_count = 0;
+		uint32_t rejected = 0;
+		void snapshot(const RenderDataRD *p_render_data);
+		static void prepare(void *p_data);
+		const Pass *apply(const PagedArray<RenderGeometryInstance *> &p_instances, RenderList &r_list, uint32_t p_from, uint32_t p_size);
+	};
+	ShadowOrder *active_shadow_order = nullptr;
 
 	virtual void _update_shader_quality_settings() override;
 

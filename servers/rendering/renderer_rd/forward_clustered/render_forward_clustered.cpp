@@ -52,6 +52,8 @@
 #include "modules/texture_streaming/texture_streaming.h"
 #endif
 
+#include "servers/rendering/shadow_prep.h"
+
 #include <algorithm>
 
 using namespace RendererSceneRenderImplementation;
@@ -1128,7 +1130,7 @@ void RenderForwardClustered::_sort_render_list_by_key(RenderListType p_render_li
 	}
 }
 
-void RenderForwardClustered::_fill_instance_data(RenderListType p_render_list, int *p_render_info, uint32_t p_offset, int32_t p_max_elements, bool p_update_buffer) {
+void RenderForwardClustered::_fill_instance_data(RenderListType p_render_list, int *p_render_info, uint32_t p_offset, int32_t p_max_elements, bool p_update_buffer, int p_prepared_draws) {
 	GodotProfileZone("Forward+ fill instance data");
 	RenderList *rl = &render_list[p_render_list];
 	const uint32_t element_total = p_max_elements >= 0 ? uint32_t(p_max_elements) : rl->elements.size();
@@ -1167,7 +1169,7 @@ void RenderForwardClustered::_fill_instance_data(RenderListType p_render_list, i
 #endif
 	uint32_t repeats = 0;
 	GeometryInstanceSurfaceDataCache *prev_surface = nullptr;
-	int draw_calls_added = 0;
+	int draw_calls_added = MAX(0, p_prepared_draws);
 
 	for (uint32_t i = 0; i < upload_count; i++) {
 		GeometryInstanceSurfaceDataCache *surface = elems_ptr[i];
@@ -1188,7 +1190,9 @@ void RenderForwardClustered::_fill_instance_data(RenderListType p_render_list, i
 		fb_ptr[i] = UINT32_MAX;
 #endif
 
-		if (unlikely(i + upload_from < p_offset)) {
+		if (p_prepared_draws >= 0 || unlikely(i + upload_from < p_offset)) {
+			// Prepared shadows already have validated groups. Material feedback
+			// still needs the render thread, including any re-uploaded prefix.
 			// A larger buffer needs the earlier payloads again. Their metadata
 			// and statistics were already finalized by the preceding passes.
 			continue;
@@ -2639,6 +2643,14 @@ void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, boo
 
 		if (render_shadows) {
 			_render_shadow_end();
+			if (active_shadow_order && RD::get_singleton()->async_compute_has_pending_work()) {
+				RENDER_TIMESTAMP("Shadow Draws Complete");
+				if (active_shadow_order->early_commands) {
+					// Submit the shadow graph now. The next graphics segment, starting
+					// with screen-space effects, waits on GI without blocking the CPU.
+					RD::get_singleton()->async_compute_wait_on_graphics();
+				}
+			}
 		}
 	}
 
@@ -2961,6 +2973,11 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	bool using_voxelgi = false;
 	bool using_external_gi = false;
 	RenderDataRD::ExternalGICoverage gi_coverage;
+	ShadowOrder shadow_order;
+	WorkerThreadPool::TaskID shadow_task = WorkerThreadPool::INVALID_TASK_ID;
+	uint64_t snapshot_start = 0;
+	uint64_t dispatch_end = 0;
+	uint64_t compositor_end = 0;
 	bool using_pre_opaque_motion = false;
 	bool color_pass_needs_motion_vectors = false;
 	bool reverse_cull = p_render_data->scene_data->cam_transform.basis.determinant() < 0;
@@ -3290,6 +3307,31 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	bool hiz_active_this_frame = false;
 	if (!use_hiz_occlusion && rb_data.is_valid()) {
 		rb_data->hiz_prev_valid = false;
+	}
+
+	bool prepare_shadows = ShadowPrep::enabled && using_external_gi && !is_reflection_probe && p_render_data->render_shadow_count > 0;
+	auto dispatch_shadows = [&]() {
+		prepare_shadows = false;
+		static const bool trace = OS::get_singleton()->get_environment("HAKUREI_SHADOW_TRACE") == "1";
+		shadow_order.diagnostic = trace;
+		if (trace) {
+			snapshot_start = OS::get_singleton()->get_ticks_usec();
+		}
+		shadow_order.snapshot(p_render_data);
+		if (!shadow_order.passes.is_empty()) {
+			shadow_task = WorkerThreadPool::get_singleton()->add_native_task(ShadowOrder::prepare, &shadow_order, true, "WorldTasks shadow batches");
+		}
+		if (trace) {
+			dispatch_end = OS::get_singleton()->get_ticks_usec();
+		}
+	};
+	if (prepare_shadows) {
+		static const bool early = OS::get_singleton()->get_environment("HAKUREI_SHADOW_COMMANDS") != "0";
+		shadow_order.early_commands = early;
+		if (early && !geometry_instance_dirty_list.first()) {
+			// The worker only reads the snapshot. Revalidate the groups after the compositor.
+			dispatch_shadows();
+		}
 	}
 
 	if (depth_pre_pass) { //depth pre pass
@@ -3772,8 +3814,14 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 			}
 		}
 
+		if (prepare_shadows && !geometry_instance_dirty_list.first()) {
+			dispatch_shadows();
+		}
 		RENDER_TIMESTAMP("Process Pre Opaque Compositor Effects");
 		_process_compositor_effects(RSE::COMPOSITOR_EFFECT_CALLBACK_TYPE_PRE_OPAQUE, p_render_data);
+		if (shadow_order.diagnostic) {
+			compositor_end = OS::get_singleton()->get_ticks_usec();
+		}
 		p_render_data->external_gi_coverage = nullptr;
 	}
 
@@ -3792,7 +3840,26 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 			}
 		}
 	}
+	uint64_t joined = 0;
+	ShadowOrder *previous_order = active_shadow_order;
+	if (shadow_task != WorkerThreadPool::INVALID_TASK_ID) {
+		// This job was issued by this render task and cannot be an older dependency.
+		const Error joined_status = WorkerThreadPool::get_singleton()->wait_for_task_completion(shadow_task);
+		CRASH_COND(joined_status != OK);
+		if (shadow_order.diagnostic) {
+			joined = OS::get_singleton()->get_ticks_usec();
+		}
+	}
+	active_shadow_order = shadow_task != WorkerThreadPool::INVALID_TASK_ID ? &shadow_order : nullptr;
 	_pre_opaque_render(p_render_data, using_ssao, using_ssil, using_ssr, using_sscs, using_sdfgi || using_voxelgi, normal_roughness_views, voxel_gi_views);
+	active_shadow_order = previous_order;
+	if (joined) {
+		const uint64_t common_end = MIN(compositor_end, shadow_order.end_us);
+		const uint64_t common_start = MAX(dispatch_end, shadow_order.begin_us);
+		print_line("SHADOW_TASK ", RSG::rasterizer->get_frame_number(), " ", Thread::get_main_id(), " ", Thread::get_caller_id(), " ", shadow_order.worker_id,
+				" ", shadow_order.applied, " ", shadow_order.entries.size(), " ", dispatch_end - snapshot_start, " ", shadow_order.end_us - shadow_order.begin_us,
+				" ", common_end > common_start ? common_end - common_start : 0, " ", joined - compositor_end, " ", shadow_order.draw_count, " ", shadow_order.rejected);
+	}
 
 	if (current_cluster_builder) {
 		base_specialization.cluster_has_omni_light = current_cluster_builder->get_cluster_count_by_type(ClusterBuilderRD::ELEMENT_TYPE_OMNI_LIGHT) != 0;
@@ -3811,8 +3878,8 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		last_traced_gi_coverage = int(gi_coverage.complete);
 	}
 
-	// If a PRE_OPAQUE compositor effect (e.g. SWRT GI) ran on the async compute queue,
-	// flush Shadows/SSAO/SSCS/Cluster on graphics now and synchronize before Opaque Pass reads GI outputs.
+	// Submit any remaining independent graphics before opaque reads GI. This is
+	// a no-op when the shadow pass already scheduled the compute wait.
 	RD::get_singleton()->async_compute_wait_on_graphics();
 
 	RENDER_TIMESTAMP("Render Opaque Pass");
@@ -4537,6 +4604,122 @@ void RenderForwardClustered::_render_shadow_pass(RID p_light, RID p_shadow_atlas
 	}
 }
 
+void RenderForwardClustered::ShadowOrder::snapshot(const RenderDataRD *p_render_data) {
+	RendererRD::LightStorage *lights = RendererRD::LightStorage::get_singleton();
+	for (int i = 0; i < p_render_data->render_shadow_count; ++i) {
+		const auto &shadow = p_render_data->render_shadows[i];
+		const RID base = lights->light_instance_get_base_light(shadow.light);
+		const auto type = lights->light_get_type(base);
+		const bool cube = type == RSE::LIGHT_OMNI && lights->light_omni_get_shadow_mode(base) == RSE::LIGHT_OMNI_SHADOW_CUBE;
+		const int view = type == RSE::LIGHT_DIRECTIONAL || cube ? shadow.pass : 0;
+		const Projection projection = lights->light_instance_get_shadow_camera(shadow.light, view);
+		const float range = projection.get_z_far() - projection.get_z_near();
+		if (shadow.instances.size() < 2 || !Math::is_finite(range) || range <= 0.0f) {
+			continue;
+		}
+		const uint32_t from = entries.size();
+		for (uint32_t n = 0; n < shadow.instances.size() && entries.size() - from < 4096; ++n) {
+			const auto *inst = static_cast<const GeometryInstanceForwardClustered *>(shadow.instances[n]);
+			const Vector3 center = inst->use_aabb_center ? inst->transformed_aabb.get_center() : inst->transform.origin;
+			const bool cant_repeat = (inst->base_flags & INSTANCE_DATA_FLAG_MULTIMESH) || inst->mesh_instance.is_valid();
+			for (const auto *s = inst->surface_caches; s; s = s->next) {
+				if (s->flags & GeometryInstanceSurfaceDataCache::FLAG_PASS_SHADOW) {
+					entries.push_back(Entry{ s->sort, center, inst->sorting_offset, uint16_t(entries.size() - from), bool(inst->mirror), cant_repeat });
+					if (entries.size() - from == 4096) {
+						break;
+					}
+				}
+			}
+		}
+		const uint32_t count = entries.size() - from;
+		// Keep the existing parallel merge sort for very large lists.
+		if (count < 2 || count >= 4096) {
+			entries.resize(from);
+			continue;
+		}
+		passes.push_back(Pass{ &shadow.instances, lights->light_instance_get_shadow_transform(shadow.light, view).origin, range, from, count });
+	}
+}
+
+void RenderForwardClustered::ShadowOrder::prepare(void *p_data) {
+	GodotProfileZone("WorldTasks shadow batches");
+	ShadowOrder &job = *static_cast<ShadowOrder *>(p_data);
+	if (job.diagnostic) {
+		job.worker_id = Thread::get_caller_id();
+		job.begin_us = OS::get_singleton()->get_ticks_usec();
+	}
+	job.groups.resize(job.entries.size());
+	for (Pass &pass : job.passes) {
+		Entry *items = job.entries.ptr() + pass.from;
+		for (uint32_t i = 0; i < pass.count; ++i) {
+			Entry &entry = items[i];
+			const float depth = pass.origin.distance_to(entry.center) - entry.offset;
+			entry.key.depth_layer = CLAMP(int(depth * 16 / pass.range), 0, 15);
+			entry.key.uses_forward_gi = 0;
+			entry.key.uses_lightmap = 0;
+		}
+		SortArray<Entry> sorter;
+		sorter.sort(items, pass.count);
+
+		// Shadow passes have no lightmap specular or GI buffer bit. Runs never
+		// reach MAX_REPEATS, so a reverse scan produces every remaining count.
+		static_assert(RenderElementInfo::MAX_REPEATS >= 4096);
+		RenderElementInfo *info = job.groups.ptr() + pass.from;
+		for (uint32_t i = pass.count; i-- > 0;) {
+			const Entry &entry = items[i];
+			info[i].value = uint32_t(entry.key.sort_key1 & 0xFFF);
+			if (i + 1 < pass.count && !entry.cant_repeat && !items[i + 1].cant_repeat &&
+					entry.mirror == items[i + 1].mirror && entry.key.sort_key1 == items[i + 1].key.sort_key1 &&
+					entry.key.sort_key2 == items[i + 1].key.sort_key2) {
+				info[i].repeat = info[i + 1].repeat + 1;
+			} else {
+				info[i].repeat = 1;
+				++pass.draws;
+			}
+		}
+	}
+	if (job.diagnostic) {
+		job.end_us = OS::get_singleton()->get_ticks_usec();
+	}
+}
+
+const RenderForwardClustered::ShadowOrder::Pass *RenderForwardClustered::ShadowOrder::apply(const PagedArray<RenderGeometryInstance *> &p_instances, RenderList &r_list, uint32_t p_from, uint32_t p_size) {
+	for (const Pass &pass : passes) {
+		if (pass.instances != &p_instances) {
+			continue;
+		}
+		if (pass.count != p_size) {
+			++rejected;
+			return nullptr;
+		}
+		// The compositor may change the inputs. Check every final key (including
+		// the shadow LOD) before changing anything in the original list.
+		sorted.resize(p_size);
+		for (uint32_t i = 0; i < p_size; ++i) {
+			const Entry &entry = entries[pass.from + i];
+			auto *surface = r_list.elements[p_from + entry.source];
+			const auto *inst = surface->owner;
+			const bool cant_repeat = (inst->flags_cache & INSTANCE_DATA_FLAG_MULTIMESH) || inst->mesh_instance.is_valid();
+			if (entry.key.sort_key1 != surface->sort.sort_key1 || entry.key.sort_key2 != surface->sort.sort_key2 ||
+					entry.mirror != inst->mirror || entry.cant_repeat != cant_repeat ||
+					surface->uses_lightmap_specular || (inst->flags_cache & INSTANCE_DATA_FLAG_USE_GI_BUFFERS)) {
+				++rejected;
+				return nullptr;
+			}
+			sorted[i] = surface;
+		}
+		memcpy(r_list.elements.ptr() + p_from, sorted.ptr(), p_size * sizeof(GeometryInstanceSurfaceDataCache *));
+		if (!diagnostic) {
+			r_list.element_info.resize(p_from + p_size);
+			memcpy(r_list.element_info.ptr() + p_from, groups.ptr() + pass.from, p_size * sizeof(RenderElementInfo));
+		}
+		applied += p_size;
+		draw_count += pass.draws;
+		return &pass;
+	}
+	return nullptr;
+}
+
 void RenderForwardClustered::_render_shadow_begin() {
 	instance_cull.shadows.clear();
 	instance_cull.shadow_jobs.clear();
@@ -4592,8 +4775,20 @@ void RenderForwardClustered::_render_shadow_append(RID p_framebuffer, const Page
 	uint32_t render_list_from = render_list[RENDER_LIST_SECONDARY].elements.size();
 	_fill_render_list(RENDER_LIST_SECONDARY, &render_data, pass_mode, false, false, false, true);
 	uint32_t render_list_size = render_list[RENDER_LIST_SECONDARY].elements.size() - render_list_from;
-	_sort_render_list_by_key(RENDER_LIST_SECONDARY, render_list_from, int32_t(render_list_size));
-	_fill_instance_data(RENDER_LIST_SECONDARY, p_render_info ? p_render_info->info[RSE::VIEWPORT_RENDER_INFO_TYPE_SHADOW] : (int *)nullptr, render_list_from, render_list_size, false);
+	RenderList &list = render_list[RENDER_LIST_SECONDARY];
+	const ShadowOrder::Pass *prepared = active_shadow_order ? active_shadow_order->apply(p_instances, list, render_list_from, render_list_size) : nullptr;
+	if (!prepared) {
+		_sort_render_list_by_key(RENDER_LIST_SECONDARY, render_list_from, int32_t(render_list_size));
+	}
+	// Trace builds compare the worker's entire output against the serial grouper.
+	const bool verify_groups = prepared && active_shadow_order->diagnostic;
+	int *stats = p_render_info ? p_render_info->info[RSE::VIEWPORT_RENDER_INFO_TYPE_SHADOW] : nullptr;
+	const int previous_draws = verify_groups && stats ? stats[RSE::VIEWPORT_RENDER_INFO_DRAW_CALLS_IN_FRAME] : 0;
+	_fill_instance_data(RENDER_LIST_SECONDARY, stats, render_list_from, render_list_size, false, prepared && !verify_groups ? prepared->draws : -1);
+	if (verify_groups) {
+		CRASH_COND(memcmp(list.element_info.ptr() + render_list_from, active_shadow_order->groups.ptr() + prepared->from, render_list_size * sizeof(RenderElementInfo)) != 0);
+		CRASH_COND(stats && stats[RSE::VIEWPORT_RENDER_INFO_DRAW_CALLS_IN_FRAME] - previous_draws != prepared->draws);
+	}
 	if (instance_cull.enabled && instance_cull.use_shadows && !p_use_dp && p_projection.is_orthogonal() && RendererRD::MeshStorage::get_singleton()->has_cull_multimeshes()) {
 		_queue_instance_culling(&render_data, viewport_size, render_list_from, render_list_size, p_far_shadow_pass, p_use_pancake);
 	}
