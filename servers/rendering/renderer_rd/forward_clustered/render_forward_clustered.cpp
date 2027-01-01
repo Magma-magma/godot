@@ -3260,9 +3260,11 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 			!p_render_data->scene_data->cam_orthogonal && p_render_data->render_region == Rect2() &&
 			get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_DISABLED) {
 		instance_depth.features = instance_depth.compare ? InstanceDepth::parse(ProjectSettings::get_singleton()->get_setting("debug/rendering/instance_hiz_case", "off"), true) : instance_depth.mode;
-		if (instance_depth.features & InstanceDepth::COMPACT) {
-			_select_occlusion_features(**rb_data, p_render_data->scene_data->cam_transform);
-		}
+	}
+	if (instance_depth.features & InstanceDepth::COMPACT) {
+		_select_occlusion_features(**rb_data, p_render_data->scene_data->cam_transform);
+	} else if (instance_depth.compare && rb_data.is_valid() && !is_reflection_probe) {
+		rb_data->occlusion_feedback.unref();
 	}
 	const bool has_cull_sources = RendererRD::MeshStorage::get_singleton()->has_cull_multimeshes();
 	if (instance_cull.enabled && has_cull_sources && !is_reflection_probe && (!depth_pre_pass || depth_pass_mode != PASS_MODE_DEPTH)) {

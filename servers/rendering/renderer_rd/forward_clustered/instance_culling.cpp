@@ -224,6 +224,7 @@ void RenderForwardClustered::_dispatch_instance_culling(InstanceCullBatch &c, bo
 	RD *rd = RD::get_singleton();
 	if (c.jobs.size() > c.input_capacity || c.vectors > c.output_capacity) {
 		if (!p_shadow && instance_depth.late_output.is_valid()) {
+			// Keep late_order. This view has already queued its MultiMesh draws.
 			_free_instance_depth_buffers();
 		}
 		if (c.inputs.is_valid()) {
@@ -475,11 +476,11 @@ void RenderForwardClustered::_free_instance_depth_buffers() {
 		}
 	}
 	d.late_transforms = RID();
-	d.late_order.clear();
 }
 
 void RenderForwardClustered::_free_instance_cull_buffers() {
 	_free_instance_depth_buffers();
+	instance_depth.late_order.clear();
 	for (RID buffer : { instance_cull.sources.buffer, instance_cull.camera.inputs, instance_cull.camera.commands, instance_cull.camera.output,
 				 instance_cull.shadows.inputs, instance_cull.shadows.commands, instance_cull.shadows.output }) {
 		if (buffer.is_valid()) {

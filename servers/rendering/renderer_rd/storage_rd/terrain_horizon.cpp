@@ -77,10 +77,10 @@ void TerrainHorizon::set_faces(const Vector<Vector3> &p_faces, const Rect2 &p_op
 	for (int i = 0; i < p_faces.size(); i += 3) {
 		const Vector3 lo = points[i].min(points[i + 1]).min(points[i + 2]);
 		const Vector3 hi = points[i].max(points[i + 1]).max(points[i + 2]);
-		const int x0 = int((lo.x - origin.x) * SCALE);
-		const int z0 = int((lo.z - origin.y) * SCALE);
-		const int x1 = MIN(int((hi.x - origin.x) * SCALE), size.x - 1);
-		const int z1 = MIN(int((hi.z - origin.y) * SCALE), size.y - 1);
+		const int x0 = CLAMP(int((lo.x - origin.x) * SCALE), 0, size.x - 1);
+		const int z0 = CLAMP(int((lo.z - origin.y) * SCALE), 0, size.y - 1);
+		const int x1 = CLAMP(int((hi.x - origin.x) * SCALE), x0, size.x - 1);
+		const int z1 = CLAMP(int((hi.z - origin.y) * SCALE), z0, size.y - 1);
 		remaining -= (x1 - x0 + 1) * (z1 - z0 + 1);
 		if (remaining < 0) {
 			heights.clear();
@@ -96,8 +96,8 @@ void TerrainHorizon::set_faces(const Vector<Vector3> &p_faces, const Rect2 &p_op
 	if (p_opening.has_area()) {
 		const Rect2 gap = p_opening.intersection(Rect2(origin, Vector2(size) / SCALE));
 		if (gap.has_area()) {
-			const Vector2i lo = Vector2i(((gap.position - origin) * SCALE).floor());
-			const Vector2i hi = Vector2i(((gap.get_end() - origin) * SCALE).ceil()).min(size);
+			const Vector2i lo = Vector2i(((gap.position - origin) * SCALE).floor()).clamp(Vector2i(), size);
+			const Vector2i hi = Vector2i(((gap.get_end() - origin) * SCALE).ceil()).clamp(lo, size);
 			for (int z = lo.y; z < hi.y; z++) {
 				std::fill(data + z * size.x + lo.x, data + z * size.x + hi.x, FLT_MAX);
 			}
