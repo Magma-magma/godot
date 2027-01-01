@@ -116,10 +116,6 @@ void RenderForwardClustered::_queue_instance_culling(const RenderDataRD *p_rende
 		}
 		uint32_t &job_index = shadow ? instance_cull.shadow_jobs[i] : surface->instance_cull_job;
 		job_index = UINT32_MAX;
-		// A shader can write a nearer depth than its bounds and occlude its own color pass.
-		if (!shadow && surface->shader->writes_depth) {
-			continue;
-		}
 		const GeometryInstanceForwardClustered *owner = surface->owner;
 		if (owner->instance_count < 2 || c.jobs.size() >= 65535 ||
 				(!shadow && (!(surface->flags & GeometryInstanceSurfaceDataCache::FLAG_PASS_OPAQUE) || (surface->flags & GeometryInstanceSurfaceDataCache::FLAG_PASS_ALPHA)))) {
@@ -175,10 +171,13 @@ void RenderForwardClustered::_queue_instance_culling(const RenderDataRD *p_rende
 		c.vectors = end;
 		c.command_count += job.levels;
 		job_index = c.jobs.size();
-		if (!shadow && (instance_depth.features & InstanceDepth::PREDICT)) {
-			// Instance Hi-Z excludes LOD overrides. Reuse the last unused LOD
-			// count to enforce the exact same late eligibility on the GPU.
-			if (instance_depth.feedback.is_null() || instance_depth.feedback->late_jobs.has(job.feedback_key())) {
+		if (!shadow && (instance_depth.features & InstanceDepth::COLOR)) {
+			// Hi-Z excludes LOD overrides. Use the last two unused counts for
+			// the resolve exclusion and late draw eligibility respectively.
+			if (surface->shader->writes_depth) {
+				// Custom depth can occlude its own bounds. Keep frustum and card tests.
+				job.counts[2] = 1;
+			} else if ((instance_depth.features & InstanceDepth::PREDICT) && (instance_depth.feedback.is_null() || instance_depth.feedback->late_jobs.has(job.feedback_key()))) {
 				job.counts[3] = 1;
 				instance_depth.late_order.push_back(i);
 			}
