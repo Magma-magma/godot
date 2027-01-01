@@ -31,7 +31,8 @@ layout(set = 0, binding = 3, std430) writeonly restrict buffer Commands {
 layout(push_constant, std430) uniform Params {
 	uint count;
 	uint compact_draws;
-	uvec2 reserved;
+	uint refine_edges;
+	uint reserved;
 } params;
 
 #include "occlusion_test_inc.glsl"
@@ -50,7 +51,7 @@ void main() {
 	uint visible = 0u;
 	for (uint j = 0u; j < span; ++j) {
 		Block b = blocks.data[i + j];
-		bool hidden = fully_occluded(b.center, b.half_size);
+		bool hidden = fully_occluded(b.center, b.half_size, params.refine_edges != 0u);
 		if (hidden && params.compact_draws != 0u && span > 1u) {
 			continue;
 		}

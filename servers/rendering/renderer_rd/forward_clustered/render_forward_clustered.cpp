@@ -3253,7 +3253,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 			!is_multiview && !is_reflection_probe && !use_msaa && !scene_state.used_opaque_stencil && !instance_cull.use_lod &&
 			!p_render_data->scene_data->cam_orthogonal && p_render_data->render_region == Rect2() &&
 			get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_DISABLED) {
-		instance_depth.features = instance_depth.compare ? InstanceDepth::parse(OS::get_singleton()->get_environment("HAKUREI_INSTANCE_HIZ_CASE")) : instance_depth.mode;
+		instance_depth.features = instance_depth.compare ? InstanceDepth::parse(OS::get_singleton()->get_environment("HAKUREI_INSTANCE_HIZ_CASE"), true) : instance_depth.mode;
 		if (instance_depth.features & InstanceDepth::COMPACT) {
 			_select_occlusion_features(**rb_data, p_render_data->scene_data->cam_transform);
 		}

@@ -105,7 +105,7 @@ void main() {
 		vec3 center = basis * job.center_margin.xyz + root;
 		vec3 extent = abs(basis[0]) * job.extent.x + abs(basis[1]) * job.extent.y + abs(basis[2]) * job.extent.z;
 #ifdef INSTANCE_RESOLVE
-		if (fully_occluded(center, extent + vec3(job.center_margin.w))) {
+		if (fully_occluded(center, extent + vec3(job.center_margin.w), false)) {
 			history.state[slot] = base + 3u;
 			if (params.range.w != 0u) {
 				atomicAdd(hidden_count, 1u);

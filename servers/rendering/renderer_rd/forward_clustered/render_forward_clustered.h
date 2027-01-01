@@ -111,7 +111,8 @@ public:
 		uint32_t last_probe = 0;
 		uint32_t enabled = 0;
 		uint32_t weak = 0;
-		bool adaptive = false;
+		uint32_t requested = 0;
+		void miss(uint32_t p_flags);
 		void observe(uint32_t p_flag, int64_t p_saved, int64_t p_budget);
 	};
 
@@ -402,13 +403,14 @@ private:
 			PAGES = 32,
 			COMPACT = 64,
 			ADAPTIVE = 128,
+			COARSE_TEST = 256, // Study control without boundary refinement.
 			TEMPORAL = COLOR | PREDICT,
 			SHARED = TEMPORAL | RIGID,
 			BLOCKS = SHARED | TERRAIN | SPLIT,
 			COVER = BLOCKS | PAGES,
 			PACKED = COVER | COMPACT,
 		};
-		static uint32_t parse(const String &p_name);
+		static uint32_t parse(const String &p_name, bool p_study = false);
 		uint32_t mode = OFF;
 		uint32_t features = OFF;
 		bool compare = false;

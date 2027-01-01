@@ -203,6 +203,18 @@ void RenderForwardClustered::_queue_instance_culling(const RenderDataRD *p_rende
 
 void RenderForwardClustered::_dispatch_instance_culling(InstanceCullBatch &c, bool p_shadow, const RenderDataRD *p_depth_data) {
 	GodotProfileZone("Forward+ dispatch instance culling");
+	// Unloaded candidates produce no GPU callback. Count the missing work on
+	// the same sampling schedule so that empty views also stop testing.
+	if (p_depth_data && instance_depth.sample && (instance_depth.features & InstanceDepth::ADAPTIVE)) {
+		OcclusionFeedback &feedback = **instance_depth.feedback;
+		if (c.jobs.is_empty()) {
+			feedback.miss(InstanceDepth::TEMPORAL);
+			feedback.late_jobs.clear();
+		}
+		if (block_depth.blocks.is_empty()) {
+			feedback.miss(InstanceDepth::RIGID | InstanceDepth::TERRAIN | InstanceDepth::PAGES);
+		}
+	}
 	if (c.jobs.is_empty()) {
 		if (p_depth_data && !block_depth.blocks.is_empty()) {
 			instance_depth.active = _prepare_instance_depth(p_depth_data);
@@ -400,7 +412,7 @@ void RenderForwardClustered::_resolve_instance_depth() {
 	cl = rd->compute_list_begin();
 	if (!block_depth.blocks.is_empty()) {
 		const uint32_t count = block_depth.blocks.size();
-		const uint32_t block_params[4] = { count, uint32_t(block_depth.compact), 0, 0 };
+		const uint32_t block_params[4] = { count, uint32_t(block_depth.compact), uint32_t(!(d.features & InstanceDepth::COARSE_TEST)), 0 };
 		rd->compute_list_bind_compute_pipeline(cl, block_depth.pipeline);
 		rd->compute_list_bind_uniform_set(cl, block_depth.bindings, 0);
 		rd->compute_list_set_push_constant(cl, block_params, sizeof(block_params));
@@ -418,7 +430,7 @@ void RenderForwardClustered::_resolve_instance_depth() {
 	rd->draw_command_end_label();
 	if (!block_depth.blocks.is_empty()) {
 		const bool trace = instance_cull.trace && ++block_depth.frames % 120 == 0;
-		if (trace || (d.sample && d.feedback->adaptive)) {
+		if (trace || (d.sample && (d.features & InstanceDepth::ADAPTIVE))) {
 			_sample_occlusion_blocks(trace);
 		}
 	}

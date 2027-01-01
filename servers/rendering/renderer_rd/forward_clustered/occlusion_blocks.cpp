@@ -38,7 +38,7 @@
 
 using namespace RendererSceneRenderImplementation;
 
-uint32_t RenderForwardClustered::InstanceDepth::parse(const String &p_name) {
+uint32_t RenderForwardClustered::InstanceDepth::parse(const String &p_name, bool p_study) {
 	if (p_name == "color") {
 		return COLOR;
 	}
@@ -71,6 +71,9 @@ uint32_t RenderForwardClustered::InstanceDepth::parse(const String &p_name) {
 	}
 	if (p_name == "auto") {
 		return PACKED | ADAPTIVE;
+	}
+	if (p_study && (p_name == "coarse" || p_name == "auto_coarse")) {
+		return PACKED | COARSE_TEST | (p_name == "auto_coarse" ? ADAPTIVE : OFF);
 	}
 	if (p_name == "pages") {
 		return TEMPORAL | TERRAIN | PAGES | COMPACT;
@@ -252,16 +255,18 @@ bool RenderForwardClustered::_prepare_occlusion_blocks(RID p_tiles, RID p_sample
 	return b.bindings.is_valid();
 }
 
+void RenderForwardClustered::OcclusionFeedback::miss(uint32_t p_flags) {
+	enabled &= ~(weak & p_flags);
+	weak |= p_flags;
+}
+
 void RenderForwardClustered::OcclusionFeedback::observe(uint32_t p_flag, int64_t p_saved, int64_t p_budget) {
 	// Two weak observations to disable. Re-enabling requires the full budget.
 	if (p_saved >= p_budget) {
 		enabled |= p_flag;
 		weak &= ~p_flag;
 	} else if (p_saved < p_budget * 2 / 3) {
-		if (weak & p_flag) {
-			enabled &= ~p_flag;
-		}
-		weak |= p_flag;
+		miss(p_flag);
 	} else {
 		weak &= ~p_flag;
 	}
@@ -270,9 +275,9 @@ void RenderForwardClustered::OcclusionFeedback::observe(uint32_t p_flag, int64_t
 void RenderForwardClustered::_select_occlusion_features(RenderBufferDataForwardClustered &p_buffers, const Transform3D &p_camera) {
 	InstanceDepth &d = instance_depth;
 	const bool adaptive = d.features & InstanceDepth::ADAPTIVE;
-	if (p_buffers.occlusion_feedback.is_null() || p_buffers.occlusion_feedback->adaptive != adaptive) {
+	if (p_buffers.occlusion_feedback.is_null() || p_buffers.occlusion_feedback->requested != d.features) {
 		p_buffers.occlusion_feedback.instantiate();
-		p_buffers.occlusion_feedback->adaptive = adaptive;
+		p_buffers.occlusion_feedback->requested = d.features;
 	}
 	d.feedback = p_buffers.occlusion_feedback;
 	OcclusionFeedback &f = **d.feedback;
@@ -284,7 +289,7 @@ void RenderForwardClustered::_select_occlusion_features(RenderBufferDataForwardC
 		f.last_probe = f.frame;
 		f.anchor = p_camera;
 	} else if (adaptive) {
-		d.features = f.enabled | InstanceDepth::COMPACT | InstanceDepth::ADAPTIVE;
+		d.features = f.enabled | InstanceDepth::COMPACT | InstanceDepth::ADAPTIVE | (f.requested & InstanceDepth::COARSE_TEST);
 		if (f.enabled & InstanceDepth::RIGID) {
 			d.features |= InstanceDepth::SPLIT;
 		}
@@ -327,7 +332,7 @@ void RenderForwardClustered::_receive_instance_sample(const PackedByteArray &p_d
 			p_feedback->late_jobs.insert(key);
 		}
 	}
-	if (p_feedback->adaptive) {
+	if (p_feedback->requested & InstanceDepth::ADAPTIVE) {
 		p_feedback->observe(InstanceDepth::TEMPORAL, hidden - recovered, 90000 + p_jobs.size() * 75);
 	}
 	if (p_trace) {
@@ -406,13 +411,10 @@ void RenderForwardClustered::_receive_block_sample(const PackedByteArray &p_data
 	const int meadow = RSE::OCCLUSION_PAGE_MEADOW;
 	const int turf = RSE::OCCLUSION_PAGE_TURF;
 	const int shrub = RSE::OCCLUSION_PAGE_SHRUB;
-	if (p_feedback.is_valid() && p_feedback->adaptive) {
-		if (tested[rigid]) {
-			p_feedback->observe(InstanceDepth::RIGID, hidden[rigid], 80000 + tested[rigid] * 200);
-		}
-		if (tested[card] + tested[meadow] + tested[turf] + tested[shrub]) {
-			p_feedback->observe(InstanceDepth::PAGES, hidden[card] + hidden[meadow] + hidden[turf] + hidden[shrub], 16000 + (p_info.size() - tested[rigid]) * 40);
-		}
+	if (p_feedback.is_valid() && (p_feedback->requested & InstanceDepth::ADAPTIVE)) {
+		// A previous category may have disappeared while the other is still present.
+		p_feedback->observe(InstanceDepth::RIGID, hidden[rigid], 80000 + tested[rigid] * 200);
+		p_feedback->observe(InstanceDepth::PAGES, hidden[card] + hidden[meadow] + hidden[turf] + hidden[shrub], 16000 + (p_info.size() - tested[rigid]) * 40);
 		p_feedback->observe(InstanceDepth::TERRAIN, terrain, 25000 + p_info.size() * 50);
 	}
 	if (p_trace) {
