@@ -116,6 +116,10 @@ void RenderForwardClustered::_queue_instance_culling(const RenderDataRD *p_rende
 		}
 		uint32_t &job_index = shadow ? instance_cull.shadow_jobs[i] : surface->instance_cull_job;
 		job_index = UINT32_MAX;
+		// A shader can write a nearer depth than its bounds and occlude its own color pass.
+		if (!shadow && surface->shader->writes_depth) {
+			continue;
+		}
 		const GeometryInstanceForwardClustered *owner = surface->owner;
 		if (owner->instance_count < 2 || c.jobs.size() >= 65535 ||
 				(!shadow && (!(surface->flags & GeometryInstanceSurfaceDataCache::FLAG_PASS_OPAQUE) || (surface->flags & GeometryInstanceSurfaceDataCache::FLAG_PASS_ALPHA)))) {
