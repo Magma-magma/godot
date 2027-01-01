@@ -48,6 +48,7 @@ LightStorage *LightStorage::get_singleton() {
 LightStorage::LightStorage() {
 	singleton = this;
 	prioritize_local_shadows = GLOBAL_GET("rendering/lights_and_shadows/positional_shadow/prioritize_nearby_lights");
+	positional_shadow_cache.init_from_project_settings();
 
 	TextureStorage *texture_storage = TextureStorage::get_singleton();
 
@@ -79,6 +80,8 @@ LightStorage::LightStorage() {
 }
 
 LightStorage::~LightStorage() {
+	positional_shadow_cache.print_summary_trace();
+	positional_shadow_cache.clear();
 	free_reflection_data();
 	free_light_data();
 
@@ -595,10 +598,16 @@ void LightStorage::light_instance_free(RID p_light) {
 		uint32_t s = key & SHADOW_INDEX_MASK;
 
 		shadow_atlas->quadrants[q].shadows.write[s].owner = RID();
+		shadow_atlas->quadrants[q].shadows.write[s].alloc_epoch = 0;
+		shadow_atlas->quadrants[q].shadows.write[s].last_coverage = 0.0f;
+		positional_shadow_cache.invalidate_slot(E.get_id(), uint8_t(q), s);
 
 		if (key & OMNI_LIGHT_FLAG) {
 			// Omni lights use two atlas spots, make sure to clear the other as well
 			shadow_atlas->quadrants[q].shadows.write[s + 1].owner = RID();
+			shadow_atlas->quadrants[q].shadows.write[s + 1].alloc_epoch = 0;
+			shadow_atlas->quadrants[q].shadows.write[s + 1].last_coverage = 0.0f;
+			positional_shadow_cache.invalidate_slot(E.get_id(), uint8_t(q), s + 1);
 		}
 
 		shadow_atlas->shadow_owners.erase(p_light);
@@ -2449,6 +2458,8 @@ void LightStorage::shadow_atlas_set_size(RID p_atlas, int p_size, bool p_16_bits
 	}
 
 	// erasing atlas
+	positional_shadow_cache.free_atlas(p_atlas.get_id());
+	shadow_atlas->next_slot_epoch++;
 	if (shadow_atlas->depth.is_valid()) {
 		RD::get_singleton()->free_rid(shadow_atlas->depth);
 		shadow_atlas->depth = RID();
@@ -2497,6 +2508,8 @@ void LightStorage::shadow_atlas_set_quadrant_subdivision(RID p_atlas, int p_quad
 	}
 
 	//erase all data from quadrant
+	positional_shadow_cache.invalidate_quadrant(p_atlas.get_id(), uint8_t(p_quadrant));
+	shadow_atlas->next_slot_epoch++;
 	for (int i = 0; i < shadow_atlas->quadrants[p_quadrant].shadows.size(); i++) {
 		if (shadow_atlas->quadrants[p_quadrant].shadows[i].owner.is_valid()) {
 			shadow_atlas->shadow_owners.erase(shadow_atlas->quadrants[p_quadrant].shadows[i].owner);
@@ -2874,11 +2887,27 @@ bool LightStorage::shadow_atlas_update_light(RID p_atlas, RID p_light_instance, 
 		old_quadrant = (old_key >> QUADRANT_SHIFT) & 0x3;
 		old_shadow = old_key & SHADOW_INDEX_MASK;
 
-		should_realloc = shadow_atlas->quadrants[old_quadrant].subdivision != (uint32_t)best_subdiv && (tick - shadow_atlas->quadrants[old_quadrant].shadows[old_shadow].alloc_tick > shadow_atlas_realloc_tolerance_msec);
-		should_redraw = shadow_atlas->quadrants[old_quadrant].shadows[old_shadow].version != p_light_version;
+		ShadowAtlas::Quadrant::Shadow &old_slot = shadow_atlas->quadrants[old_quadrant].shadows.write[old_shadow];
+		old_slot.last_coverage = p_coverage;
+
+		const uint64_t elapsed_msec = tick >= old_slot.alloc_tick ? (tick - old_slot.alloc_tick) : 0;
+		if (shadow_atlas->ranked || !positional_shadow_static_cache_supported) {
+			should_realloc = shadow_atlas->quadrants[old_quadrant].subdivision != (uint32_t)best_subdiv && (elapsed_msec > shadow_atlas_realloc_tolerance_msec);
+		} else {
+			PositionalShadowAtlasCache::HysteresisQuery hq;
+			hq.quad_size = quad_size;
+			hq.current_subdivision = shadow_atlas->quadrants[old_quadrant].subdivision;
+			hq.candidate_subdivision = uint32_t(best_subdiv);
+			hq.coverage = p_coverage;
+			hq.elapsed_msec = elapsed_msec;
+			hq.default_tolerance_msec = shadow_atlas_realloc_tolerance_msec;
+			hq.renderer_supports_cache = positional_shadow_static_cache_supported;
+			should_realloc = PositionalShadowAtlasCache::should_reallocate_slot(positional_shadow_cache.get_config(), hq);
+		}
+		should_redraw = old_slot.version != p_light_version;
 
 		if (!should_realloc) {
-			shadow_atlas->quadrants[old_quadrant].shadows.write[old_shadow].version = p_light_version;
+			old_slot.version = p_light_version;
 			//already existing, see if it should redraw or it's just OK
 			return should_redraw;
 		}
@@ -2905,22 +2934,32 @@ bool LightStorage::shadow_atlas_update_light(RID p_atlas, RID p_light_instance, 
 		if (old_quadrant != SHADOW_INVALID) {
 			shadow_atlas->quadrants[old_quadrant].shadows.write[old_shadow].version = 0;
 			shadow_atlas->quadrants[old_quadrant].shadows.write[old_shadow].owner = RID();
+			shadow_atlas->quadrants[old_quadrant].shadows.write[old_shadow].alloc_epoch = 0;
+			shadow_atlas->quadrants[old_quadrant].shadows.write[old_shadow].last_coverage = 0.0f;
+			positional_shadow_cache.invalidate_slot(p_atlas.get_id(), uint8_t(old_quadrant), old_shadow);
 
 			if (old_key & OMNI_LIGHT_FLAG) {
 				shadow_atlas->quadrants[old_quadrant].shadows.write[old_shadow + 1].version = 0;
 				shadow_atlas->quadrants[old_quadrant].shadows.write[old_shadow + 1].owner = RID();
+				shadow_atlas->quadrants[old_quadrant].shadows.write[old_shadow + 1].alloc_epoch = 0;
+				shadow_atlas->quadrants[old_quadrant].shadows.write[old_shadow + 1].last_coverage = 0.0f;
+				positional_shadow_cache.invalidate_slot(p_atlas.get_id(), uint8_t(old_quadrant), old_shadow + 1);
 			}
 		}
 
 		uint32_t new_key = new_quadrant << QUADRANT_SHIFT;
 		new_key |= new_shadow;
+		const uint64_t slot_epoch = shadow_atlas->next_slot_epoch++;
 
 		ShadowAtlas::Quadrant::Shadow *sh = &shadow_atlas->quadrants[new_quadrant].shadows.write[new_shadow];
 		_shadow_atlas_invalidate_shadow(sh, p_atlas, shadow_atlas, new_quadrant, new_shadow);
+		positional_shadow_cache.invalidate_slot(p_atlas.get_id(), uint8_t(new_quadrant), uint32_t(new_shadow));
 
 		sh->owner = p_light_instance;
 		sh->alloc_tick = tick;
 		sh->version = p_light_version;
+		sh->alloc_epoch = slot_epoch;
+		sh->last_coverage = p_coverage;
 
 		if (is_omni) {
 			new_key |= OMNI_LIGHT_FLAG;
@@ -2928,10 +2967,13 @@ bool LightStorage::shadow_atlas_update_light(RID p_atlas, RID p_light_instance, 
 			int new_omni_shadow = new_shadow + 1;
 			ShadowAtlas::Quadrant::Shadow *extra_sh = &shadow_atlas->quadrants[new_quadrant].shadows.write[new_omni_shadow];
 			_shadow_atlas_invalidate_shadow(extra_sh, p_atlas, shadow_atlas, new_quadrant, new_omni_shadow);
+			positional_shadow_cache.invalidate_slot(p_atlas.get_id(), uint8_t(new_quadrant), uint32_t(new_omni_shadow));
 
 			extra_sh->owner = p_light_instance;
 			extra_sh->alloc_tick = tick;
 			extra_sh->version = p_light_version;
+			extra_sh->alloc_epoch = slot_epoch;
+			extra_sh->last_coverage = p_coverage;
 		}
 
 		li->shadow_atlases.insert(p_atlas);
@@ -2956,11 +2998,17 @@ void LightStorage::_shadow_atlas_invalidate_shadow(ShadowAtlas::Quadrant::Shadow
 			ShadowAtlas::Quadrant::Shadow *omni_shadow = &p_shadow_atlas->quadrants[p_quadrant].shadows.write[omni_shadow_idx];
 			omni_shadow->version = 0;
 			omni_shadow->owner = RID();
+			omni_shadow->alloc_epoch = 0;
+			omni_shadow->last_coverage = 0.0f;
+			positional_shadow_cache.invalidate_slot(p_atlas.get_id(), uint8_t(p_quadrant), omni_shadow_idx);
 		}
 
 		p_shadow_atlas->shadow_owners.erase(p_shadow->owner);
 		p_shadow->version = 0;
 		p_shadow->owner = RID();
+		p_shadow->alloc_epoch = 0;
+		p_shadow->last_coverage = 0.0f;
+		positional_shadow_cache.invalidate_slot(p_atlas.get_id(), uint8_t(p_quadrant), p_shadow_idx);
 		sli->shadow_atlases.erase(p_atlas);
 	}
 }
@@ -2977,7 +3025,7 @@ RD::DataFormat LightStorage::get_shadow_atlas_depth_format(bool p_16_bits) {
 }
 
 uint32_t LightStorage::get_shadow_atlas_depth_usage_bits() {
-	return RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+	return RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT | RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT;
 }
 
 /* DIRECTIONAL SHADOW */
@@ -3112,7 +3160,7 @@ RD::DataFormat LightStorage::get_cubemap_depth_format() {
 }
 
 uint32_t LightStorage::get_cubemap_depth_usage_bits() {
-	return RD::TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT;
+	return RD::TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT | RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT;
 }
 
 bool LightStorage::get_shadow_cubemaps_used() const {

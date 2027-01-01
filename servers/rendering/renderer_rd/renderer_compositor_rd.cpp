@@ -403,6 +403,7 @@ RendererCompositorRD::RendererCompositorRD() {
 	}
 
 	ERR_FAIL_NULL_MSG(scene, "No RendererSceneRenderRDs available.");
+	light_storage->set_positional_shadow_static_cache_supported(scene->supports_positional_shadow_static_cache());
 	scene->init();
 }
 

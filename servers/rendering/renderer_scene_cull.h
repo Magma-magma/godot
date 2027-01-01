@@ -1033,6 +1033,7 @@ public:
 
 	LocalVector<Vector2> camera_jitter_array;
 	RenderingLightCuller *light_culler = nullptr;
+	RSE::ViewportDebugDraw debug_draw_mode = RSE::VIEWPORT_DEBUG_DRAW_DISABLED;
 
 	virtual RID instance_allocate();
 	virtual void instance_initialize(RID p_rid);
@@ -1094,7 +1095,7 @@ public:
 
 	void _light_instance_setup_directional_shadow(int p_shadow_index, Instance *p_instance, const Transform3D p_cam_transform, const Projection &p_cam_projection, bool p_cam_orthogonal, bool p_cam_vaspect);
 
-	_FORCE_INLINE_ bool _light_instance_update_shadow(Instance *p_instance, const Transform3D p_cam_transform, const Projection &p_cam_projection, bool p_cam_orthogonal, bool p_cam_vaspect, RID p_shadow_atlas, Scenario *p_scenario, float p_screen_mesh_lod_threshold, uint32_t p_visible_layers = 0xFFFFFF);
+	_FORCE_INLINE_ bool _light_instance_update_shadow(Instance *p_instance, const Transform3D p_cam_transform, const Projection &p_cam_projection, bool p_cam_orthogonal, bool p_cam_vaspect, RID p_shadow_atlas, Scenario *p_scenario, float p_screen_mesh_lod_threshold, uint32_t p_visible_layers = 0xFFFFFF, bool p_skip_regular_light_camera_cull = false);
 
 	RID _render_get_environment(RID p_camera, RID p_scenario);
 	RID _render_get_compositor(RID p_camera, RID p_scenario);
@@ -1412,7 +1413,23 @@ public:
 	PASS1(gi_set_use_half_resolution, bool)
 
 	/* Misc */
-	PASS1(set_debug_draw_mode, RSE::ViewportDebugDraw)
+	virtual void set_debug_draw_mode(RSE::ViewportDebugDraw p_debug_draw) override {
+		debug_draw_mode = p_debug_draw;
+		scene_render->set_debug_draw_mode(p_debug_draw);
+	}
+
+	static _FORCE_INLINE_ bool should_skip_regular_light_camera_cull(
+			bool p_static_cache_enabled,
+			bool p_renderer_supports_static_cache,
+			RID p_shadow_atlas,
+			RID p_reflection_probe,
+			RSE::ViewportDebugDraw p_debug_draw_mode) {
+		return p_static_cache_enabled &&
+				p_renderer_supports_static_cache &&
+				p_shadow_atlas.is_valid() &&
+				p_reflection_probe.is_null() &&
+				p_debug_draw_mode == RSE::VIEWPORT_DEBUG_DRAW_DISABLED;
+	}
 
 	PASS1(decals_set_filter, RSE::DecalFilter)
 	PASS1(light_projectors_set_filter, RSE::LightProjectorFilter)
