@@ -2292,6 +2292,7 @@ void RenderingServer::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("texture_replace", "texture", "by_texture"), &RenderingServer::texture_replace);
 	ClassDB::bind_method(D_METHOD("texture_replace_compatible", "texture", "by_texture"), &RenderingServer::texture_replace_compatible);
 	ClassDB::bind_method(D_METHOD("texture_set_size_override", "texture", "width", "height"), &RenderingServer::texture_set_size_override);
+	ClassDB::bind_method(D_METHOD("render_target_set_occlusion_terrain", "target", "faces", "opening"), &RenderingServer::render_target_set_occlusion_terrain, DEFVAL(Rect2()));
 
 	ClassDB::bind_method(D_METHOD("texture_set_path", "texture", "path"), &RenderingServer::texture_set_path);
 	ClassDB::bind_method(D_METHOD("texture_get_path", "texture"), &RenderingServer::texture_get_path);
@@ -2381,6 +2382,13 @@ void RenderingServer::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("mesh_surface_get_blend_shape_arrays", "mesh", "surface"), &RenderingServer::mesh_surface_get_blend_shape_arrays);
 	ClassDB::bind_method(D_METHOD("mesh_get_surface_count", "mesh"), &RenderingServer::mesh_get_surface_count);
 	ClassDB::bind_method(D_METHOD("mesh_set_custom_aabb", "mesh", "aabb"), &RenderingServer::mesh_set_custom_aabb);
+	ClassDB::bind_method(D_METHOD("mesh_set_occlusion_page", "mesh", "page", "margin"), &RenderingServer::mesh_set_occlusion_page, DEFVAL(0.0f));
+	BIND_ENUM_CONSTANT(RSE::OCCLUSION_PAGE_NONE);
+	BIND_ENUM_CONSTANT(RSE::OCCLUSION_PAGE_STRUCTURE);
+	BIND_ENUM_CONSTANT(RSE::OCCLUSION_PAGE_CARD);
+	BIND_ENUM_CONSTANT(RSE::OCCLUSION_PAGE_MEADOW);
+	BIND_ENUM_CONSTANT(RSE::OCCLUSION_PAGE_TURF);
+	BIND_ENUM_CONSTANT(RSE::OCCLUSION_PAGE_MAX);
 	ClassDB::bind_method(D_METHOD("mesh_get_custom_aabb", "mesh"), &RenderingServer::mesh_get_custom_aabb);
 	ClassDB::bind_method(D_METHOD("mesh_surface_remove", "mesh", "surface"), &RenderingServer::mesh_surface_remove);
 	ClassDB::bind_method(D_METHOD("mesh_clear", "mesh"), &RenderingServer::mesh_clear);

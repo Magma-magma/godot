@@ -212,6 +212,7 @@ bool RenderForwardClustered::RenderBufferDataForwardClustered::ensure_mfx_tempor
 #endif
 
 void RenderForwardClustered::RenderBufferDataForwardClustered::free_data() {
+	occlusion_feedback.unref();
 	// JIC, should already have been cleared
 	if (render_buffers) {
 		render_buffers->clear_context(RB_SCOPE_FORWARD_CLUSTERED);
@@ -838,12 +839,24 @@ void RenderForwardClustered::_render_list_template(RenderingDevice::DrawListID p
 						RD::get_singleton()->draw_list_set_push_constant(draw_list, &push_constant, push_constant_size);
 					}
 					RID commands = p_params->late_instance_depth ? instance_depth.late_commands : batch.commands;
-					RD::get_singleton()->draw_list_draw_indirect(draw_list, true, commands, (job->first_command + level) * 20, 1, 0);
+					const uint32_t offset = (job->first_command + level) * 20;
+					if (p_params->late_instance_depth && block_depth.compact && job->instance_count <= block_depth.draw_limit) {
+						// Clamp the instance count to one command. Heterogeneous meshes retain their own bindings.
+						RD::get_singleton()->draw_list_draw_indirect_count(draw_list, true, commands, offset, 1, 20, offset + 4);
+					} else {
+						RD::get_singleton()->draw_list_draw_indirect(draw_list, true, commands, offset, 1, 0);
+					}
 				}
 			} else if (indirect) {
 				RD::get_singleton()->draw_list_draw_indirect(draw_list, index_array_rd.is_valid(), mesh_storage->_multimesh_get_command_buffer_rd_rid(surf->owner->data->base), surf->sort.surface_index * sizeof(uint32_t) * mesh_storage->INDIRECT_MULTIMESH_COMMAND_STRIDE, 1, 0);
 			} else if (p_params->hiz_indirect_buffer.is_valid() && hiz_slot != UINT32_MAX) {
-				RD::get_singleton()->draw_list_draw_indirect(draw_list, index_array_rd.is_valid(), p_params->hiz_indirect_buffer, hiz_slot * 20u, 1, 0);
+				const uint32_t span = p_params->occlusion_ranges ? p_params->occlusion_ranges[hiz_slot].span : 1;
+				if (p_params->occlusion_ranges && block_depth.compact && index_array_rd.is_valid() && (span > 1 || p_params->late_instance_depth)) {
+					const uint32_t count_offset = block_depth.blocks.size() * 20u + hiz_slot * 4u;
+					RD::get_singleton()->draw_list_draw_indirect_count(draw_list, true, p_params->hiz_indirect_buffer, hiz_slot * 20u, span, 20, count_offset);
+				} else {
+					RD::get_singleton()->draw_list_draw_indirect(draw_list, index_array_rd.is_valid(), p_params->hiz_indirect_buffer, hiz_slot * 20u, span, span > 1 ? 20 : 0);
+				}
 			} else {
 				RD::get_singleton()->draw_list_draw(draw_list, index_array_rd.is_valid(), instance_count);
 			}
@@ -3230,14 +3243,30 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	bool depth_pre_pass = (force_depth_pre_pass || scene_shader.depth_prepass_enabled) && depth_framebuffer.is_valid();
 	instance_cull.camera.clear();
 	instance_depth.active = false;
+	instance_depth.features = InstanceDepth::OFF;
+	instance_depth.feedback.unref();
+	instance_depth.sample = false;
+	instance_depth.late_order.clear();
+	block_depth.blocks.clear();
+	block_depth.deferred.clear();
+	if (instance_depth.mode && depth_pre_pass && depth_pass_mode == PASS_MODE_DEPTH_NORMAL_ROUGHNESS && rb_data.is_valid() &&
+			!is_multiview && !is_reflection_probe && !use_msaa && !scene_state.used_opaque_stencil && !instance_cull.use_lod &&
+			!p_render_data->scene_data->cam_orthogonal && p_render_data->render_region == Rect2() &&
+			get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_DISABLED) {
+		instance_depth.features = instance_depth.compare ? InstanceDepth::parse(OS::get_singleton()->get_environment("HAKUREI_INSTANCE_HIZ_CASE")) : instance_depth.mode;
+		if (instance_depth.features & InstanceDepth::COMPACT) {
+			_select_occlusion_features(**rb_data, p_render_data->scene_data->cam_transform);
+		}
+	}
 	const bool has_cull_sources = RendererRD::MeshStorage::get_singleton()->has_cull_multimeshes();
 	if (instance_cull.enabled && has_cull_sources && !is_reflection_probe && (!depth_pre_pass || depth_pass_mode != PASS_MODE_DEPTH)) {
 		_queue_instance_culling(p_render_data, screen_size, 0, render_list[RENDER_LIST_OPAQUE].elements.size());
-		const bool allow_depth = instance_depth.mode != InstanceDepth::OFF && !opt_hiz_occlusion && !instance_cull.use_lod &&
-				depth_pre_pass && depth_pass_mode == PASS_MODE_DEPTH_NORMAL_ROUGHNESS && rb_data.is_valid() &&
-				!is_multiview && !use_msaa && !scene_state.used_opaque_stencil && p_render_data->render_region == Rect2();
-		_dispatch_instance_culling(instance_cull.camera, false, allow_depth ? p_render_data : nullptr);
 	}
+	block_depth.compact = (instance_depth.features & InstanceDepth::COMPACT) && block_depth.draw_limit > 0;
+	if (instance_depth.features & (InstanceDepth::RIGID | InstanceDepth::PAGES)) {
+		_queue_occlusion_blocks(p_render_data);
+	}
+	_dispatch_instance_culling(instance_cull.camera, false, instance_depth.features ? p_render_data : nullptr);
 	if (!instance_depth.active) {
 		instance_depth.previous_depth = RID();
 	}
@@ -3316,6 +3345,9 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 			depth_element_count = depth_prepass_order.size();
 		}
 
+		if (instance_depth.active && !block_depth.deferred.is_empty()) {
+			_partition_depth_order(depth_order_ptr, depth_element_count);
+		}
 		if (use_hiz_occlusion) {
 			const Vector3 cam_origin = p_render_data->scene_data->cam_transform.origin;
 			const Projection curr_view_proj = p_render_data->scene_data->get_cam_projection() * Projection(p_render_data->scene_data->cam_transform.affine_inverse());
@@ -3636,11 +3668,16 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 			_render_list_with_draw_list(&render_list_params, depth_framebuffer, RD::DrawFlags(needs_pre_resolve ? RD::DRAW_DEFAULT_ALL : RD::DRAW_CLEAR_ALL), depth_pass_clear, 0.0f, 0u, p_render_data->render_region);
 			if (instance_depth.active) {
 				_resolve_instance_depth();
-				if (instance_depth.predict) {
+				if (!instance_depth.late_order.is_empty()) {
 					// Preserve the existing depth and normals. Only newly exposed instances need this draw.
 					render_list_params.element_order = instance_depth.late_order.ptr();
 					render_list_params.element_count = instance_depth.late_order.size();
 					render_list_params.late_instance_depth = true;
+					if (!block_depth.deferred.is_empty()) {
+						render_list_params.hiz_slots = block_depth.slots.ptr();
+						render_list_params.occlusion_ranges = block_depth.blocks.ptr();
+						render_list_params.hiz_indirect_buffer = block_depth.commands;
+					}
 					_render_list_with_draw_list(&render_list_params, depth_framebuffer, RD::DRAW_DEFAULT_ALL, Vector<Color>(), 0.0f, 0u, p_render_data->render_region);
 				}
 			}
@@ -3803,6 +3840,11 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 			uint32_t opaque_color_pass_flags = using_motion_pass ? (color_pass_flags & ~uint32_t(COLOR_PASS_FLAG_MOTION_VECTORS)) : color_pass_flags;
 			RID opaque_framebuffer = using_motion_pass ? rb_data->get_color_pass_fb(opaque_color_pass_flags) : color_framebuffer;
 			RenderListParameters render_list_params(render_list[RENDER_LIST_OPAQUE].elements.ptr(), render_list[RENDER_LIST_OPAQUE].element_info.ptr(), render_list[RENDER_LIST_OPAQUE].elements.size(), reverse_cull, PASS_MODE_COLOR, opaque_color_pass_flags, rb_data.is_null(), p_render_data->directional_light_soft_shadows, rp_uniform_set, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, opaque_specialization, !is_reflection_probe, nullptr, false, hiz_active_this_frame ? hiz.indirect_color_buffer : RID(), hiz_active_this_frame ? hiz.elem_to_slot.ptr() : nullptr);
+			if (instance_depth.active && !block_depth.blocks.is_empty()) {
+				render_list_params.hiz_slots = block_depth.slots.ptr();
+				render_list_params.occlusion_ranges = block_depth.blocks.ptr();
+				render_list_params.hiz_indirect_buffer = block_depth.commands;
+			}
 			RD::DrawFlags clear_flags = load_color ? RD::DRAW_DEFAULT_ALL : RD::DRAW_CLEAR_COLOR_ALL;
 			if (load_color && using_pre_opaque_motion && using_taa && !using_upscaling && (opaque_color_pass_flags & COLOR_PASS_FLAG_MOTION_VECTORS)) {
 				// TAA consumes actual velocity on background pixels, including when color is retained.
@@ -7002,11 +7044,14 @@ RenderForwardClustered::RenderForwardClustered() {
 	instance_cull.use_lod = _is_p3b_opt_enabled("HAKUREI_RENDER_OPT_INSTANCE_LOD", false);
 	instance_cull.trace = _is_p3b_opt_enabled("HAKUREI_RENDER_TRACE_INSTANCE_CULL", false);
 	const String instance_hiz = OS::get_singleton()->get_environment("HAKUREI_RENDER_OPT_INSTANCE_HIZ").strip_edges().to_lower();
-	instance_depth.compare = instance_hiz == "compare";
-	if (instance_hiz == "color") {
-		instance_depth.mode = InstanceDepth::COLOR;
-	} else if (instance_depth.compare || instance_hiz == "temporal" || instance_hiz == "1") {
-		instance_depth.mode = InstanceDepth::TEMPORAL;
+	instance_depth.compare = instance_hiz == "compare" || instance_hiz == "study";
+	block_depth.draw_limit = RD::get_singleton()->get_device_driver()->get_indirect_count_limit();
+	instance_depth.mode = instance_depth.compare ? InstanceDepth::SHARED : InstanceDepth::parse(instance_hiz);
+	if (instance_depth.mode && opt_hiz_occlusion) {
+		// A rigid-only launch can still select the historical implementation.
+		// With both switches, never allocate or build a second pyramid.
+		instance_depth.mode |= InstanceDepth::RIGID;
+		opt_hiz_occlusion = false;
 	}
 	opt_static_csm_cache = opt_shadow_far_cache && _is_render_opt_enabled("HAKUREI_RENDER_OPT_STATIC_CSM");
 	opt_shadow_layers = _is_p3b_opt_enabled("HAKUREI_RENDER_OPT_SHADOW_LAYERS", false);
@@ -7234,6 +7279,7 @@ RenderForwardClustered::RenderForwardClustered() {
 
 RenderForwardClustered::~RenderForwardClustered() {
 	_free_instance_cull_buffers();
+	_free_occlusion_blocks();
 	for (RID pipeline : { instance_depth.reduce_pipeline, instance_depth.predict_pipeline, instance_depth.resolve_pipeline }) {
 		if (pipeline.is_valid()) {
 			RD::get_singleton()->free_rid(pipeline);

@@ -144,6 +144,16 @@ enum {
 	ARRAY_CUSTOM_COUNT = ARRAY_BONES - ARRAY_CUSTOM0
 };
 
+// Only explicitly bounded vertex programs may take the page path.
+enum OcclusionPage {
+	OCCLUSION_PAGE_NONE,
+	OCCLUSION_PAGE_STRUCTURE,
+	OCCLUSION_PAGE_CARD,
+	OCCLUSION_PAGE_MEADOW,
+	OCCLUSION_PAGE_TURF,
+	OCCLUSION_PAGE_MAX,
+};
+
 enum ArrayCustomFormat {
 	ARRAY_CUSTOM_RGBA8_UNORM,
 	ARRAY_CUSTOM_RGBA8_SNORM,

@@ -6486,6 +6486,10 @@ void RenderingDevice::draw_list_draw(DrawListID p_list, bool p_use_indices, uint
 }
 
 void RenderingDevice::draw_list_draw_indirect(DrawListID p_list, bool p_use_indices, RID p_buffer, uint32_t p_offset, uint32_t p_draw_count, uint32_t p_stride) {
+	draw_list_draw_indirect_count(p_list, p_use_indices, p_buffer, p_offset, p_draw_count, p_stride, UINT32_MAX);
+}
+
+void RenderingDevice::draw_list_draw_indirect_count(DrawListID p_list, bool p_use_indices, RID p_buffer, uint32_t p_offset, uint32_t p_draw_count, uint32_t p_stride, uint32_t p_count_offset) {
 	ERR_RENDER_THREAD_GUARD();
 
 	ERR_FAIL_COND(!draw_list.active);
@@ -6529,8 +6533,14 @@ void RenderingDevice::draw_list_draw_indirect(DrawListID p_list, bool p_use_indi
 
 		ERR_FAIL_COND_MSG(p_offset + 20 > buffer->size, "Offset provided (+20) is past the end of buffer.");
 
-		draw_graph.add_draw_list_draw_indexed_indirect(buffer->driver_id, p_offset, p_draw_count, p_stride);
+		if (p_count_offset != UINT32_MAX) {
+			ERR_FAIL_COND(p_draw_count == 0 || p_draw_count > driver->get_indirect_count_limit());
+			ERR_FAIL_COND(((p_count_offset | p_stride | p_offset) & 3) != 0 || p_stride < 20);
+			ERR_FAIL_COND(uint64_t(p_count_offset) + 4 > buffer->size || uint64_t(p_offset) + uint64_t(p_draw_count - 1) * p_stride + 20 > buffer->size);
+		}
+		draw_graph.add_draw_list_draw_indexed_indirect(buffer->driver_id, p_offset, p_draw_count, p_stride, p_count_offset);
 	} else {
+		ERR_FAIL_COND(p_count_offset != UINT32_MAX);
 		ERR_FAIL_COND_MSG(p_offset + 16 > buffer->size, "Offset provided (+16) is past the end of buffer.");
 
 		draw_graph.add_draw_list_draw_indirect(buffer->driver_id, p_offset, p_draw_count, p_stride);

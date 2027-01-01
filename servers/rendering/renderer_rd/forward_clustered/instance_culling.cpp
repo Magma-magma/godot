@@ -61,9 +61,6 @@ void RenderForwardClustered::_queue_instance_culling(const RenderDataRD *p_rende
 	}
 	const RenderList &list = render_list[shadow ? RENDER_LIST_SECONDARY : RENDER_LIST_OPAQUE];
 	InstanceCullBatch &c = shadow ? instance_cull.shadows : instance_cull.camera;
-	if (!shadow && instance_depth.mode != InstanceDepth::OFF) {
-		instance_depth.late_order.clear();
-	}
 	if (shadow) {
 		const uint32_t first = instance_cull.shadow_jobs.size();
 		instance_cull.shadow_jobs.resize(p_from + p_count);
@@ -172,10 +169,15 @@ void RenderForwardClustered::_queue_instance_culling(const RenderDataRD *p_rende
 		c.vectors = end;
 		c.command_count += job.levels;
 		job_index = c.jobs.size();
-		c.jobs.push_back(job);
-		if (!shadow && instance_depth.mode == InstanceDepth::TEMPORAL) {
-			instance_depth.late_order.push_back(i);
+		if (!shadow && (instance_depth.features & InstanceDepth::PREDICT)) {
+			// Instance Hi-Z excludes LOD overrides. Reuse the last unused LOD
+			// count to enforce the exact same late eligibility on the GPU.
+			if (instance_depth.feedback.is_null() || instance_depth.feedback->late_jobs.has(job.feedback_key())) {
+				job.counts[3] = 1;
+				instance_depth.late_order.push_back(i);
+			}
 		}
+		c.jobs.push_back(job);
 	}
 	params.count = c.jobs.size() - params.first_job;
 	if (!params.count) {
@@ -200,6 +202,9 @@ void RenderForwardClustered::_queue_instance_culling(const RenderDataRD *p_rende
 void RenderForwardClustered::_dispatch_instance_culling(InstanceCullBatch &c, bool p_shadow, const RenderDataRD *p_depth_data) {
 	GodotProfileZone("Forward+ dispatch instance culling");
 	if (c.jobs.is_empty()) {
+		if (p_depth_data && !block_depth.blocks.is_empty()) {
+			instance_depth.active = _prepare_instance_depth(p_depth_data);
+		}
 		return;
 	}
 	RD *rd = RD::get_singleton();
@@ -241,7 +246,7 @@ void RenderForwardClustered::_dispatch_instance_culling(InstanceCullBatch &c, bo
 	if (p_depth_data) {
 		instance_depth.active = _prepare_instance_depth(p_depth_data);
 	}
-	const bool predict_pass = p_depth_data && instance_depth.active;
+	const bool predict_pass = p_depth_data && instance_depth.active && instance_depth.instances;
 	if (p_shadow) {
 		rd->draw_command_begin_label("MultiMesh Instance Shadow Visibility and LOD");
 	} else {
@@ -253,6 +258,7 @@ void RenderForwardClustered::_dispatch_instance_culling(InstanceCullBatch &c, bo
 	if (predict_pass) {
 		rd->compute_list_bind_uniform_set(cl, instance_depth.history_set, 1);
 		c.views[0].pad[0] = instance_depth.predict ? 1 : 0;
+		c.views[0].pad[1] = instance_depth.sample ? c.input_capacity * 5 : 0;
 	}
 	for (const InstanceCullView &params : c.views) {
 		rd->compute_list_set_push_constant(cl, &params, sizeof(params));
@@ -280,20 +286,14 @@ void RenderForwardClustered::_trace_instance_culling(InstanceCullBatch &c, const
 bool RenderForwardClustered::_prepare_instance_depth(const RenderDataRD *p_render_data) {
 	InstanceDepth &d = instance_depth;
 	InstanceCullBatch &c = instance_cull.camera;
-	InstanceDepth::Mode mode = d.mode;
-	if (d.compare) {
-		// Only the measurement build reads the selector during a frame.
-		const String selection = OS::get_singleton()->get_environment("HAKUREI_INSTANCE_HIZ_CASE");
-		if (selection == "color") {
-			mode = InstanceDepth::COLOR;
-		} else if (selection != "temporal") {
-			return false;
-		}
+	d.instances = (d.features & InstanceDepth::COLOR) && !c.jobs.is_empty() && c.views.size() == 1;
+	if (!d.instances && block_depth.blocks.is_empty()) {
+		return false;
 	}
 	const Ref<RenderSceneBuffersRD> &rb = p_render_data->render_buffers;
 	const Size2i size = rb->get_internal_size();
 	const RID depth = rb->get_depth_texture(0);
-	if (c.views.size() != 1 || depth.is_null() || size.x < 4 || size.y < 4) {
+	if (depth.is_null() || size.x < 4 || size.y < 4) {
 		return false;
 	}
 	RD *rd = RD::get_singleton();
@@ -303,9 +303,15 @@ bool RenderForwardClustered::_prepare_instance_depth(const RenderDataRD *p_rende
 		d.shader.initialize(modes);
 		d.version = d.shader.version_create();
 		d.reduce_pipeline = rd->compute_pipeline_create(d.shader.version_get_shader(d.version, 0));
+		if (d.reduce_pipeline.is_null()) {
+			d.mode = InstanceDepth::OFF;
+			ERR_FAIL_V_MSG(false, "Cannot create the shared depth reduction pipeline.");
+		}
+	}
+	if (d.instances && d.predict_pipeline.is_null()) {
 		d.predict_pipeline = rd->compute_pipeline_create(instance_cull.shader.version_get_shader(instance_cull.version, 1));
 		d.resolve_pipeline = rd->compute_pipeline_create(instance_cull.shader.version_get_shader(instance_cull.version, 2));
-		if (d.reduce_pipeline.is_null() || d.predict_pipeline.is_null() || d.resolve_pipeline.is_null()) {
+		if (d.predict_pipeline.is_null() || d.resolve_pipeline.is_null()) {
 			d.mode = InstanceDepth::OFF;
 			ERR_FAIL_V_MSG(false, "Cannot create instance depth pipelines. Keeping frustum culling.");
 		}
@@ -316,12 +322,15 @@ bool RenderForwardClustered::_prepare_instance_depth(const RenderDataRD *p_rende
 		HizDownsamplePushConstant tiles;
 	} view;
 	static_assert(sizeof(View) == 80);
-	if (d.history.is_null()) {
+	if (d.view_buffer.is_null()) {
+		d.view_buffer = rd->uniform_buffer_create(sizeof(View));
+		ERR_FAIL_COND_V(d.view_buffer.is_null(), false);
+	}
+	if (d.instances && d.history.is_null()) {
 		const uint32_t bytes = Math::division_round_up(c.output_capacity, 3u) * sizeof(uint32_t);
 		d.history = rd->storage_buffer_create(bytes);
-		d.view_buffer = rd->uniform_buffer_create(sizeof(View));
 		d.late_output = rd->storage_buffer_create(c.output_capacity * 16);
-		d.late_commands = rd->storage_buffer_create(c.input_capacity * 20, {}, RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT);
+		d.late_commands = rd->storage_buffer_create(c.input_capacity * 28, {}, RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT);
 		if (d.history.is_null() || d.view_buffer.is_null() || d.late_output.is_null() || d.late_commands.is_null() ||
 				rd->buffer_clear(d.history, 0, bytes) != OK) {
 			_free_instance_depth_buffers();
@@ -336,7 +345,7 @@ bool RenderForwardClustered::_prepare_instance_depth(const RenderDataRD *p_rende
 	const StringName name = SNAME("instance_depth_tiles");
 	RID tiles = rb->has_texture(RB_SCOPE_FORWARD_CLUSTERED, name) ? rb->get_texture(RB_SCOPE_FORWARD_CLUSTERED, name) :
 			rb->create_texture(RB_SCOPE_FORWARD_CLUSTERED, name, RD::DATA_FORMAT_R32_SFLOAT, RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT, RD::TEXTURE_SAMPLES_1, packed_size, 1, 1);
-	if (tiles.is_null() || d.late_transforms.is_null()) {
+	if (tiles.is_null() || (d.instances && d.late_transforms.is_null())) {
 		return false;
 	}
 	d.tiles = { { size.x, size.y }, { fine_rows, coarse_row } };
@@ -352,22 +361,31 @@ bool RenderForwardClustered::_prepare_instance_depth(const RenderDataRD *p_rende
 	RD::Uniform source(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, sampler);
 	source.append_id(depth);
 	d.reduce_set = cache->get_cache(d.shader.version_get_shader(d.version, 0), 0, source, RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 1, tiles));
+	if (d.reduce_set.is_null() || (!block_depth.blocks.is_empty() && !_prepare_occlusion_blocks(tiles, sampler))) {
+		return false;
+	}
+	d.predict = d.instances && (d.features & InstanceDepth::PREDICT) && d.previous_depth == depth;
+	d.previous_depth = d.instances && (d.features & InstanceDepth::PREDICT) ? depth : RID();
+	if (!d.predict) {
+		d.late_order.clear();
+	}
+	if (!d.instances) {
+		return true;
+	}
 	const RID resolve = instance_cull.shader.version_get_shader(instance_cull.version, 2);
 	d.history_set = cache->get_cache(resolve, 1, RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0, d.history));
 	RD::Uniform pyramid(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, sampler);
 	pyramid.append_id(tiles);
 	d.resolve_set = cache->get_cache(resolve, 2, pyramid, RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 1, d.view_buffer),
 			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, d.late_output), RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, d.late_commands));
-	d.predict = mode == InstanceDepth::TEMPORAL && d.previous_depth == depth;
-	d.previous_depth = mode == InstanceDepth::TEMPORAL ? depth : RID();
-	return d.history_set.is_valid() && d.reduce_set.is_valid() && d.resolve_set.is_valid();
+	return d.history_set.is_valid() && d.resolve_set.is_valid();
 }
 
 void RenderForwardClustered::_resolve_instance_depth() {
 	RD *rd = RD::get_singleton();
 	const InstanceDepth &d = instance_depth;
 	InstanceCullBatch &c = instance_cull.camera;
-	rd->draw_command_begin_label("MultiMesh Current Depth Tiles");
+	rd->draw_command_begin_label("Shared Opaque Depth Tiles");
 	RD::ComputeListID cl = rd->compute_list_begin();
 	rd->compute_list_bind_compute_pipeline(cl, d.reduce_pipeline);
 	rd->compute_list_bind_uniform_set(cl, d.reduce_set, 0);
@@ -376,17 +394,36 @@ void RenderForwardClustered::_resolve_instance_depth() {
 	rd->compute_list_end();
 	rd->draw_command_end_label();
 
-	rd->draw_command_begin_label("MultiMesh Current Visibility and Late Depth");
+	rd->draw_command_begin_label("Opaque Blocks and MultiMesh Visibility");
 	cl = rd->compute_list_begin();
-	rd->compute_list_bind_compute_pipeline(cl, d.resolve_pipeline);
-	rd->compute_list_bind_uniform_set(cl, c.compute_set, 0);
-	rd->compute_list_bind_uniform_set(cl, d.history_set, 1);
-	rd->compute_list_bind_uniform_set(cl, d.resolve_set, 2);
-	rd->compute_list_set_push_constant(cl, &c.views[0], sizeof(InstanceCullView));
-	rd->compute_list_dispatch(cl, c.jobs.size(), 1, 1);
+	if (!block_depth.blocks.is_empty()) {
+		const uint32_t count = block_depth.blocks.size();
+		const uint32_t block_params[4] = { count, uint32_t(block_depth.compact), 0, 0 };
+		rd->compute_list_bind_compute_pipeline(cl, block_depth.pipeline);
+		rd->compute_list_bind_uniform_set(cl, block_depth.bindings, 0);
+		rd->compute_list_set_push_constant(cl, block_params, sizeof(block_params));
+		rd->compute_list_dispatch(cl, Math::division_round_up(count, 64u), 1, 1);
+	}
+	if (d.instances) {
+		rd->compute_list_bind_compute_pipeline(cl, d.resolve_pipeline);
+		rd->compute_list_bind_uniform_set(cl, c.compute_set, 0);
+		rd->compute_list_bind_uniform_set(cl, d.history_set, 1);
+		rd->compute_list_bind_uniform_set(cl, d.resolve_set, 2);
+		rd->compute_list_set_push_constant(cl, &c.views[0], sizeof(InstanceCullView));
+		rd->compute_list_dispatch(cl, c.jobs.size(), 1, 1);
+	}
 	rd->compute_list_end();
 	rd->draw_command_end_label();
-	if (instance_cull.trace && c.frames % 120 == 0) {
+	if (!block_depth.blocks.is_empty()) {
+		const bool trace = instance_cull.trace && ++block_depth.frames % 120 == 0;
+		if (trace || (d.sample && d.feedback->adaptive)) {
+			_sample_occlusion_blocks(trace);
+		}
+	}
+	if (d.sample && d.instances) {
+		_sample_instance_visibility();
+	}
+	if (d.instances && instance_cull.trace && c.frames % 120 == 0) {
 		_trace_instance_culling(c, "color", c.commands);
 		_trace_instance_culling(c, "late", d.late_commands);
 	}

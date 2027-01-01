@@ -247,6 +247,7 @@ public:
 	FUNC2(texture_replace_compatible, RID, RID)
 
 	FUNC3(texture_set_size_override, RID, int, int)
+	FUNC3(render_target_set_occlusion_terrain, RID, const PackedVector3Array &, const Rect2 &)
 // FIXME: Disabled during Vulkan refactoring, should be ported.
 #if 0
 	FUNC2(texture_bind, RID, uint32_t)
@@ -413,6 +414,7 @@ public:
 	FUNC1RC(int, mesh_get_surface_count, RID)
 
 	FUNC2(mesh_set_custom_aabb, RID, const AABB &)
+	FUNC3(mesh_set_occlusion_page, RID, RSE::OcclusionPage, float)
 	FUNC1RC(AABB, mesh_get_custom_aabb, RID)
 
 	FUNC2(mesh_set_path, RID, const String &)

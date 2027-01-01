@@ -69,6 +69,8 @@ MeshStorage *MeshStorage::get_singleton() {
 
 MeshStorage::MeshStorage() {
 	singleton = this;
+	const String mode = OS::get_singleton()->get_environment("HAKUREI_RENDER_OPT_INSTANCE_HIZ").strip_edges().to_lower();
+	build_occlusion_ranges = mode == "study" || mode == "blocks" || mode == "cover" || mode == "compact" || mode == "auto";
 
 	default_rd_storage_buffer = RD::get_singleton()->storage_buffer_create(sizeof(uint32_t) * 4);
 
@@ -285,6 +287,64 @@ void MeshStorage::mesh_set_blend_shape_count(RID p_mesh, int p_blend_shape_count
 }
 
 /// Returns stride
+// Split only when the existing index order already has useful spatial locality.
+// Keep the source mesh, material bindings and primitive order unchanged.
+static void build_surface_occlusion_ranges(const RenderingServerTypes::SurfaceData &p_data, LocalVector<MeshStorage::OcclusionRange> &r_ranges) {
+	const uint64_t exclude = RSE::ARRAY_FLAG_USE_2D_VERTICES | RSE::ARRAY_FLAG_USE_DYNAMIC_UPDATE | RSE::ARRAY_FLAG_USE_STORAGE_BUFFER | RSE::ARRAY_FORMAT_BONES;
+	if (p_data.primitive != RSE::PRIMITIVE_TRIANGLES || (p_data.format & exclude) || !(p_data.format & RSE::ARRAY_FORMAT_VERTEX) ||
+			p_data.index_count < 4096 * 3 || p_data.index_count % 3 || p_data.aabb.get_longest_axis_size() < 2.5f) {
+		return;
+	}
+	const bool compressed = p_data.format & RSE::ARRAY_FLAG_COMPRESS_ATTRIBUTES;
+	const bool short_indices = p_data.vertex_count <= 65536;
+	const uint32_t vertex_bytes = compressed ? 8 : 12;
+	if (uint64_t(p_data.vertex_data.size()) < uint64_t(p_data.vertex_count) * vertex_bytes ||
+			uint64_t(p_data.index_data.size()) != uint64_t(p_data.index_count) * (short_indices ? 2 : 4)) {
+		return;
+	}
+	const auto *indices = p_data.index_data.ptr();
+	const uint8_t *vertices = p_data.vertex_data.ptr();
+	const uint32_t triangles = p_data.index_count / 3;
+	const uint32_t groups = MIN(16u, Math::division_round_up(triangles, 1536u));
+	const Vector3 scale = p_data.aabb.size / 65535.0f;
+	real_t total = 0;
+	for (uint32_t i = 0; i < groups; ++i) {
+		MeshStorage::OcclusionRange range;
+		range.first = (uint64_t(i) * triangles / groups) * 3;
+		range.count = (uint64_t(i + 1) * triangles / groups) * 3 - range.first;
+		for (uint32_t j = 0; j < range.count; ++j) {
+			uint32_t v = short_indices ? reinterpret_cast<const uint16_t *>(indices)[range.first + j] : reinterpret_cast<const uint32_t *>(indices)[range.first + j];
+			if (v >= p_data.vertex_count) {
+				r_ranges.clear();
+				return;
+			}
+			const uint8_t *vertex = vertices + size_t(v) * vertex_bytes;
+			Vector3 point;
+			if (compressed) {
+				const auto *xyz = reinterpret_cast<const uint16_t *>(vertex);
+				point = p_data.aabb.position + Vector3(xyz[0], xyz[1], xyz[2]) * scale;
+			} else {
+				const auto *xyz = reinterpret_cast<const float *>(vertex);
+				point = Vector3(xyz[0], xyz[1], xyz[2]);
+			}
+			if (!point.is_finite()) {
+				r_ranges.clear();
+				return;
+			}
+			if (j == 0) {
+				range.bounds.position = point;
+			} else {
+				range.bounds.expand_to(point);
+			}
+		}
+		total += range.bounds.size.length_squared();
+		r_ranges.push_back(range);
+	}
+	if (total > 0.65f * groups * p_data.aabb.size.length_squared()) {
+		r_ranges.clear();
+	}
+}
+
 void MeshStorage::mesh_add_surface(RID p_mesh, const RenderingServerTypes::SurfaceData &p_surface) {
 	Mesh *mesh = mesh_owner.get_or_null(p_mesh);
 	ERR_FAIL_NULL(mesh);
@@ -464,6 +524,9 @@ void MeshStorage::mesh_add_surface(RID p_mesh, const RenderingServerTypes::Surfa
 	ERR_FAIL_COND_MSG(!new_surface.index_count && !new_surface.vertex_count, "Meshes must contain a vertex array, an index array, or both");
 
 	s->aabb = new_surface.aabb;
+	if (build_occlusion_ranges && !use_as_storage && !mesh->is_auto_shadow_mesh) {
+		build_surface_occlusion_ranges(new_surface, s->occlusion_ranges);
+	}
 	s->bone_aabbs = new_surface.bone_aabbs; //only really useful for returning them.
 	s->mesh_to_skeleton_xform = p_surface.mesh_to_skeleton_xform;
 
@@ -761,6 +824,7 @@ void MeshStorage::mesh_surface_update_vertex_region(RID p_mesh, int p_surface, i
 	const uint8_t *r = p_data.ptr();
 
 	RD::get_singleton()->buffer_update(mesh->surfaces[p_surface]->vertex_buffer, p_offset, data_size, r);
+	mesh->surfaces[p_surface]->occlusion_ranges.clear();
 	mesh->surfaces[p_surface]->geometry_revision++;
 	if (mesh->auto_shadow_mesh.is_valid()) {
 		_mesh_free_auto_shadow_mesh(mesh);
@@ -806,6 +870,7 @@ void RendererRD::MeshStorage::mesh_surface_update_index_region(RID p_mesh, int p
 	const uint8_t *r = p_data.ptr();
 
 	RD::get_singleton()->buffer_update(mesh->surfaces[p_surface]->index_buffer, p_offset, data_size, r);
+	mesh->surfaces[p_surface]->occlusion_ranges.clear();
 	mesh->surfaces[p_surface]->geometry_revision++;
 	if (mesh->auto_shadow_mesh.is_valid()) {
 		_mesh_free_auto_shadow_mesh(mesh);
@@ -918,6 +983,17 @@ int MeshStorage::mesh_get_surface_count(RID p_mesh) const {
 	Mesh *mesh = mesh_owner.get_or_null(p_mesh);
 	ERR_FAIL_NULL_V(mesh, 0);
 	return mesh->surface_count;
+}
+
+void MeshStorage::mesh_set_occlusion_page(RID p_mesh, RSE::OcclusionPage p_page, float p_margin) {
+	Mesh *mesh = mesh_owner.get_or_null(p_mesh);
+	ERR_FAIL_NULL(mesh);
+	ERR_FAIL_INDEX(p_page, RSE::OCCLUSION_PAGE_MAX);
+	ERR_FAIL_COND(!Math::is_finite(p_margin) || p_margin < 0.0f);
+	for (uint32_t i = 0; i < mesh->surface_count; i++) {
+		mesh->surfaces[i]->occlusion_page = p_page;
+		mesh->surfaces[i]->occlusion_margin = p_margin;
+	}
 }
 
 void MeshStorage::mesh_set_custom_aabb(RID p_mesh, const AABB &p_aabb) {
