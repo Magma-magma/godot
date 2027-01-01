@@ -2592,6 +2592,15 @@
 				Sets a mesh's custom aabb.
 			</description>
 		</method>
+		<method name="mesh_set_occlusion_page">
+			<return type="void" />
+			<param index="0" name="mesh" type="RID" />
+			<param index="1" name="page" type="int" enum="RenderingServer.OcclusionPage" />
+			<param index="2" name="margin" type="float" default="0.0" />
+			<description>
+				Tags the mesh and its future surfaces for Forward+ occlusion tests. [param margin] expands the world-space bounds on each side to account for vertex displacement. Use [constant OCCLUSION_PAGE_NONE] to clear the tag.
+			</description>
+		</method>
 		<method name="mesh_set_shadow_mesh">
 			<return type="void" />
 			<param index="0" name="mesh" type="RID" />
@@ -3606,6 +3615,15 @@
 			<param index="1" name="mode" type="int" enum="RenderingServer.ReflectionProbeUpdateMode" />
 			<description>
 				Sets how often the reflection probe updates. Can either be once or every frame.
+			</description>
+		</method>
+		<method name="render_target_set_occlusion_terrain">
+			<return type="void" />
+			<param index="0" name="target" type="RID" />
+			<param index="1" name="faces" type="PackedVector3Array" />
+			<param index="2" name="opening" type="Rect2" default="Rect2(0, 0, 0, 0)" />
+			<description>
+				Sets world-space terrain triangles used to schedule Forward+ depth draws for [param target]. [param opening] marks a gap in the XZ plane. Pass an empty array to clear the terrain. Only current-frame depth can reject draws.
 			</description>
 		</method>
 		<method name="request_frame_drawn_callback">
@@ -5103,6 +5121,27 @@
 		</constant>
 		<constant name="BLEND_SHAPE_MODE_RELATIVE" value="1" enum="BlendShapeMode">
 			Blend shapes are relative to base weight.
+		</constant>
+		<constant name="OCCLUSION_PAGE_NONE" value="0" enum="OcclusionPage">
+			Use the default mesh eligibility rules.
+		</constant>
+		<constant name="OCCLUSION_PAGE_STRUCTURE" value="1" enum="OcclusionPage">
+			Static structure eligible for rigid range testing.
+		</constant>
+		<constant name="OCCLUSION_PAGE_CARD" value="2" enum="OcclusionPage">
+			Spatial batch of tree cards.
+		</constant>
+		<constant name="OCCLUSION_PAGE_MEADOW" value="3" enum="OcclusionPage">
+			Spatial batch of meadow clumps.
+		</constant>
+		<constant name="OCCLUSION_PAGE_TURF" value="4" enum="OcclusionPage">
+			Spatial batch of grass blades.
+		</constant>
+		<constant name="OCCLUSION_PAGE_SHRUB" value="5" enum="OcclusionPage">
+			Spatial batch of shrub cards.
+		</constant>
+		<constant name="OCCLUSION_PAGE_MAX" value="6" enum="OcclusionPage">
+			Represents the size of the [enum OcclusionPage] enum.
 		</constant>
 		<constant name="MULTIMESH_TRANSFORM_2D" value="0" enum="MultimeshTransformFormat">
 			Use [Transform2D] to store MultiMesh transform.

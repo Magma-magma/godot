@@ -35,6 +35,7 @@
 #include "servers/rendering/renderer_rd/shaders/canvas_sdf.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/tex_blit.glsl.gen.h"
 #include "servers/rendering/renderer_rd/storage_rd/forward_id_storage.h"
+#include "servers/rendering/renderer_rd/storage_rd/terrain_horizon.h"
 #include "servers/rendering/rendering_server_types.h"
 #include "servers/rendering/shader_compiler.h"
 #include "servers/rendering/storage/texture_storage.h"
@@ -403,6 +404,7 @@ private:
 	/* RENDER TARGET API */
 
 	struct RenderTarget {
+		TerrainHorizon terrain_horizon;
 		Size2i size;
 		uint32_t view_count;
 		RID color;
@@ -862,6 +864,11 @@ public:
 	virtual Point2i render_target_get_position(RID p_render_target) const override;
 	virtual void render_target_set_size(RID p_render_target, int p_width, int p_height, uint32_t p_view_count) override;
 	virtual Size2i render_target_get_size(RID p_render_target) const override;
+	virtual void render_target_set_occlusion_terrain(RID p_target, const PackedVector3Array &p_faces, const Rect2 &p_opening) override;
+	const TerrainHorizon *render_target_get_occlusion_terrain(RID p_target) const {
+		const RenderTarget *target = get_render_target(p_target);
+		return target && target->terrain_horizon.is_valid() ? &target->terrain_horizon : nullptr;
+	}
 	virtual void render_target_set_transparent(RID p_render_target, bool p_is_transparent) override;
 	virtual bool render_target_get_transparent(RID p_render_target) const override;
 	virtual void render_target_set_direct_to_screen(RID p_render_target, bool p_direct_to_screen) override;

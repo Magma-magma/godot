@@ -41,16 +41,61 @@ layout(push_constant, std430) uniform Params {
 
 shared uint counts[5];
 
+#if defined(INSTANCE_PREDICT) || defined(INSTANCE_RESOLVE)
+// Between frames a hidden instance stores its source address + 3. Within
+// a frame 0 means rejected, 1 wrote early depth, 2 needs a current test.
+layout(set = 1, binding = 0, std430) restrict buffer History {
+	uint state[];
+} history;
+#endif
+
+#ifdef INSTANCE_RESOLVE
+layout(set = 2, binding = 0) uniform sampler2D depth_tiles;
+layout(set = 2, binding = 1, std140) uniform InstanceView {
+	mat4 view_projection;
+	ivec2 size;
+	ivec2 offsets;
+} view;
+layout(set = 2, binding = 2, std430) writeonly restrict buffer LateTransforms {
+	vec4 data[];
+} late_transforms;
+layout(set = 2, binding = 3, std430) writeonly restrict buffer LateCommands {
+	uint data[];
+} late_commands;
+shared uint late_count;
+shared uint hidden_count;
+
+#include "occlusion_test_inc.glsl"
+#endif
+
 void main() {
 	uint lane = gl_LocalInvocationIndex;
 	Job job = jobs.data[params.range.x + gl_WorkGroupID.x];
 	if (lane < job.draws.z) {
 		counts[lane] = 0u;
 	}
+#ifdef INSTANCE_RESOLVE
+	if (lane == 0u) {
+		late_count = 0u;
+		hidden_count = 0u;
+	}
+#endif
 	barrier();
 
 	for (uint i = lane; i < job.source.z; i += 64u) {
 		uint base = job.source.x + i * job.source.y;
+#if defined(INSTANCE_PREDICT) || defined(INSTANCE_RESOLVE)
+		// Stride is at least three vec4s. Use disjoint output ranges even
+		// for surfaces sharing a source or having different strides.
+		uint slot = (job.draws.x * job.source.y) / 3u + i;
+		uint prior = history.state[slot];
+		history.state[slot] = 0u;
+#ifdef INSTANCE_RESOLVE
+		if (prior == 0u) {
+			continue;
+		}
+#endif
+#endif
 		vec4 a = sources.data[base];
 		vec4 b = sources.data[base + 1u];
 		vec4 c = sources.data[base + 2u];
@@ -59,6 +104,22 @@ void main() {
 		vec3 root = global * vec3(a.w, b.w, c.w) + vec3(job.row_x.w, job.row_y.w, job.row_z.w);
 		vec3 center = basis * job.center_margin.xyz + root;
 		vec3 extent = abs(basis[0]) * job.extent.x + abs(basis[1]) * job.extent.y + abs(basis[2]) * job.extent.z;
+#ifdef INSTANCE_RESOLVE
+		// Depth-writing materials keep their frustum survivors regardless of the depth pyramid.
+		if (job.lod_counts.z == 0u && fully_occluded(center, extent + vec3(job.center_margin.w), false)) {
+			history.state[slot] = base + 3u;
+			if (params.range.w != 0u) {
+				atomicAdd(hidden_count, 1u);
+			}
+			continue;
+		}
+		if (prior == 2u) {
+			uint dst_late = (job.draws.x + atomicAdd(late_count, 1u)) * job.source.y;
+			for (uint row = 0u; row < job.source.y; row++) {
+				late_transforms.data[dst_late + row] = sources.data[base + row];
+			}
+		}
+#else
 		bool outside = false;
 		for (uint plane = 0u; plane < 6u; plane++) {
 			vec4 p = params.planes[plane];
@@ -81,6 +142,14 @@ void main() {
 			}
 		}
 
+#ifdef INSTANCE_PREDICT
+		if (params.range.z != 0u && job.lod_counts.w != 0u && prior == base + 3u) {
+			history.state[slot] = 2u;
+			continue;
+		}
+		history.state[slot] = 1u;
+#endif
+#endif
 		uint level = 0u;
 		if (job.draws.z > 1u) {
 			vec3 d = max(abs(params.eye_focal.xyz - center) - extent, vec3(0.0));
@@ -107,5 +176,17 @@ void main() {
 		commands.data[cmd + 2u] = 0u;
 		commands.data[cmd + 3u] = 0u;
 		commands.data[cmd + 4u] = 0u;
+#ifdef INSTANCE_RESOLVE
+		late_commands.data[cmd] = job.draws.w;
+		late_commands.data[cmd + 1u] = late_count;
+		late_commands.data[cmd + 2u] = 0u;
+		late_commands.data[cmd + 3u] = 0u;
+		late_commands.data[cmd + 4u] = 0u;
+		if (params.range.w != 0u) {
+			uint sample_offset = params.range.w + job.draws.y * 2u;
+			late_commands.data[sample_offset] = hidden_count;
+			late_commands.data[sample_offset + 1u] = late_count;
+		}
+#endif
 	}
 }

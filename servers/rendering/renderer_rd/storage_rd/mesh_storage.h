@@ -43,6 +43,12 @@ namespace RendererRD {
 
 class MeshStorage : public RendererMeshStorage {
 public:
+	struct OcclusionRange {
+		AABB bounds;
+		uint32_t first = 0;
+		uint32_t count = 0;
+	};
+
 	enum DefaultRDBuffer {
 		DEFAULT_RD_BUFFER_VERTEX,
 		DEFAULT_RD_BUFFER_NORMAL,
@@ -64,6 +70,7 @@ public:
 	};
 
 private:
+	bool build_occlusion_ranges = false;
 	static MeshStorage *singleton;
 
 	RID default_rd_storage_buffer;
@@ -111,6 +118,9 @@ private:
 			uint32_t lod_count = 0;
 			uint32_t index_count = 0;
 			uint32_t geometry_revision = 0;
+			LocalVector<OcclusionRange> occlusion_ranges;
+			RSE::OcclusionPage occlusion_page = RSE::OCCLUSION_PAGE_NONE;
+			float occlusion_margin = 0.0f;
 			uint32_t vertex_count = 0;
 			RSE::PrimitiveType primitive = RSE::PRIMITIVE_POINTS;
 			SpinLock version_lock;
@@ -147,6 +157,8 @@ private:
 
 		AABB aabb;
 		AABB custom_aabb;
+		RSE::OcclusionPage occlusion_page = RSE::OCCLUSION_PAGE_NONE;
+		float occlusion_margin = 0.0f;
 		uint64_t skeleton_aabb_version = 0;
 		RID skeleton_aabb_rid;
 
@@ -400,6 +412,7 @@ public:
 	virtual int mesh_get_surface_count(RID p_mesh) const override;
 
 	virtual void mesh_set_custom_aabb(RID p_mesh, const AABB &p_aabb) override;
+	virtual void mesh_set_occlusion_page(RID p_mesh, RSE::OcclusionPage p_page, float p_margin) override;
 	virtual AABB mesh_get_custom_aabb(RID p_mesh) const override;
 
 	virtual AABB mesh_get_aabb(RID p_mesh, RID p_skeleton = RID()) override;
@@ -486,6 +499,21 @@ public:
 	_FORCE_INLINE_ AABB mesh_surface_get_aabb(void *p_surface) {
 		Mesh::Surface *s = reinterpret_cast<Mesh::Surface *>(p_surface);
 		return s->aabb;
+	}
+
+	_FORCE_INLINE_ bool mesh_surface_has_fixed_positions(void *p_surface) const {
+		const auto *surface = static_cast<const Mesh::Surface *>(p_surface);
+		return surface->geometry_revision == 0 && !(surface->format & (RSE::ARRAY_FLAG_USE_DYNAMIC_UPDATE | RSE::ARRAY_FLAG_USE_STORAGE_BUFFER));
+	}
+
+	_FORCE_INLINE_ const LocalVector<OcclusionRange> &mesh_surface_get_occlusion_ranges(void *p_surface) const {
+		return static_cast<Mesh::Surface *>(p_surface)->occlusion_ranges;
+	}
+
+	_FORCE_INLINE_ RSE::OcclusionPage mesh_surface_get_occlusion_page(void *p_surface, float &r_margin) const {
+		const auto *surface = static_cast<const Mesh::Surface *>(p_surface);
+		r_margin = surface->occlusion_margin;
+		return surface->occlusion_page;
 	}
 
 	_FORCE_INLINE_ uint64_t mesh_surface_get_format(void *p_surface) {

@@ -6486,6 +6486,10 @@ void RenderingDevice::draw_list_draw(DrawListID p_list, bool p_use_indices, uint
 }
 
 void RenderingDevice::draw_list_draw_indirect(DrawListID p_list, bool p_use_indices, RID p_buffer, uint32_t p_offset, uint32_t p_draw_count, uint32_t p_stride) {
+	draw_list_draw_indirect_count(p_list, p_use_indices, p_buffer, p_offset, p_draw_count, p_stride, UINT32_MAX);
+}
+
+void RenderingDevice::draw_list_draw_indirect_count(DrawListID p_list, bool p_use_indices, RID p_buffer, uint32_t p_offset, uint32_t p_draw_count, uint32_t p_stride, uint32_t p_count_offset) {
 	ERR_RENDER_THREAD_GUARD();
 
 	ERR_FAIL_COND(!draw_list.active);
@@ -6526,13 +6530,22 @@ void RenderingDevice::draw_list_draw_indirect(DrawListID p_list, bool p_use_indi
 		ERR_FAIL_COND_MSG(draw_list.validation.pipeline_uses_restart_indices != draw_list.validation.index_buffer_uses_restart_indices,
 				"The usage of restart indices in index buffer does not match the render primitive in the pipeline.");
 #endif
-
-		ERR_FAIL_COND_MSG(p_offset + 20 > buffer->size, "Offset provided (+20) is past the end of buffer.");
-
-		draw_graph.add_draw_list_draw_indexed_indirect(buffer->driver_id, p_offset, p_draw_count, p_stride);
+	}
+	const uint32_t command_size = p_use_indices ? 20 : 16;
+	const bool counted = p_count_offset != UINT32_MAX;
+	ERR_FAIL_COND((p_offset & 3) != 0);
+	ERR_FAIL_COND((counted || p_draw_count > 1) && ((p_stride & 3) != 0 || p_stride < command_size));
+	if (counted) {
+		ERR_FAIL_COND(!p_use_indices || p_draw_count == 0 || p_draw_count > driver->get_indirect_count_limit());
+		ERR_FAIL_COND((p_count_offset & 3) != 0 || uint64_t(p_count_offset) + 4 > buffer->size);
+	}
+	if (p_draw_count == 0) {
+		return;
+	}
+	ERR_FAIL_COND_MSG(uint64_t(p_offset) + uint64_t(p_draw_count - 1) * p_stride + command_size > buffer->size, "Indirect commands exceed the buffer size.");
+	if (p_use_indices) {
+		draw_graph.add_draw_list_draw_indexed_indirect(buffer->driver_id, p_offset, p_draw_count, p_stride, p_count_offset);
 	} else {
-		ERR_FAIL_COND_MSG(p_offset + 16 > buffer->size, "Offset provided (+16) is past the end of buffer.");
-
 		draw_graph.add_draw_list_draw_indirect(buffer->driver_id, p_offset, p_draw_count, p_stride);
 	}
 

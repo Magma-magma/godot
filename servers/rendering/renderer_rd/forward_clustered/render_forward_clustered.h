@@ -44,7 +44,9 @@
 #include "servers/rendering/renderer_rd/shaders/forward_clustered/hiz_cull.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/forward_clustered/hiz_downsample.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/forward_clustered/instance_cull.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/forward_clustered/instance_depth.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/forward_clustered/integrate_dfg.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/forward_clustered/occlusion_blocks.glsl.gen.h"
 #include "servers/rendering/renderer_rd/storage_rd/mesh_storage.h"
 
 #ifdef METAL_ENABLED
@@ -97,6 +99,24 @@ class RenderForwardClustered : public RendererSceneRenderRD {
 public:
 	/* Framebuffer */
 
+	// The asynchronous samples hold only these estimates, never a viewport
+	// or a renderer pointer. Resetting a view discards its old observations.
+	struct OcclusionFeedback : public RefCounted {
+		GDCLASS(OcclusionFeedback, RefCounted)
+
+	public:
+		HashSet<uint64_t> late_jobs;
+		Transform3D anchor;
+		uint32_t frame = 0;
+		uint32_t last_probe = 0;
+		uint32_t pending_probe = 0;
+		uint32_t enabled = 0;
+		uint32_t weak = 0;
+		uint32_t requested = 0;
+		void miss(uint32_t p_flags);
+		void observe(uint32_t p_flag, int64_t p_saved, int64_t p_budget);
+	};
+
 	class RenderBufferDataForwardClustered : public RenderBufferCustomDataRD {
 		GDCLASS(RenderBufferDataForwardClustered, RenderBufferCustomDataRD)
 
@@ -110,6 +130,10 @@ public:
 
 	public:
 		ClusterBuilderRD *cluster_builder = nullptr;
+		Ref<OcclusionFeedback> occlusion_feedback;
+		RID instance_history;
+		uint32_t history_capacity = 0;
+		RID previous_depth;
 
 		struct SSEffectsData {
 			Projection ssil_last_frame_projections[RendererSceneRender::MAX_RENDER_VIEWS];
@@ -293,6 +317,7 @@ private:
 		uint32_t first_instance, first_command, levels, index_count;
 		float distances[4];
 		uint32_t counts[4];
+		uint64_t feedback_key() const { return (uint64_t(source_offset) << 32) | index_count; }
 	};
 	static_assert(sizeof(InstanceCullJob) == 144);
 
@@ -342,8 +367,93 @@ private:
 		LocalVector<uint32_t> shadow_jobs;
 	} instance_cull;
 
+	struct OcclusionBlock {
+		float center[3];
+		uint32_t count;
+		float half_size[3];
+		uint32_t instance_count;
+		uint32_t first_index = 0;
+		uint32_t span = 1;
+		uint32_t kind = 0;
+		uint32_t reserved = 0;
+	};
+	static_assert(sizeof(OcclusionBlock) == 48);
+
+	struct BlockDepth {
+		OcclusionBlocksShaderRD shader;
+		RID version;
+		RID pipeline;
+		RID inputs;
+		RID commands;
+		RID bindings;
+		uint32_t capacity = 0;
+		uint32_t frames = 0;
+		LocalVector<OcclusionBlock> blocks;
+		LocalVector<uint32_t> slots;
+		LocalVector<uint32_t> deferred;
+		LocalVector<uint32_t> early_order;
+		uint32_t draw_limit = 0;
+		bool compact = false;
+	} block_depth;
+
+	struct InstanceDepth {
+		enum Feature : uint32_t {
+			OFF = 0,
+			COLOR = 1,
+			PREDICT = 2,
+			RIGID = 4,
+			TERRAIN = 8,
+			SPLIT = 16,
+			PAGES = 32,
+			COMPACT = 64,
+			ADAPTIVE = 128,
+			COARSE_TEST = 256, // Study control without boundary refinement.
+			TEMPORAL = COLOR | PREDICT,
+			SHARED = TEMPORAL | RIGID,
+			BLOCKS = SHARED | TERRAIN | SPLIT,
+			COVER = BLOCKS | PAGES,
+			PACKED = COVER | COMPACT,
+		};
+		static uint32_t parse(const String &p_name, bool p_study = false);
+		uint32_t mode = OFF;
+		uint32_t features = OFF;
+		bool compare = false;
+		bool active = false;
+		bool instances = false;
+		bool predict = false;
+		bool sample = false;
+		Ref<OcclusionFeedback> feedback;
+		InstanceDepthShaderRD shader;
+		RID version;
+		RID reduce_pipeline;
+		RID predict_pipeline;
+		RID resolve_pipeline;
+		RID view_buffer;
+		RID late_output;
+		RID late_commands;
+		RID late_transforms;
+		RID history_set;
+		RID reduce_set;
+		RID resolve_set;
+		HizDownsamplePushConstant tiles = {};
+		LocalVector<uint32_t> late_order;
+	} instance_depth;
+
 	void _queue_instance_culling(const RenderDataRD *p_render_data, const Size2i &p_size, uint32_t p_from, uint32_t p_count, bool p_far = false, bool p_pancake = false);
-	void _dispatch_instance_culling(InstanceCullBatch &p_batch, bool p_shadow);
+	void _dispatch_instance_culling(InstanceCullBatch &p_batch, bool p_shadow, const RenderDataRD *p_depth_data = nullptr);
+	bool _prepare_instance_depth(const RenderDataRD *p_render_data);
+	void _queue_occlusion_blocks(const RenderDataRD *p_render_data);
+	void _partition_depth_order(const uint32_t *&r_order, int &r_count);
+	bool _prepare_occlusion_blocks(RID p_tiles, RID p_sampler);
+	void _select_occlusion_features(RenderBufferDataForwardClustered &p_buffers, const Transform3D &p_camera);
+	void _sample_occlusion_blocks(bool p_trace);
+	void _sample_instance_visibility();
+	static void _receive_block_sample(const PackedByteArray &p_data, const PackedInt64Array &p_info, bool p_packed, bool p_trace, const Ref<OcclusionFeedback> &p_feedback);
+	static void _receive_instance_sample(const PackedByteArray &p_data, const PackedInt64Array &p_jobs, bool p_trace, const Ref<OcclusionFeedback> &p_feedback);
+	void _free_occlusion_blocks();
+	void _resolve_instance_depth();
+	void _free_instance_depth_buffers();
+	void _trace_instance_culling(InstanceCullBatch &p_batch, const char *p_phase, RID p_commands);
 	void _free_instance_cull_buffers();
 
 	void _hiz_ensure_buffers(uint32_t p_slot_count);
@@ -395,7 +505,9 @@ private:
 		bool far_shadow_pass = false;
 		RID hiz_indirect_buffer;
 		const uint32_t *hiz_slots = nullptr;
+		const OcclusionBlock *occlusion_ranges = nullptr;
 		const uint32_t *shadow_jobs = nullptr;
+		bool late_instance_depth = false;
 
 		RenderListParameters(GeometryInstanceSurfaceDataCache **p_elements, RenderElementInfo *p_element_info, int p_element_count, bool p_reverse_cull, PassMode p_pass_mode, uint32_t p_color_pass_flags, bool p_no_gi, bool p_use_directional_soft_shadows, RID p_render_pass_uniform_set, bool p_force_wireframe = false, const Vector2 &p_uv_offset = Vector2(), float p_lod_distance_multiplier = 0.0, float p_screen_mesh_lod_threshold = 0.0, uint32_t p_view_count = 1, uint32_t p_element_offset = 0, SceneShaderForwardClustered::ShaderSpecialization p_base_specialization = {}, bool p_use_material_feedback = false, const uint32_t *p_element_order = nullptr, bool p_far_shadow_pass = false, RID p_hiz_indirect_buffer = RID(), const uint32_t *p_hiz_slots = nullptr) {
 			elements = p_elements;

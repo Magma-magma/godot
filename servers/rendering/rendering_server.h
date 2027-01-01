@@ -135,6 +135,7 @@ public:
 	virtual void texture_replace(RID p_texture, RID p_by_texture) = 0;
 	virtual void texture_replace_compatible(RID p_texture, RID p_by_texture) = 0;
 	virtual void texture_set_size_override(RID p_texture, int p_width, int p_height) = 0;
+	virtual void render_target_set_occlusion_terrain(RID p_target, const PackedVector3Array &p_faces, const Rect2 &p_opening) = 0;
 
 	virtual void texture_set_path(RID p_texture, const String &p_path) = 0;
 	virtual String texture_get_path(RID p_texture) const = 0;
@@ -235,6 +236,7 @@ public:
 	virtual int mesh_get_surface_count(RID p_mesh) const = 0;
 
 	virtual void mesh_set_custom_aabb(RID p_mesh, const AABB &p_aabb) = 0;
+	virtual void mesh_set_occlusion_page(RID p_mesh, RSE::OcclusionPage p_page, float p_margin) = 0;
 	virtual AABB mesh_get_custom_aabb(RID p_mesh) const = 0;
 
 	virtual void mesh_set_path(RID p_mesh, const String &p_path) = 0;
@@ -1108,6 +1110,7 @@ VARIANT_ENUM_CAST_EXT(RSE::ShaderMode, RenderingServer::ShaderMode);
 VARIANT_ENUM_CAST_EXT(RSE::ArrayType, RenderingServer::ArrayType);
 VARIANT_BITFIELD_CAST_EXT(RSE::ArrayFormat, RenderingServer::ArrayFormat);
 VARIANT_ENUM_CAST_EXT(RSE::ArrayCustomFormat, RenderingServer::ArrayCustomFormat);
+VARIANT_ENUM_CAST_EXT(RSE::OcclusionPage, RenderingServer::OcclusionPage);
 VARIANT_ENUM_CAST_EXT(RSE::PrimitiveType, RenderingServer::PrimitiveType);
 VARIANT_ENUM_CAST_EXT(RSE::BlendShapeMode, RenderingServer::BlendShapeMode);
 VARIANT_ENUM_CAST_EXT(RSE::MultimeshTransformFormat, RenderingServer::MultimeshTransformFormat);
