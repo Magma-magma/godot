@@ -30,6 +30,10 @@
 
 #pragma once
 
+#include "core/math/math_funcs.h"
+#include "core/os/mutex.h"
+#include "core/templates/hash_map.h"
+#include "core/templates/safe_refcount.h"
 #include "servers/rendering/rendering_device_driver.h"
 
 // Lifetime-isolated, bufferImageGranularity-separated VMA 3.x memory pool classes.
@@ -208,6 +212,71 @@ inline VulkanMemoryPoolClass get_small_pool_fallback_class(VulkanMemoryPoolClass
 	return p_class;
 }
 
+// Vulkan API version encoding matching VK_MAKE_API_VERSION(0, major, minor, patch) without Vulkan headers.
+inline constexpr uint32_t make_vulkan_api_version(uint32_t p_major, uint32_t p_minor, uint32_t p_patch = 0u) {
+	return (p_major << 22) | (p_minor << 12) | p_patch;
+}
+
+inline constexpr uint32_t vma_compiled_vulkan_version_to_api_version(uint32_t p_vma_vulkan_version) {
+	const uint32_t major = p_vma_vulkan_version / 1000000u;
+	const uint32_t minor = (p_vma_vulkan_version % 1000000u) / 1000u;
+	if (major == 0u) {
+		return make_vulkan_api_version(1u, 0u, 0u);
+	}
+	return make_vulkan_api_version(major, minor, 0u);
+}
+
+// Caps the VMA allocator API version to the minimum of physical device version, application version,
+// and VMA's compile-time VMA_VULKAN_VERSION limit (strip patch since VMA only checks major.minor).
+inline constexpr uint32_t compute_vma_allocator_api_version(uint32_t p_device_api_version, uint32_t p_app_api_version, uint32_t p_vma_compiled_version) {
+	const uint32_t v10 = make_vulkan_api_version(1u, 0u, 0u);
+	const uint32_t device_mm = (p_device_api_version != 0u) ? (p_device_api_version & ~0xFFFu) : v10;
+	const uint32_t app_mm = (p_app_api_version != 0u) ? (p_app_api_version & ~0xFFFu) : v10;
+	const uint32_t vma_cap = vma_compiled_vulkan_version_to_api_version(p_vma_compiled_version);
+	const uint32_t runtime_min = MIN(device_mm, app_mm);
+	return MIN(runtime_min, vma_cap);
+}
+
+inline bool uses_custom_pool(bool p_isolated_pools_enabled, VulkanMemoryPoolClass p_class) {
+	if (p_isolated_pools_enabled) {
+		return p_class < VULKAN_POOL_DEFAULT_FALLBACK;
+	}
+	return p_class == VULKAN_POOL_SMALL_BUFFER || p_class == VULKAN_POOL_SMALL_IMAGE;
+}
+
+// Fixed-size custom pools (VmaPoolCreateInfo::blockSize != 0) cannot serve dedicated allocations in VMA.
+inline bool pool_has_explicit_block_size(VulkanMemoryPoolClass p_class, const VulkanMemoryPoolConfig &p_config) {
+	return p_config.isolated_pools_enabled &&
+			p_config.small_pool_block_size != 0 &&
+			(p_class == VULKAN_POOL_SMALL_BUFFER || p_class == VULKAN_POOL_SMALL_IMAGE);
+}
+
+// Redirects resources that require dedicated allocation or exceed the explicit small-pool block size
+// away from fixed-size small pools into auto-block static pools (blockSize == 0) before pool acquisition.
+inline VulkanMemoryPoolClass resolve_pool_class_for_requirements(
+		VulkanMemoryPoolClass p_class,
+		uint64_t p_required_size,
+		bool p_requires_dedicated,
+		const VulkanMemoryPoolConfig &p_config) {
+	if (pool_has_explicit_block_size(p_class, p_config) &&
+			(p_requires_dedicated || p_required_size > p_config.small_pool_block_size)) {
+		return get_small_pool_fallback_class(p_class);
+	}
+	return p_class;
+}
+
+// Only blocks owned by an isolated custom pool carry class-specific eviction tags;
+// shared default-pool blocks (or legacy non-isolated blocks) must stay VULKAN_POOL_DEFAULT_FALLBACK.
+inline VulkanMemoryPoolClass get_device_memory_callback_tag(
+		VulkanMemoryPoolClass p_class,
+		bool p_using_custom_pool,
+		bool p_isolated_pools_enabled) {
+	if (!p_using_custom_pool || !p_isolated_pools_enabled || p_class >= VULKAN_POOL_DEFAULT_FALLBACK) {
+		return VULKAN_POOL_DEFAULT_FALLBACK;
+	}
+	return p_class;
+}
+
 inline VulkanMemoryPoolClass classify_texture_pool(uint64_t p_total_image_size, const RDD::TextureFormat &p_format, uint32_t p_small_threshold = VulkanMemoryPoolConfig::DEFAULT_SMALL_ALLOCATION_MAX_SIZE) {
 	if ((p_format.usage_bits & RDD::TEXTURE_USAGE_CPU_READ_BIT) != 0) {
 		return VULKAN_POOL_HOST_READBACK;
@@ -355,3 +424,136 @@ inline void evaluate_budget_pressure(uint64_t p_usage_bytes, uint64_t p_budget_b
 }
 
 } // namespace VulkanMemoryPoolPolicy
+
+// Thread-safe leaf tracker for VkDeviceMemory allocations and VK_EXT_pageable_device_local_memory
+// priority transitions. Serializes high-pressure flag transitions and block registration under the
+// same leaf mutex so concurrent allocate/free callbacks can never observe stale priority state.
+class VulkanDeviceMemoryPriorityTracker {
+public:
+	typedef void (*PrioritySetterFn)(void *p_ctx, uint64_t p_memory_handle, float p_priority);
+
+private:
+	struct TrackedEntry {
+		uint64_t memory_handle = 0;
+		uint32_t memory_type_index = 0;
+		uint64_t size = 0;
+		VulkanMemoryPoolClass pool_class = VULKAN_POOL_DEFAULT_FALLBACK;
+		float current_priority = 0.5f;
+	};
+
+	mutable BinaryMutex mutex;
+	HashMap<uint64_t, TrackedEntry> tracked_memories;
+	bool pageable_supported = false;
+	PrioritySetterFn priority_setter = nullptr;
+	void *setter_ctx = nullptr;
+
+	SafeFlag high_budget_pressure;
+	SafeNumeric<uint64_t> priority_demotions;
+	SafeNumeric<uint64_t> total_allocs;
+	SafeNumeric<uint64_t> total_frees;
+	SafeNumeric<uint64_t> total_live_bytes;
+
+public:
+	void configure(bool p_pageable_supported, PrioritySetterFn p_setter, void *p_ctx) {
+		MutexLock lock(mutex);
+		pageable_supported = p_pageable_supported && (p_setter != nullptr);
+		priority_setter = p_setter;
+		setter_ctx = p_ctx;
+	}
+
+	void clear() {
+		MutexLock lock(mutex);
+		tracked_memories.clear();
+		pageable_supported = false;
+		priority_setter = nullptr;
+		setter_ctx = nullptr;
+	}
+
+	void on_allocate(uint64_t p_memory_handle, uint32_t p_memory_type_index, uint64_t p_size, VulkanMemoryPoolClass p_pool_class) {
+		total_allocs.increment();
+		total_live_bytes.add(p_size);
+
+		// VMA passes the custom pool's fixed base priority to VkMemoryPriorityAllocateInfoEXT.
+		const float initial_priority = VulkanMemoryPoolPolicy::get_pool_priority(p_pool_class, false);
+		float active_priority = initial_priority;
+
+		// Read high_budget_pressure under the same leaf lock that registers the block so either
+		// this registration sees a concurrent pressure transition or the transition sweep sees this block.
+		MutexLock lock(mutex);
+		const bool high_pressure = high_budget_pressure.is_set();
+		const float target_priority = VulkanMemoryPoolPolicy::get_pool_priority(p_pool_class, high_pressure);
+		if (high_pressure &&
+				VulkanMemoryPoolPolicy::is_evictable_under_pressure(p_pool_class) &&
+				pageable_supported &&
+				priority_setter != nullptr &&
+				Math::abs(initial_priority - target_priority) > 0.001f) {
+			priority_setter(setter_ctx, p_memory_handle, target_priority);
+			active_priority = target_priority;
+			if (target_priority < initial_priority) {
+				priority_demotions.increment();
+			}
+		}
+
+		TrackedEntry entry;
+		entry.memory_handle = p_memory_handle;
+		entry.memory_type_index = p_memory_type_index;
+		entry.size = p_size;
+		entry.pool_class = p_pool_class;
+		entry.current_priority = active_priority;
+		tracked_memories[p_memory_handle] = entry;
+	}
+
+	void on_free(uint64_t p_memory_handle, uint64_t p_size) {
+		total_frees.increment();
+		total_live_bytes.sub(p_size);
+
+		MutexLock lock(mutex);
+		tracked_memories.erase(p_memory_handle);
+	}
+
+	void set_high_pressure(bool p_high_pressure) {
+		uint64_t demotions = 0;
+		{
+			// Hold leaf mutex across flag update and vkSetDeviceMemoryPriorityEXT sweep so
+			// on_allocate cannot miss the transition and on_free cannot free a handle mid-sweep.
+			MutexLock lock(mutex);
+			const bool was_high = high_budget_pressure.is_set();
+			if (p_high_pressure == was_high) {
+				return;
+			}
+
+			if (p_high_pressure) {
+				high_budget_pressure.set();
+			} else {
+				high_budget_pressure.clear();
+			}
+
+			if (pageable_supported && priority_setter != nullptr) {
+				for (KeyValue<uint64_t, TrackedEntry> &E : tracked_memories) {
+					TrackedEntry &entry = E.value;
+					if (!VulkanMemoryPoolPolicy::is_evictable_under_pressure(entry.pool_class)) {
+						continue;
+					}
+					const float target_priority = VulkanMemoryPoolPolicy::get_pool_priority(entry.pool_class, p_high_pressure);
+					if (Math::abs(entry.current_priority - target_priority) > 0.001f) {
+						priority_setter(setter_ctx, entry.memory_handle, target_priority);
+						if (target_priority < entry.current_priority) {
+							demotions++;
+						}
+						entry.current_priority = target_priority;
+					}
+				}
+			}
+		}
+
+		if (demotions > 0) {
+			priority_demotions.add(demotions);
+		}
+	}
+
+	bool is_high_pressure() const { return high_budget_pressure.is_set(); }
+	uint64_t get_priority_demotions() const { return priority_demotions.get(); }
+	uint64_t get_total_allocs() const { return total_allocs.get(); }
+	uint64_t get_total_frees() const { return total_frees.get(); }
+	uint64_t get_total_live_bytes() const { return total_live_bytes.get(); }
+};

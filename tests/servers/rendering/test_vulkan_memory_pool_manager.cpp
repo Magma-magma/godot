@@ -32,6 +32,7 @@
 
 TEST_FORCE_LINK(test_vulkan_memory_pool_manager)
 
+#include "core/os/thread.h"
 #include "drivers/vulkan/vulkan_memory_pool_policy.h"
 
 namespace TestVulkanMemoryPoolManager {
@@ -315,6 +316,213 @@ TEST_CASE("[VulkanMemoryPoolManager] Config safety bounds clamping") {
 	CHECK(cfg.budget_high_pressure_ratio > cfg.budget_soft_pressure_ratio);
 	CHECK(cfg.max_pools_trimmed_per_frame == 1u);
 	CHECK(cfg.max_blocks_released_per_frame == 32u);
+}
+
+TEST_CASE("[VulkanMemoryPoolManager] VMA compiled Vulkan API version clamping across platforms") {
+	constexpr uint32_t v10 = make_vulkan_api_version(1u, 0u, 0u);
+	constexpr uint32_t v11 = make_vulkan_api_version(1u, 1u, 0u);
+	constexpr uint32_t v12 = make_vulkan_api_version(1u, 2u, 0u);
+	constexpr uint32_t v13 = make_vulkan_api_version(1u, 3u, 0u);
+	constexpr uint32_t v14 = make_vulkan_api_version(1u, 4u, 0u);
+
+	CHECK(vma_compiled_vulkan_version_to_api_version(1000000u) == v10);
+	CHECK(vma_compiled_vulkan_version_to_api_version(1001000u) == v11);
+	CHECK(vma_compiled_vulkan_version_to_api_version(1002000u) == v12);
+	CHECK(vma_compiled_vulkan_version_to_api_version(1003000u) == v13);
+	CHECK(vma_compiled_vulkan_version_to_api_version(1004000u) == v14);
+	CHECK(vma_compiled_vulkan_version_to_api_version(0u) == v10);
+
+	// Android non-Volk (VMA_VULKAN_VERSION=1000000) on Vulkan 1.1/1.2/1.3 devices must cap to 1.0.
+	CHECK(compute_vma_allocator_api_version(make_vulkan_api_version(1u, 1u, 200u), v12, 1000000u) == v10);
+	CHECK(compute_vma_allocator_api_version(make_vulkan_api_version(1u, 3u, 250u), v12, 1000000u) == v10);
+
+	// macOS/iOS non-Volk (VMA_VULKAN_VERSION=1001000) on Vulkan 1.2/1.3 devices must cap to 1.1.
+	CHECK(compute_vma_allocator_api_version(make_vulkan_api_version(1u, 2u, 180u), v12, 1001000u) == v11);
+	CHECK(compute_vma_allocator_api_version(make_vulkan_api_version(1u, 3u, 280u), v12, 1001000u) == v11);
+	// Patch on same minor (1.1.240) strips patch cleanly to 1.1.0.
+	CHECK(compute_vma_allocator_api_version(make_vulkan_api_version(1u, 1u, 240u), v12, 1001000u) == v11);
+
+	// Desktop Volk (VMA_VULKAN_VERSION=1003000 / 1004000) respects MIN(device, app).
+	CHECK(compute_vma_allocator_api_version(make_vulkan_api_version(1u, 3u, 275u), v12, 1004000u) == v12);
+	CHECK(compute_vma_allocator_api_version(make_vulkan_api_version(1u, 1u, 128u), v12, 1004000u) == v11);
+	CHECK(compute_vma_allocator_api_version(make_vulkan_api_version(1u, 3u, 275u), v13, 1003000u) == v13);
+	CHECK(compute_vma_allocator_api_version(make_vulkan_api_version(1u, 4u, 10u), v14, 1003000u) == v13);
+
+	// Vulkan 1.0 device or zero inputs fall back cleanly to 1.0.
+	CHECK(compute_vma_allocator_api_version(make_vulkan_api_version(1u, 0u, 99u), v10, 1004000u) == v10);
+	CHECK(compute_vma_allocator_api_version(0u, v12, 1004000u) == v10);
+	CHECK(compute_vma_allocator_api_version(v13, 0u, 1004000u) == v10);
+}
+
+TEST_CASE("[VulkanMemoryPoolManager] Dedicated-required pool bypass and custom-pool gating") {
+	VulkanMemoryPoolConfig cfg;
+	cfg.isolated_pools_enabled = true;
+	cfg.small_pool_block_size = 512 * KiB;
+	cfg.clamp_to_safe_bounds();
+
+	// Fixed-size pools exist ONLY for small_buffer and small_image when isolated pools are enabled.
+	CHECK(pool_has_explicit_block_size(VULKAN_POOL_SMALL_BUFFER, cfg) == true);
+	CHECK(pool_has_explicit_block_size(VULKAN_POOL_SMALL_IMAGE, cfg) == true);
+	CHECK(pool_has_explicit_block_size(VULKAN_POOL_STATIC_BUFFER, cfg) == false);
+	CHECK(pool_has_explicit_block_size(VULKAN_POOL_STATIC_IMAGE, cfg) == false);
+	CHECK(pool_has_explicit_block_size(VULKAN_POOL_RENDER_TARGET, cfg) == false);
+	CHECK(pool_has_explicit_block_size(VULKAN_POOL_TRANSIENT_IMAGE, cfg) == false);
+	CHECK(pool_has_explicit_block_size(VULKAN_POOL_TRANSIENT_BUFFER, cfg) == false);
+	CHECK(pool_has_explicit_block_size(VULKAN_POOL_UPLOAD_STAGING, cfg) == false);
+	CHECK(pool_has_explicit_block_size(VULKAN_POOL_HOST_READBACK, cfg) == false);
+	CHECK(pool_has_explicit_block_size(VULKAN_POOL_DEFAULT_FALLBACK, cfg) == false);
+
+	// Small image/buffer requiring dedicated allocation must bypass fixed-size pool (never hit VMA_ASSERT(0)).
+	const VulkanMemoryPoolClass ded_small_img = resolve_pool_class_for_requirements(VULKAN_POOL_SMALL_IMAGE, 4096, true, cfg);
+	CHECK(ded_small_img == VULKAN_POOL_STATIC_IMAGE);
+	CHECK(pool_has_explicit_block_size(ded_small_img, cfg) == false);
+
+	const VulkanMemoryPoolClass ded_small_buf = resolve_pool_class_for_requirements(VULKAN_POOL_SMALL_BUFFER, 256, true, cfg);
+	CHECK(ded_small_buf == VULKAN_POOL_STATIC_BUFFER);
+	CHECK(pool_has_explicit_block_size(ded_small_buf, cfg) == false);
+
+	// Small image/buffer whose driver-aligned requirement exceeds small_pool_block_size also bypasses fixed-size pool.
+	CHECK(resolve_pool_class_for_requirements(VULKAN_POOL_SMALL_IMAGE, 1 * MiB, false, cfg) == VULKAN_POOL_STATIC_IMAGE);
+	CHECK(resolve_pool_class_for_requirements(VULKAN_POOL_SMALL_BUFFER, 1 * MiB, false, cfg) == VULKAN_POOL_STATIC_BUFFER);
+
+	// Non-dedicated small resources fitting inside small_pool_block_size remain in small pools.
+	CHECK(resolve_pool_class_for_requirements(VULKAN_POOL_SMALL_IMAGE, 64 * KiB, false, cfg) == VULKAN_POOL_SMALL_IMAGE);
+	CHECK(resolve_pool_class_for_requirements(VULKAN_POOL_SMALL_BUFFER, 4096, false, cfg) == VULKAN_POOL_SMALL_BUFFER);
+
+	// Large dedicated-required images/buffers already use blockSize=0 pools and keep their class.
+	CHECK(resolve_pool_class_for_requirements(VULKAN_POOL_RENDER_TARGET, 8 * MiB, true, cfg) == VULKAN_POOL_RENDER_TARGET);
+	CHECK(resolve_pool_class_for_requirements(VULKAN_POOL_STATIC_IMAGE, 4 * MiB, true, cfg) == VULKAN_POOL_STATIC_IMAGE);
+	CHECK(resolve_pool_class_for_requirements(VULKAN_POOL_STATIC_BUFFER, 4 * MiB, true, cfg) == VULKAN_POOL_STATIC_BUFFER);
+	CHECK(resolve_pool_class_for_requirements(VULKAN_POOL_TRANSIENT_IMAGE, 8 * MiB, true, cfg) == VULKAN_POOL_TRANSIENT_IMAGE);
+
+	// Custom-pool gating skips memory-type lookups for large classes when isolation is disabled.
+	CHECK(uses_custom_pool(false, VULKAN_POOL_SMALL_BUFFER) == true);
+	CHECK(uses_custom_pool(false, VULKAN_POOL_SMALL_IMAGE) == true);
+	CHECK(uses_custom_pool(false, VULKAN_POOL_STATIC_BUFFER) == false);
+	CHECK(uses_custom_pool(false, VULKAN_POOL_STATIC_IMAGE) == false);
+	CHECK(uses_custom_pool(false, VULKAN_POOL_RENDER_TARGET) == false);
+	CHECK(uses_custom_pool(false, VULKAN_POOL_TRANSIENT_BUFFER) == false);
+	CHECK(uses_custom_pool(false, VULKAN_POOL_TRANSIENT_IMAGE) == false);
+	CHECK(uses_custom_pool(false, VULKAN_POOL_UPLOAD_STAGING) == false);
+	CHECK(uses_custom_pool(false, VULKAN_POOL_HOST_READBACK) == false);
+	CHECK(uses_custom_pool(false, VULKAN_POOL_DEFAULT_FALLBACK) == false);
+
+	for (uint32_t i = 0; i < uint32_t(VULKAN_POOL_DEFAULT_FALLBACK); i++) {
+		CHECK(uses_custom_pool(true, VulkanMemoryPoolClass(i)) == true);
+	}
+	CHECK(uses_custom_pool(true, VULKAN_POOL_DEFAULT_FALLBACK) == false);
+}
+
+TEST_CASE("[VulkanMemoryPoolManager] Shared default-pool callback tagging and pressure transition synchronization") {
+	// Shared default-pool allocations (pool == VK_NULL_HANDLE) and non-isolated allocations MUST tag
+	// as VULKAN_POOL_DEFAULT_FALLBACK so shared default blocks are never demoted as class-specific pools.
+	CHECK(get_device_memory_callback_tag(VULKAN_POOL_TRANSIENT_BUFFER, false, true) == VULKAN_POOL_DEFAULT_FALLBACK);
+	CHECK(get_device_memory_callback_tag(VULKAN_POOL_UPLOAD_STAGING, false, true) == VULKAN_POOL_DEFAULT_FALLBACK);
+	CHECK(get_device_memory_callback_tag(VULKAN_POOL_TRANSIENT_IMAGE, true, false) == VULKAN_POOL_DEFAULT_FALLBACK);
+	CHECK(get_device_memory_callback_tag(VULKAN_POOL_SMALL_BUFFER, true, false) == VULKAN_POOL_DEFAULT_FALLBACK);
+	CHECK(get_device_memory_callback_tag(VULKAN_POOL_TRANSIENT_BUFFER, true, true) == VULKAN_POOL_TRANSIENT_BUFFER);
+	CHECK(get_device_memory_callback_tag(VULKAN_POOL_RENDER_TARGET, true, true) == VULKAN_POOL_RENDER_TARGET);
+	CHECK(is_evictable_under_pressure(VULKAN_POOL_DEFAULT_FALLBACK) == false);
+
+	struct MockPriorityRecorder {
+		BinaryMutex record_mutex;
+		HashMap<uint64_t, float> last_priority;
+		uint64_t call_count = 0;
+
+		static void set_priority(void *p_ctx, uint64_t p_handle, float p_priority) {
+			MockPriorityRecorder *rec = static_cast<MockPriorityRecorder *>(p_ctx);
+			MutexLock lock(rec->record_mutex);
+			rec->last_priority[p_handle] = p_priority;
+			rec->call_count++;
+		}
+	};
+
+	MockPriorityRecorder recorder;
+	VulkanDeviceMemoryPriorityTracker tracker;
+	tracker.configure(true, &MockPriorityRecorder::set_priority, &recorder);
+
+	// 1. Register default-fallback, render-target, and transient blocks at normal pressure.
+	constexpr uint64_t HANDLE_DEFAULT = 0x1001ull;
+	constexpr uint64_t HANDLE_RT = 0x1002ull;
+	constexpr uint64_t HANDLE_TRANSIENT = 0x1003ull;
+	constexpr uint64_t HANDLE_DURING_HIGH = 0x1004ull;
+
+	tracker.on_allocate(HANDLE_DEFAULT, 0, 32 * MiB, VULKAN_POOL_DEFAULT_FALLBACK);
+	tracker.on_allocate(HANDLE_RT, 0, 32 * MiB, VULKAN_POOL_RENDER_TARGET);
+	tracker.on_allocate(HANDLE_TRANSIENT, 0, 32 * MiB, VULKAN_POOL_TRANSIENT_BUFFER);
+	CHECK(recorder.call_count == 0u);
+
+	// 2. Transition to high pressure: only evictable transient block is demoted; default & RT stay untouched.
+	tracker.set_high_pressure(true);
+	CHECK(tracker.is_high_pressure() == true);
+	CHECK(recorder.last_priority.has(HANDLE_DEFAULT) == false);
+	CHECK(recorder.last_priority.has(HANDLE_RT) == false);
+	CHECK(recorder.last_priority.has(HANDLE_TRANSIENT) == true);
+	CHECK(recorder.last_priority[HANDLE_TRANSIENT] == doctest::Approx(get_pool_priority(VULKAN_POOL_TRANSIENT_BUFFER, true)));
+	CHECK(tracker.get_priority_demotions() == 1u);
+
+	// 3. Allocating a new evictable block while high pressure is active immediately demotes it under the same lock.
+	tracker.on_allocate(HANDLE_DURING_HIGH, 0, 16 * MiB, VULKAN_POOL_UPLOAD_STAGING);
+	CHECK(recorder.last_priority.has(HANDLE_DURING_HIGH) == true);
+	CHECK(recorder.last_priority[HANDLE_DURING_HIGH] == doctest::Approx(get_pool_priority(VULKAN_POOL_UPLOAD_STAGING, true)));
+	CHECK(tracker.get_priority_demotions() == 2u);
+
+	// 4. Recovery to normal pressure restores both evictable blocks while default & RT remain untouched.
+	tracker.set_high_pressure(false);
+	CHECK(tracker.is_high_pressure() == false);
+	CHECK(recorder.last_priority[HANDLE_TRANSIENT] == doctest::Approx(get_pool_priority(VULKAN_POOL_TRANSIENT_BUFFER, false)));
+	CHECK(recorder.last_priority[HANDLE_DURING_HIGH] == doctest::Approx(get_pool_priority(VULKAN_POOL_UPLOAD_STAGING, false)));
+	CHECK(recorder.last_priority.has(HANDLE_DEFAULT) == false);
+	CHECK(recorder.last_priority.has(HANDLE_RT) == false);
+
+	// 5. Concurrent pressure transition vs block registration stress: no newly registered block can end with stale priority.
+	struct WorkerArgs {
+		VulkanDeviceMemoryPriorityTracker *tracker = nullptr;
+		uint64_t base_handle = 0;
+		uint32_t count = 0;
+	};
+
+	auto run_concurrent_round = [&](uint64_t p_base_handle, bool p_final_high_pressure) {
+		WorkerArgs args;
+		args.tracker = &tracker;
+		args.base_handle = p_base_handle;
+		args.count = 256;
+
+		Thread worker;
+		worker.start(
+				[](void *p_userdata) {
+					WorkerArgs *a = static_cast<WorkerArgs *>(p_userdata);
+					for (uint32_t i = 0; i < a->count; i++) {
+						a->tracker->on_allocate(a->base_handle + i, 0, 1 * MiB, VULKAN_POOL_TRANSIENT_IMAGE);
+					}
+				},
+				&args);
+
+		for (uint32_t t = 0; t < 200; t++) {
+			tracker.set_high_pressure((t & 1u) == 0u);
+		}
+		tracker.set_high_pressure(p_final_high_pressure);
+		worker.wait_to_finish();
+
+		const float expected_priority = get_pool_priority(VULKAN_POOL_TRANSIENT_IMAGE, p_final_high_pressure);
+		const float base_priority = get_pool_priority(VULKAN_POOL_TRANSIENT_IMAGE, false);
+		for (uint32_t i = 0; i < args.count; i++) {
+			const uint64_t h = p_base_handle + i;
+			const float *recorded = recorder.last_priority.getptr(h);
+			const float effective = (recorded != nullptr) ? *recorded : base_priority;
+			CHECK(effective == doctest::Approx(expected_priority));
+			tracker.on_free(h, 1 * MiB);
+		}
+	};
+
+	run_concurrent_round(0x20000ull, true);
+	run_concurrent_round(0x30000ull, false);
+
+	tracker.on_free(HANDLE_DEFAULT, 32 * MiB);
+	tracker.on_free(HANDLE_RT, 32 * MiB);
+	tracker.on_free(HANDLE_TRANSIENT, 32 * MiB);
+	tracker.on_free(HANDLE_DURING_HIGH, 16 * MiB);
+	CHECK(tracker.get_total_live_bytes() == 0u);
 }
 
 } // namespace TestVulkanMemoryPoolManager

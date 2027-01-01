@@ -896,6 +896,7 @@ public:
 
 	virtual void begin_segment(uint32_t p_frame_index, uint32_t p_frames_drawn) = 0;
 	virtual void end_segment() = 0;
+	virtual void on_frame_presented(uint64_t p_presented_frame) {}
 
 	/**************/
 	/**** MISC ****/

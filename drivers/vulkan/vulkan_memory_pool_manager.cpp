@@ -33,6 +33,8 @@
 #include "core/config/project_settings.h"
 #include "core/os/os.h"
 
+#include <type_traits>
+
 VulkanMemoryPoolConfig VulkanMemoryPoolConfig::load_from_environment_and_settings() {
 	VulkanMemoryPoolConfig cfg;
 
@@ -82,6 +84,24 @@ VulkanMemoryPoolConfig VulkanMemoryPoolConfig::load_from_environment_and_setting
 
 namespace {
 thread_local VulkanMemoryPoolClass tl_active_pool_class = VULKAN_POOL_DEFAULT_FALLBACK;
+
+template <typename HandleT>
+inline uint64_t vk_device_memory_to_uint64(HandleT p_memory) {
+	if constexpr (std::is_pointer_v<HandleT>) {
+		return uint64_t(reinterpret_cast<uintptr_t>(p_memory));
+	} else {
+		return uint64_t(p_memory);
+	}
+}
+
+template <typename HandleT>
+inline HandleT uint64_to_vk_device_memory(uint64_t p_handle) {
+	if constexpr (std::is_pointer_v<HandleT>) {
+		return reinterpret_cast<HandleT>(uintptr_t(p_handle));
+	} else {
+		return static_cast<HandleT>(p_handle);
+	}
+}
 } // namespace
 
 VulkanMemoryPoolManager::ScopedPoolClassTag::ScopedPoolClassTag(VulkanMemoryPoolClass p_class) {
@@ -93,44 +113,19 @@ VulkanMemoryPoolManager::ScopedPoolClassTag::~ScopedPoolClassTag() {
 	tl_active_pool_class = previous;
 }
 
+void VulkanMemoryPoolManager::_apply_device_memory_priority(void *p_ctx, uint64_t p_memory_handle, float p_priority) {
+	VulkanMemoryPoolManager *mgr = static_cast<VulkanMemoryPoolManager *>(p_ctx);
+	if (mgr != nullptr && mgr->fn_set_device_memory_priority != nullptr && mgr->vk_device != VK_NULL_HANDLE) {
+		mgr->fn_set_device_memory_priority(mgr->vk_device, uint64_to_vk_device_memory<VkDeviceMemory>(p_memory_handle), p_priority);
+	}
+}
+
 void VKAPI_PTR VulkanMemoryPoolManager::on_vma_device_memory_allocate(VmaAllocator p_allocator, uint32_t p_memory_type, VkDeviceMemory p_memory, VkDeviceSize p_size, void *p_user_data) {
 	VulkanMemoryPoolManager *mgr = static_cast<VulkanMemoryPoolManager *>(p_user_data);
 	if (mgr == nullptr) {
 		return;
 	}
-
-	mgr->total_vk_device_memory_allocs.increment();
-	mgr->total_vk_device_memory_live_bytes.add(uint64_t(p_size));
-
-	const VulkanMemoryPoolClass pool_class = tl_active_pool_class;
-	// VMA passes the custom pool's fixed base priority to VkMemoryPriorityAllocateInfoEXT.
-	const float initial_priority = VulkanMemoryPoolPolicy::get_pool_priority(pool_class, false);
-	float active_priority = initial_priority;
-
-	const bool high_pressure = mgr->under_high_budget_pressure.is_set();
-	const float target_priority = VulkanMemoryPoolPolicy::get_pool_priority(pool_class, high_pressure);
-
-	MutexLock lock(mgr->device_memory_mutex);
-	if (high_pressure &&
-			VulkanMemoryPoolPolicy::is_evictable_under_pressure(pool_class) &&
-			mgr->ext_pageable_device_local_memory_supported &&
-			mgr->fn_set_device_memory_priority != nullptr &&
-			mgr->vk_device != VK_NULL_HANDLE &&
-			Math::abs(initial_priority - target_priority) > 0.001f) {
-		mgr->fn_set_device_memory_priority(mgr->vk_device, p_memory, target_priority);
-		active_priority = target_priority;
-		if (target_priority < initial_priority) {
-			mgr->priority_demotions.increment();
-		}
-	}
-
-	TrackedDeviceMemory tracked;
-	tracked.memory = p_memory;
-	tracked.memory_type_index = p_memory_type;
-	tracked.size = uint64_t(p_size);
-	tracked.pool_class = pool_class;
-	tracked.current_priority = active_priority;
-	mgr->tracked_device_memories[uint64_t(p_memory)] = tracked;
+	mgr->device_memory_tracker.on_allocate(vk_device_memory_to_uint64(p_memory), p_memory_type, uint64_t(p_size), tl_active_pool_class);
 }
 
 void VKAPI_PTR VulkanMemoryPoolManager::on_vma_device_memory_free(VmaAllocator p_allocator, uint32_t p_memory_type, VkDeviceMemory p_memory, VkDeviceSize p_size, void *p_user_data) {
@@ -138,12 +133,7 @@ void VKAPI_PTR VulkanMemoryPoolManager::on_vma_device_memory_free(VmaAllocator p
 	if (mgr == nullptr) {
 		return;
 	}
-
-	mgr->total_vk_device_memory_frees.increment();
-	mgr->total_vk_device_memory_live_bytes.sub(uint64_t(p_size));
-
-	MutexLock lock(mgr->device_memory_mutex);
-	mgr->tracked_device_memories.erase(uint64_t(p_memory));
+	mgr->device_memory_tracker.on_free(vk_device_memory_to_uint64(p_memory), uint64_t(p_size));
 }
 
 void VulkanMemoryPoolManager::set_config(const VulkanMemoryPoolConfig &p_config) {
@@ -168,6 +158,10 @@ void VulkanMemoryPoolManager::initialize(
 	ext_pageable_device_local_memory_supported = p_ext_pageable_device_local_memory_supported && (p_set_device_memory_priority != nullptr);
 	rebar_supported = p_rebar_supported;
 	fn_set_device_memory_priority = p_set_device_memory_priority;
+	device_memory_tracker.configure(
+			ext_pageable_device_local_memory_supported && (vk_device != VK_NULL_HANDLE),
+			&_apply_device_memory_priority,
+			this);
 
 	if (allocator != VK_NULL_HANDLE) {
 		vmaGetMemoryProperties(allocator, &memory_properties);
@@ -214,10 +208,7 @@ void VulkanMemoryPoolManager::shutdown() {
 		}
 	}
 
-	{
-		MutexLock lock(device_memory_mutex);
-		tracked_device_memories.clear();
-	}
+	device_memory_tracker.clear();
 
 	allocator = VK_NULL_HANDLE;
 	vk_device = VK_NULL_HANDLE;
@@ -225,9 +216,15 @@ void VulkanMemoryPoolManager::shutdown() {
 	fn_set_device_memory_priority = nullptr;
 }
 
-VmaPool VulkanMemoryPoolManager::acquire_pool_for_allocation(VulkanMemoryPoolClass p_pool_class, uint32_t p_memory_type_index, uint32_t &r_slot_index) {
+VmaPool VulkanMemoryPoolManager::acquire_pool_for_allocation(VulkanMemoryPoolClass p_pool_class, uint32_t p_memory_type_index, uint32_t &r_slot_index, bool p_requires_dedicated) {
 	r_slot_index = INVALID_SLOT;
 	if (allocator == VK_NULL_HANDLE || memory_properties == nullptr || p_memory_type_index >= memory_properties->memoryTypeCount) {
+		return VK_NULL_HANDLE;
+	}
+
+	// Fixed-size custom pools (VmaPoolCreateInfo::blockSize != 0) cannot serve dedicated allocations in VMA
+	// (CalcAllocationParams asserts when VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT is combined with explicit blockSize).
+	if (p_requires_dedicated && VulkanMemoryPoolPolicy::pool_has_explicit_block_size(p_pool_class, config)) {
 		return VK_NULL_HANDLE;
 	}
 
@@ -280,8 +277,8 @@ VmaPool VulkanMemoryPoolManager::acquire_pool_for_allocation(VulkanMemoryPoolCla
 			VmaPoolCreateInfo pci = {};
 			pci.memoryTypeIndex = p_memory_type_index;
 			pci.flags = slot->ignores_buffer_image_granularity ? VMA_POOL_CREATE_IGNORE_BUFFER_IMAGE_GRANULARITY_BIT : 0;
-			if (config.isolated_pools_enabled && (p_pool_class == VULKAN_POOL_SMALL_BUFFER || p_pool_class == VULKAN_POOL_SMALL_IMAGE)) {
-				// All allocations routed here are <= small_allocation_max_size (<= 64 KiB),
+			if (VulkanMemoryPoolPolicy::pool_has_explicit_block_size(p_pool_class, config)) {
+				// All allocations routed here are <= small_allocation_max_size (<= 64 KiB) and non-dedicated,
 				// so a compact explicit block size avoids holding multi-megabyte slabs for tiny objects.
 				pci.blockSize = config.small_pool_block_size;
 			} else {
@@ -400,7 +397,7 @@ void VulkanMemoryPoolManager::_refresh_budget_pressure() {
 	vmaGetHeapBudgets(allocator, budgets);
 
 	const bool was_soft = under_soft_budget_pressure.is_set();
-	const bool was_high = under_high_budget_pressure.is_set();
+	const bool was_high = device_memory_tracker.is_high_pressure();
 	bool any_soft = false;
 	bool any_high = false;
 
@@ -422,60 +419,22 @@ void VulkanMemoryPoolManager::_refresh_budget_pressure() {
 		under_soft_budget_pressure.clear();
 	}
 
-	if (any_high) {
-		under_high_budget_pressure.set();
-	} else {
-		under_high_budget_pressure.clear();
-	}
-
-	if (any_high != was_high) {
-		_update_pageable_residency_priorities(any_high);
-	}
+	// Atomically update high-pressure state and sweep tracked VkDeviceMemory priorities under leaf lock.
+	device_memory_tracker.set_high_pressure(any_high);
 }
 
-void VulkanMemoryPoolManager::_update_pageable_residency_priorities(bool p_high_pressure) {
-	if (!ext_pageable_device_local_memory_supported || fn_set_device_memory_priority == nullptr || vk_device == VK_NULL_HANDLE) {
-		return;
-	}
-
-	uint64_t demotions = 0;
-	{
-		// Hold leaf mutex across vkSetDeviceMemoryPriorityEXT so on_vma_device_memory_free
-		// (which runs strictly before vkFreeMemory) cannot free any VkDeviceMemory concurrently.
-		MutexLock lock(device_memory_mutex);
-		for (KeyValue<uint64_t, TrackedDeviceMemory> &E : tracked_device_memories) {
-			TrackedDeviceMemory &tracked = E.value;
-			if (!VulkanMemoryPoolPolicy::is_evictable_under_pressure(tracked.pool_class)) {
-				continue;
-			}
-			const float target_priority = VulkanMemoryPoolPolicy::get_pool_priority(tracked.pool_class, p_high_pressure);
-			if (Math::abs(tracked.current_priority - target_priority) > 0.001f) {
-				fn_set_device_memory_priority(vk_device, tracked.memory, target_priority);
-				if (target_priority < tracked.current_priority) {
-					demotions++;
-				}
-				tracked.current_priority = target_priority;
-			}
-		}
-	}
-
-	if (demotions > 0) {
-		priority_demotions.add(demotions);
-	}
-}
-
-void VulkanMemoryPoolManager::begin_frame(uint64_t p_frames_drawn) {
+void VulkanMemoryPoolManager::begin_frame(uint64_t p_presented_frame) {
 	if (allocator == VK_NULL_HANDLE) {
 		return;
 	}
 
 	{
 		MutexLock lock(pool_mutex);
-		current_frame = p_frames_drawn;
+		current_frame = p_presented_frame;
 	}
 
-	// Required by VMA 3.x to refresh VK_EXT_memory_budget once per frame instead of on every allocation.
-	vmaSetCurrentFrameIndex(allocator, uint32_t(p_frames_drawn & 0xffffffffu));
+	// Required by VMA 3.x to refresh VK_EXT_memory_budget once per presented/synced frame.
+	vmaSetCurrentFrameIndex(allocator, uint32_t(p_presented_frame & 0xffffffffu));
 	_refresh_budget_pressure();
 
 	if (config.isolated_pools_enabled) {
@@ -493,7 +452,7 @@ uint64_t VulkanMemoryPoolManager::trim_idle_pools(bool p_force_immediate) {
 	}
 
 	const bool soft_pressure = under_soft_budget_pressure.is_set();
-	const bool high_pressure = under_high_budget_pressure.is_set();
+	const bool high_pressure = device_memory_tracker.is_high_pressure();
 	const uint32_t effective_idle_frames = VulkanMemoryPoolPolicy::compute_effective_idle_release_frames(config, soft_pressure, high_pressure, p_force_immediate);
 	const uint32_t pool_trim_budget = p_force_immediate ? UINT32_MAX : config.max_pools_trimmed_per_frame;
 	const uint32_t block_release_budget = p_force_immediate ? UINT32_MAX : config.max_blocks_released_per_frame;
@@ -726,10 +685,10 @@ RDD::MemoryAllocatorTelemetry VulkanMemoryPoolManager::get_telemetry() const {
 	telemetry.idle_release_frames = config.idle_release_frames;
 	telemetry.fragmentation_threshold = config.fragmentation_warning_threshold;
 	telemetry.under_soft_budget_pressure = under_soft_budget_pressure.is_set();
-	telemetry.under_high_budget_pressure = under_high_budget_pressure.is_set();
-	telemetry.total_vk_device_memory_allocs = total_vk_device_memory_allocs.get();
-	telemetry.total_vk_device_memory_frees = total_vk_device_memory_frees.get();
-	telemetry.total_vk_device_memory_live_bytes = total_vk_device_memory_live_bytes.get();
+	telemetry.under_high_budget_pressure = device_memory_tracker.is_high_pressure();
+	telemetry.total_vk_device_memory_allocs = device_memory_tracker.get_total_allocs();
+	telemetry.total_vk_device_memory_frees = device_memory_tracker.get_total_frees();
+	telemetry.total_vk_device_memory_live_bytes = device_memory_tracker.get_total_live_bytes();
 
 	if (allocator == VK_NULL_HANDLE || memory_properties == nullptr) {
 		return telemetry;
@@ -778,7 +737,7 @@ RDD::MemoryAllocatorTelemetry VulkanMemoryPoolManager::get_telemetry() const {
 		telemetry.total_defrag_passes = total_defrag_passes;
 		telemetry.total_defrag_movable_allocations = total_defrag_movable_allocations;
 		telemetry.total_defrag_movable_bytes = total_defrag_movable_bytes;
-		telemetry.priority_demotions = priority_demotions.get();
+		telemetry.priority_demotions = device_memory_tracker.get_priority_demotions();
 		slots_snapshot = pool_slots;
 	}
 

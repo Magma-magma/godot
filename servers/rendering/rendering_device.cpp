@@ -8513,9 +8513,11 @@ void RenderingDevice::_begin_frame(bool p_presented) {
 	}
 
 	// Synchronous readbacks can flush thousands of command buffers during
-	// a single load. Advance the demand window only at swap_buffers() or sync().
+	// a single load. Advance the demand window and allocator idle-pool aging
+	// only at swap_buffers() or local-device sync().
 	if (p_presented) {
 		upload_frame_count++;
+		driver->on_frame_presented(upload_frame_count);
 		const bool under_pressure = driver->is_memory_budget_under_pressure();
 		if ((upload_frame_count % 128) == 0 || (under_pressure && (upload_frame_count % 16) == 0)) {
 			_trim_upload_staging_blocks();

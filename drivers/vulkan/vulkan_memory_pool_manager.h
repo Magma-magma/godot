@@ -86,14 +86,6 @@ private:
 		uint64_t defrag_movable_bytes = 0;
 	};
 
-	struct TrackedDeviceMemory {
-		VkDeviceMemory memory = VK_NULL_HANDLE;
-		uint32_t memory_type_index = 0;
-		uint64_t size = 0;
-		VulkanMemoryPoolClass pool_class = VULKAN_POOL_DEFAULT_FALLBACK;
-		float current_priority = 0.5f;
-	};
-
 	VulkanMemoryPoolConfig config;
 	VmaAllocator allocator = VK_NULL_HANDLE;
 	VkDevice vk_device = VK_NULL_HANDLE;
@@ -118,24 +110,18 @@ private:
 	uint64_t total_defrag_movable_allocations = 0;
 	uint64_t total_defrag_movable_bytes = 0;
 
-	SafeNumeric<uint64_t> priority_demotions;
 	SafeFlag under_soft_budget_pressure;
-	SafeFlag under_high_budget_pressure;
 
-	// Leaf mutex strictly for VmaDeviceMemoryCallbacks and vkSetDeviceMemoryPriorityEXT.
-	// Never acquires pool_mutex or invokes VMA while held.
-	mutable BinaryMutex device_memory_mutex;
-	HashMap<uint64_t, TrackedDeviceMemory> tracked_device_memories;
-	SafeNumeric<uint64_t> total_vk_device_memory_allocs;
-	SafeNumeric<uint64_t> total_vk_device_memory_frees;
-	SafeNumeric<uint64_t> total_vk_device_memory_live_bytes;
+	// Leaf tracker holding device_memory_mutex strictly for VmaDeviceMemoryCallbacks
+	// and vkSetDeviceMemoryPriorityEXT. Never acquires pool_mutex or invokes VMA while held.
+	VulkanDeviceMemoryPriorityTracker device_memory_tracker;
 
 	static uint64_t _make_pool_key(VulkanMemoryPoolClass p_class, uint32_t p_memory_type_index) {
 		return (uint64_t(p_class) << 32) | uint64_t(p_memory_type_index);
 	}
 
+	static void _apply_device_memory_priority(void *p_ctx, uint64_t p_memory_handle, float p_priority);
 	void _refresh_budget_pressure();
-	void _update_pageable_residency_priorities(bool p_high_pressure);
 
 public:
 	static void VKAPI_PTR on_vma_device_memory_allocate(VmaAllocator p_allocator, uint32_t p_memory_type, VkDeviceMemory p_memory, VkDeviceSize p_size, void *p_user_data);
@@ -156,23 +142,28 @@ public:
 
 	void shutdown();
 
+	bool should_use_custom_pool(VulkanMemoryPoolClass p_pool_class) const {
+		return VulkanMemoryPoolPolicy::uses_custom_pool(config.isolated_pools_enabled, p_pool_class);
+	}
+
 	// Acquires a custom pool for allocation and increments its in-flight op count.
-	// Returns VK_NULL_HANDLE (with r_slot_index = INVALID_SLOT) if falling back to the default VMA pool.
-	VmaPool acquire_pool_for_allocation(VulkanMemoryPoolClass p_pool_class, uint32_t p_memory_type_index, uint32_t &r_slot_index);
+	// Returns VK_NULL_HANDLE (with r_slot_index = INVALID_SLOT) if falling back to the default VMA pool
+	// or if p_requires_dedicated is true for a fixed-size pool.
+	VmaPool acquire_pool_for_allocation(VulkanMemoryPoolClass p_pool_class, uint32_t p_memory_type_index, uint32_t &r_slot_index, bool p_requires_dedicated = false);
 	void finish_allocation(uint32_t p_slot_index, bool p_succeeded);
 
 	void begin_free(uint32_t p_slot_index);
 	void end_free(uint32_t p_slot_index);
 
-	void begin_frame(uint64_t p_frames_drawn);
+	void begin_frame(uint64_t p_presented_frame);
 	uint64_t trim_idle_pools(bool p_force_immediate = false);
 
 	bool is_under_budget_pressure() const {
-		return under_soft_budget_pressure.is_set() || under_high_budget_pressure.is_set();
+		return under_soft_budget_pressure.is_set() || device_memory_tracker.is_high_pressure();
 	}
 
 	bool is_under_high_budget_pressure() const {
-		return under_high_budget_pressure.is_set();
+		return device_memory_tracker.is_high_pressure();
 	}
 
 	RDD::MemoryAllocatorTelemetry get_telemetry() const;
