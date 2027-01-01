@@ -110,6 +110,8 @@ class RenderingDeviceDriverVulkan : public RenderingDeviceDriver {
 	};
 
 	struct DeviceFunctions {
+		PFN_vkCmdDrawIndexedIndirectCount CmdDrawIndexedIndirectCount = nullptr;
+		PFN_vkCmdDrawIndirectCount CmdDrawIndirectCount = nullptr;
 		PFN_vkCreateSwapchainKHR CreateSwapchainKHR = nullptr;
 		PFN_vkDestroySwapchainKHR DestroySwapchainKHR = nullptr;
 		PFN_vkGetSwapchainImagesKHR GetSwapchainImagesKHR = nullptr;
@@ -161,6 +163,7 @@ class RenderingDeviceDriverVulkan : public RenderingDeviceDriver {
 	StorageBufferCapabilities storage_buffer_capabilities;
 	RenderingShaderContainerFormatVulkan shader_container_format;
 	bool buffer_device_address_support = false;
+	bool core_indirect_count = false;
 	uint32_t indirect_count_limit = 0;
 	bool vulkan_memory_model_support = false;
 	bool vulkan_memory_model_device_scope_support = false;

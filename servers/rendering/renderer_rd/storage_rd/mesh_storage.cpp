@@ -70,7 +70,7 @@ MeshStorage *MeshStorage::get_singleton() {
 MeshStorage::MeshStorage() {
 	singleton = this;
 	const String mode = OS::get_singleton()->get_environment("HAKUREI_RENDER_OPT_INSTANCE_HIZ").strip_edges().to_lower();
-	build_occlusion_ranges = mode == "study" || mode == "blocks" || mode == "cover" || mode == "compact" || mode == "auto" || mode == "solid" || mode == "solid_color";
+	build_occlusion_ranges = mode == "compare" || mode == "study" || mode == "blocks" || mode == "cover" || mode == "compact" || mode == "auto" || mode == "solid" || mode == "solid_color";
 
 	default_rd_storage_buffer = RD::get_singleton()->storage_buffer_create(sizeof(uint32_t) * 4);
 
@@ -455,6 +455,8 @@ void MeshStorage::mesh_add_surface(RID p_mesh, const RenderingServerTypes::Surfa
 #endif
 
 	Mesh::Surface *s = memnew(Mesh::Surface);
+	s->occlusion_page = mesh->occlusion_page;
+	s->occlusion_margin = mesh->occlusion_margin;
 
 	s->format = new_surface.format;
 	s->primitive = new_surface.primitive;
@@ -990,6 +992,8 @@ void MeshStorage::mesh_set_occlusion_page(RID p_mesh, RSE::OcclusionPage p_page,
 	ERR_FAIL_NULL(mesh);
 	ERR_FAIL_INDEX(p_page, RSE::OCCLUSION_PAGE_MAX);
 	ERR_FAIL_COND(!Math::is_finite(p_margin) || p_margin < 0.0f);
+	mesh->occlusion_page = p_page;
+	mesh->occlusion_margin = p_margin;
 	for (uint32_t i = 0; i < mesh->surface_count; i++) {
 		mesh->surfaces[i]->occlusion_page = p_page;
 		mesh->surfaces[i]->occlusion_margin = p_margin;

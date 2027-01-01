@@ -223,7 +223,7 @@ void RenderForwardClustered::_dispatch_instance_culling(InstanceCullBatch &c, bo
 	}
 	RD *rd = RD::get_singleton();
 	if (c.jobs.size() > c.input_capacity || c.vectors > c.output_capacity) {
-		if (!p_shadow && instance_depth.history.is_valid()) {
+		if (!p_shadow && instance_depth.late_output.is_valid()) {
 			_free_instance_depth_buffers();
 		}
 		if (c.inputs.is_valid()) {
@@ -340,18 +340,37 @@ bool RenderForwardClustered::_prepare_instance_depth(const RenderDataRD *p_rende
 		d.view_buffer = rd->uniform_buffer_create(sizeof(View));
 		ERR_FAIL_COND_V(d.view_buffer.is_null(), false);
 	}
-	if (d.instances && d.history.is_null()) {
-		const uint32_t bytes = Math::division_round_up(c.output_capacity, 3u) * sizeof(uint32_t);
-		d.history = rd->storage_buffer_create(bytes);
+	// Only transient command and transform buffers are shared between views.
+	Ref<RenderBufferDataForwardClustered> buffers = rb->get_custom_data(RB_SCOPE_FORWARD_CLUSTERED);
+	if (d.instances && buffers->history_capacity < c.vectors) {
+		const uint32_t capacity = Math::next_power_of_2(c.vectors);
+		const uint32_t bytes = Math::division_round_up(capacity, 3u) * sizeof(uint32_t);
+		const RID history = rd->storage_buffer_create(bytes);
+		ERR_FAIL_COND_V(history.is_null(), false);
+		if (rd->buffer_clear(history, 0, bytes) != OK) {
+			rd->free_rid(history);
+			return false;
+		}
+		if (buffers->instance_history.is_valid()) {
+			rd->free_rid(buffers->instance_history);
+		}
+		buffers->instance_history = history;
+		buffers->history_capacity = capacity;
+		buffers->previous_depth = RID();
+	}
+	if (d.instances && d.late_output.is_null()) {
 		d.late_output = rd->storage_buffer_create(c.output_capacity * 16);
 		d.late_commands = rd->storage_buffer_create(c.input_capacity * 28, {}, RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT);
-		if (d.history.is_null() || d.view_buffer.is_null() || d.late_output.is_null() || d.late_commands.is_null() ||
-				rd->buffer_clear(d.history, 0, bytes) != OK) {
+		if (d.late_output.is_null() || d.late_commands.is_null()) {
 			_free_instance_depth_buffers();
 			return false;
 		}
 		const RD::Uniform transform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0, d.late_output);
 		d.late_transforms = rd->uniform_set_create(VectorView(&transform, 1), scene_shader.default_shader_rd, TRANSFORMS_UNIFORM_SET);
+		if (d.late_transforms.is_null()) {
+			_free_instance_depth_buffers();
+			return false;
+		}
 	}
 	const int fine_rows = (size.y + 3) / 4;
 	const int coarse_row = fine_rows + (size.y + 15) / 16;
@@ -359,7 +378,7 @@ bool RenderForwardClustered::_prepare_instance_depth(const RenderDataRD *p_rende
 	const StringName name = SNAME("instance_depth_tiles");
 	RID tiles = rb->has_texture(RB_SCOPE_FORWARD_CLUSTERED, name) ? rb->get_texture(RB_SCOPE_FORWARD_CLUSTERED, name) :
 			rb->create_texture(RB_SCOPE_FORWARD_CLUSTERED, name, RD::DATA_FORMAT_R32_SFLOAT, RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT, RD::TEXTURE_SAMPLES_1, packed_size, 1, 1);
-	if (tiles.is_null() || (d.instances && d.late_transforms.is_null())) {
+	if (tiles.is_null()) {
 		return false;
 	}
 	d.tiles = { { size.x, size.y }, { fine_rows, coarse_row } };
@@ -378,8 +397,12 @@ bool RenderForwardClustered::_prepare_instance_depth(const RenderDataRD *p_rende
 	if (d.reduce_set.is_null() || (!block_depth.blocks.is_empty() && !_prepare_occlusion_blocks(tiles, sampler))) {
 		return false;
 	}
-	d.predict = d.instances && (d.features & InstanceDepth::PREDICT) && d.previous_depth == depth;
-	d.previous_depth = d.instances && (d.features & InstanceDepth::PREDICT) ? depth : RID();
+	const bool temporal = d.instances && (d.features & InstanceDepth::PREDICT);
+	d.predict = temporal && buffers->previous_depth == depth;
+	if (instance_cull.trace && temporal && (c.frames < 12 || c.frames % 120 == 0)) {
+		print_line(vformat("OCCLUSION_HISTORY depth=%d history=%d predict=%d", depth.get_id(), buffers->instance_history.get_id(), int(d.predict)));
+	}
+	buffers->previous_depth = temporal ? depth : RID();
 	if (!d.predict) {
 		d.late_order.clear();
 	}
@@ -387,7 +410,7 @@ bool RenderForwardClustered::_prepare_instance_depth(const RenderDataRD *p_rende
 		return true;
 	}
 	const RID resolve = instance_cull.shader.version_get_shader(instance_cull.version, 2);
-	d.history_set = cache->get_cache(resolve, 1, RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0, d.history));
+	d.history_set = cache->get_cache(resolve, 1, RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0, buffers->instance_history));
 	RD::Uniform pyramid(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, sampler);
 	pyramid.append_id(tiles);
 	d.resolve_set = cache->get_cache(resolve, 2, pyramid, RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 1, d.view_buffer),
@@ -445,14 +468,13 @@ void RenderForwardClustered::_resolve_instance_depth() {
 
 void RenderForwardClustered::_free_instance_depth_buffers() {
 	InstanceDepth &d = instance_depth;
-	for (RID *buffer : { &d.history, &d.view_buffer, &d.late_output, &d.late_commands }) {
+	for (RID *buffer : { &d.view_buffer, &d.late_output, &d.late_commands }) {
 		if (buffer->is_valid()) {
 			RD::get_singleton()->free_rid(*buffer);
 			*buffer = RID();
 		}
 	}
 	d.late_transforms = RID();
-	d.previous_depth = RID();
 	d.late_order.clear();
 }
 

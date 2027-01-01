@@ -213,6 +213,12 @@ bool RenderForwardClustered::RenderBufferDataForwardClustered::ensure_mfx_tempor
 
 void RenderForwardClustered::RenderBufferDataForwardClustered::free_data() {
 	occlusion_feedback.unref();
+	if (instance_history.is_valid()) {
+		RD::get_singleton()->free_rid(instance_history);
+		instance_history = RID();
+		history_capacity = 0;
+	}
+	previous_depth = RID();
 	// JIC, should already have been cleared
 	if (render_buffers) {
 		render_buffers->clear_context(RB_SCOPE_FORWARD_CLUSTERED);
@@ -3253,7 +3259,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 			!is_multiview && !is_reflection_probe && !use_msaa && !scene_state.used_opaque_stencil && !instance_cull.use_lod &&
 			!p_render_data->scene_data->cam_orthogonal && p_render_data->render_region == Rect2() &&
 			get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_DISABLED) {
-		instance_depth.features = instance_depth.compare ? InstanceDepth::parse(OS::get_singleton()->get_environment("HAKUREI_INSTANCE_HIZ_CASE"), true) : instance_depth.mode;
+		instance_depth.features = instance_depth.compare ? InstanceDepth::parse(ProjectSettings::get_singleton()->get_setting("debug/rendering/instance_hiz_case", "off"), true) : instance_depth.mode;
 		if (instance_depth.features & InstanceDepth::COMPACT) {
 			_select_occlusion_features(**rb_data, p_render_data->scene_data->cam_transform);
 		}
@@ -3267,8 +3273,8 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		_queue_occlusion_blocks(p_render_data);
 	}
 	_dispatch_instance_culling(instance_cull.camera, false, instance_depth.features ? p_render_data : nullptr);
-	if (!instance_depth.active) {
-		instance_depth.previous_depth = RID();
+	if (rb_data.is_valid() && !is_reflection_probe && (!instance_depth.active || !instance_depth.instances)) {
+		rb_data->previous_depth = RID();
 	}
 
 	SceneShaderForwardClustered::ShaderSpecialization base_specialization = scene_shader.default_specialization;

@@ -157,6 +157,8 @@ private:
 
 		AABB aabb;
 		AABB custom_aabb;
+		RSE::OcclusionPage occlusion_page = RSE::OCCLUSION_PAGE_NONE;
+		float occlusion_margin = 0.0f;
 		uint64_t skeleton_aabb_version = 0;
 		RID skeleton_aabb_rid;
 

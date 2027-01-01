@@ -10,8 +10,8 @@ bool fully_occluded(vec3 center, vec3 half_size, bool refine_edges) {
 	if (!(c.w - radius.w > max(1e-4, c.z + radius.z))) {
 		return false;
 	}
-	vec2 lo = vec2(1.0);
-	vec2 hi = vec2(-1.0);
+	vec2 lo = vec2(2.0);
+	vec2 hi = vec2(-2.0);
 	float nearest = 0.0;
 	for (int j = 0; j < 8; j++) {
 		vec4 p = c + ((j & 1) == 0 ? -x : x) + ((j & 2) == 0 ? -y : y) + ((j & 4) == 0 ? -z : z);
@@ -20,9 +20,12 @@ bool fully_occluded(vec3 center, vec3 half_size, bool refine_edges) {
 		hi = max(hi, q.xy);
 		nearest = max(nearest, q.z);
 	}
-	if (any(greaterThan(lo, hi))) {
-		return false;
+	// A split range can be fully outside even when its parent mesh is visible.
+	if (any(lessThan(hi, vec2(-1.0))) || any(greaterThan(lo, vec2(1.0)))) {
+		return true;
 	}
+	lo = max(lo, vec2(-1.0));
+	hi = min(hi, vec2(1.0));
 	ivec2 first = max(ivec2(floor((lo * 0.5 + 0.5) * vec2(view.size))) - 1, ivec2(0));
 	ivec2 last = min(ivec2(ceil((hi * 0.5 + 0.5) * vec2(view.size))) + 1, view.size - 1);
 	// Never infer full coverage from just the corners. Bound the work per box.

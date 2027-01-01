@@ -109,6 +109,7 @@ public:
 		Transform3D anchor;
 		uint32_t frame = 0;
 		uint32_t last_probe = 0;
+		uint32_t pending_probe = 0;
 		uint32_t enabled = 0;
 		uint32_t weak = 0;
 		uint32_t requested = 0;
@@ -130,6 +131,9 @@ public:
 	public:
 		ClusterBuilderRD *cluster_builder = nullptr;
 		Ref<OcclusionFeedback> occlusion_feedback;
+		RID instance_history;
+		uint32_t history_capacity = 0;
+		RID previous_depth;
 
 		struct SSEffectsData {
 			Projection ssil_last_frame_projections[RendererSceneRender::MAX_RENDER_VIEWS];
@@ -424,7 +428,6 @@ private:
 		RID reduce_pipeline;
 		RID predict_pipeline;
 		RID resolve_pipeline;
-		RID history;
 		RID view_buffer;
 		RID late_output;
 		RID late_commands;
@@ -432,7 +435,6 @@ private:
 		RID history_set;
 		RID reduce_set;
 		RID resolve_set;
-		RID previous_depth;
 		HizDownsamplePushConstant tiles = {};
 		LocalVector<uint32_t> late_order;
 	} instance_depth;

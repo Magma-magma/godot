@@ -162,7 +162,7 @@ void RenderForwardClustered::_queue_occlusion_blocks(const RenderDataRD *p_rende
 		}
 		const uint32_t instances = multi ? surf->owner->instance_count : end - i;
 		const auto &ranges = meshes->mesh_surface_get_occlusion_ranges(surf->surface);
-		const bool subdivide = split && !multi && instances == 1 && info.lod_index == 0 && index_count && !ranges.is_empty() && ranges.size() <= b.draw_limit;
+		const bool subdivide = surface_bounds && instances == 1 && info.lod_index == 0 && index_count && !ranges.is_empty() && ranges.size() <= b.draw_limit;
 		const uint32_t span = subdivide ? ranges.size() : 1;
 		box.grow_by(margin);
 		if (!subdivide && box.grow(0.15f).has_point(eye)) {
@@ -288,6 +288,11 @@ void RenderForwardClustered::_select_occlusion_features(RenderBufferDataForwardC
 	if (probe) {
 		f.last_probe = f.frame;
 		f.anchor = p_camera;
+		f.pending_probe = 0;
+	} else if (adaptive && f.pending_probe && f.frame - f.last_probe <= RD::get_singleton()->get_frame_delay()) {
+		// Keep the probed features until both readbacks arrive. A failed readback
+		// cannot leave an inactive view probing indefinitely.
+		d.features = f.requested;
 	} else if (adaptive) {
 		d.features = f.enabled | InstanceDepth::COMPACT | InstanceDepth::ADAPTIVE | (f.requested & InstanceDepth::COARSE_TEST);
 		if (f.enabled & InstanceDepth::RIGID) {
@@ -297,7 +302,7 @@ void RenderForwardClustered::_select_occlusion_features(RenderBufferDataForwardC
 			d.features = InstanceDepth::OFF;
 		}
 	}
-	d.sample = probe || (d.features && f.frame % 32 == 0);
+	d.sample = probe || (d.features && f.frame % 32 == 0 && f.frame - f.last_probe > RD::get_singleton()->get_frame_delay());
 	if (instance_cull.trace && (probe || f.frame % 120 == 0)) {
 		print_line(vformat("OCCLUSION_POLICY frame=%d probe=%d active=%d late_jobs=%d draw_limit=%d", f.frame, int(probe), d.features, f.late_jobs.size(), block_depth.draw_limit));
 	}
@@ -311,12 +316,18 @@ void RenderForwardClustered::_sample_instance_visibility() {
 	for (const InstanceCullJob &job : c.jobs) {
 		*out++ = job.feedback_key();
 	}
-	RD::get_singleton()->buffer_get_data_async(instance_depth.late_commands,
+	const Error error = RD::get_singleton()->buffer_get_data_async(instance_depth.late_commands,
 			callable_mp_static(&_receive_instance_sample).bind(keys, instance_cull.trace, instance_depth.feedback),
 			c.input_capacity * 20, c.jobs.size() * 8);
+	if (error == OK && instance_depth.feedback->frame == instance_depth.feedback->last_probe) {
+		instance_depth.feedback->pending_probe |= InstanceDepth::COLOR;
+	}
 }
 
 void RenderForwardClustered::_receive_instance_sample(const PackedByteArray &p_data, const PackedInt64Array &p_jobs, bool p_trace, const Ref<OcclusionFeedback> &p_feedback) {
+	ERR_FAIL_COND(p_feedback.is_null());
+	p_feedback->pending_probe &= ~InstanceDepth::COLOR;
+	ERR_FAIL_COND(p_jobs.is_empty() || p_data.size() < p_jobs.size() * 8);
 	const uint32_t *sample = reinterpret_cast<const uint32_t *>(p_data.ptr());
 	p_feedback->late_jobs.clear();
 	int64_t hidden = 0;
@@ -353,10 +364,17 @@ void RenderForwardClustered::_sample_occlusion_blocks(bool p_trace) {
 		data[b.slots[index]] |= 0x8000;
 	}
 	const Ref<OcclusionFeedback> feedback = instance_depth.sample ? instance_depth.feedback : Ref<OcclusionFeedback>();
-	RD::get_singleton()->buffer_get_data_async(b.commands, callable_mp_static(&_receive_block_sample).bind(info, b.compact, p_trace, feedback), 0, b.blocks.size() * 24);
+	const Error error = RD::get_singleton()->buffer_get_data_async(b.commands, callable_mp_static(&_receive_block_sample).bind(info, b.compact, p_trace, feedback), 0, b.blocks.size() * 24);
+	if (error == OK && feedback.is_valid() && feedback->frame == feedback->last_probe) {
+		feedback->pending_probe |= InstanceDepth::RIGID;
+	}
 }
 
 void RenderForwardClustered::_receive_block_sample(const PackedByteArray &p_data, const PackedInt64Array &p_info, bool p_packed, bool p_trace, const Ref<OcclusionFeedback> &p_feedback) {
+	if (p_feedback.is_valid()) {
+		p_feedback->pending_probe &= ~InstanceDepth::RIGID;
+	}
+	ERR_FAIL_COND(p_info.is_empty() || p_data.size() < p_info.size() * 24);
 	const uint32_t *cmd = reinterpret_cast<const uint32_t *>(p_data.ptr());
 	const uint32_t *counts = cmd + p_info.size() * 5;
 	int64_t hidden[RSE::OCCLUSION_PAGE_MAX] = {};
@@ -370,7 +388,7 @@ void RenderForwardClustered::_receive_block_sample(const PackedByteArray &p_data
 		const int span = p_info[i] & 0xff;
 		const int kind = (p_info[i] >> 8) & 0x7f;
 		const int draws = counts[i];
-		ERR_FAIL_COND(span < 1 || draws < 0 || draws > span);
+		ERR_FAIL_COND(span < 1 || span > p_info.size() - i || kind >= RSE::OCCLUSION_PAGE_MAX || draws < 0 || draws > span);
 		visible += draws;
 		split += span > 1;
 		int64_t submitted = 0;
