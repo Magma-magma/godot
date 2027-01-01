@@ -464,10 +464,10 @@ void RenderForwardClustered::_execute_positional_shadow_rebuilds(const RenderDat
 	const RID atlas_fb = light_storage->shadow_atlas_get_fb(p_render_data->shadow_atlas);
 	const RID atlas_tex = light_storage->shadow_atlas_get_texture(p_render_data->shadow_atlas);
 
-	_render_shadow_begin();
-
 	// Execute static rebuilds strictly in plan_passes() coverage/anti-starvation priority order
 	// so higher-priority slices always consume the millisecond budget before lower-priority ones.
+	// Submit each rebuilt slice before timing ends so pipeline setup, draw-command recording, and
+	// snapshot copies are accounted for before deciding whether to admit the next slice.
 	for (uint32_t r = 0; r < positional_shadow_rebuild_order.size(); r++) {
 		const uint32_t shadow_idx = positional_shadow_rebuild_order[r];
 		if (shadow_idx >= positional_shadow_plans.size()) {
@@ -483,6 +483,8 @@ void RenderForwardClustered::_execute_positional_shadow_rebuilds(const RenderDat
 			plan.action = SliceAction::BUDGET_FALLBACK_FULL;
 			continue;
 		}
+
+		const uint64_t t0 = OS::get_singleton()->get_ticks_usec();
 
 		RID render_fb;
 		Rect2i target_rect;
@@ -504,7 +506,7 @@ void RenderForwardClustered::_execute_positional_shadow_rebuilds(const RenderDat
 			target_rect = plan.atlas_rect;
 		}
 
-		const uint64_t t0 = OS::get_singleton()->get_ticks_usec();
+		_render_shadow_begin();
 
 		positional_shadow_append_list.clear();
 		for (uint32_t i = 0; i < plan.static_count; i++) {
@@ -561,6 +563,9 @@ void RenderForwardClustered::_execute_positional_shadow_rebuilds(const RenderDat
 		cache.set_slice_static_metrics(plan.slice_key, positional_shadow_batch_scratch, static_prims, plan.static_count);
 		cache.commit_rebuild(plan.slice_key);
 
+		_render_shadow_process();
+		_render_shadow_end();
+
 		plan.rebuilt_this_frame = true;
 		positional_rebuilds_executed_this_frame++;
 		const uint64_t t1 = OS::get_singleton()->get_ticks_usec();
@@ -570,8 +575,6 @@ void RenderForwardClustered::_execute_positional_shadow_rebuilds(const RenderDat
 	}
 
 	positional_shadow_append_list.clear();
-	_render_shadow_process();
-	_render_shadow_end();
 }
 
 bool RenderForwardClustered::_append_positional_cached_shadow_pass(
