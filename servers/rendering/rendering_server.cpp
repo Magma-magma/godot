@@ -2388,6 +2388,7 @@ void RenderingServer::_bind_methods() {
 	BIND_ENUM_CONSTANT(RSE::OCCLUSION_PAGE_CARD);
 	BIND_ENUM_CONSTANT(RSE::OCCLUSION_PAGE_MEADOW);
 	BIND_ENUM_CONSTANT(RSE::OCCLUSION_PAGE_TURF);
+	BIND_ENUM_CONSTANT(RSE::OCCLUSION_PAGE_SHRUB);
 	BIND_ENUM_CONSTANT(RSE::OCCLUSION_PAGE_MAX);
 	ClassDB::bind_method(D_METHOD("mesh_get_custom_aabb", "mesh"), &RenderingServer::mesh_get_custom_aabb);
 	ClassDB::bind_method(D_METHOD("mesh_surface_remove", "mesh", "surface"), &RenderingServer::mesh_surface_remove);

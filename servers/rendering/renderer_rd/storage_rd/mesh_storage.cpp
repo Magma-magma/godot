@@ -70,7 +70,7 @@ MeshStorage *MeshStorage::get_singleton() {
 MeshStorage::MeshStorage() {
 	singleton = this;
 	const String mode = OS::get_singleton()->get_environment("HAKUREI_RENDER_OPT_INSTANCE_HIZ").strip_edges().to_lower();
-	build_occlusion_ranges = mode == "study" || mode == "blocks" || mode == "cover" || mode == "compact" || mode == "auto";
+	build_occlusion_ranges = mode == "study" || mode == "blocks" || mode == "cover" || mode == "compact" || mode == "auto" || mode == "solid" || mode == "solid_color";
 
 	default_rd_storage_buffer = RD::get_singleton()->storage_buffer_create(sizeof(uint32_t) * 4);
 

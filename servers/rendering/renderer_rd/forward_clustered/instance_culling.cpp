@@ -45,11 +45,13 @@ static void report_instance_draws(const PackedByteArray &p_commands, int64_t p_b
 	const uint32_t *cmd = reinterpret_cast<const uint32_t *>(p_commands.ptr());
 	int64_t indices = 0;
 	int64_t instances = 0;
+	int nonempty = 0;
 	for (int i = 0; i < p_commands.size() / 20; i++) {
 		indices += int64_t(cmd[5 * i]) * cmd[5 * i + 1];
 		instances += cmd[5 * i + 1];
+		nonempty += cmd[5 * i + 1] != 0;
 	}
-	print_line(vformat("INSTANCE_CULL %s jobs=%d draws=%d instances=%d/%d triangles=%d/%d", p_phase, p_jobs, p_commands.size() / 20, instances, p_instances, indices / 3, p_before / 3));
+	print_line(vformat("INSTANCE_CULL %s jobs=%d draws=%d instances=%d/%d triangles=%d/%d nonempty=%d", p_phase, p_jobs, p_commands.size() / 20, instances, p_instances, indices / 3, p_before / 3, nonempty));
 }
 
 void RenderForwardClustered::_queue_instance_culling(const RenderDataRD *p_render_data, const Size2i &p_size, uint32_t p_from, uint32_t p_count, bool p_far, bool p_pancake) {

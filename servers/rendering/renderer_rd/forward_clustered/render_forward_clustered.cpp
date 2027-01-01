@@ -3678,7 +3678,9 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 						render_list_params.occlusion_ranges = block_depth.blocks.ptr();
 						render_list_params.hiz_indirect_buffer = block_depth.commands;
 					}
+					RD::get_singleton()->draw_command_begin_label("Late Opaque Depth");
 					_render_list_with_draw_list(&render_list_params, depth_framebuffer, RD::DRAW_DEFAULT_ALL, Vector<Color>(), 0.0f, 0u, p_render_data->render_region);
+					RD::get_singleton()->draw_command_end_label();
 				}
 			}
 		}

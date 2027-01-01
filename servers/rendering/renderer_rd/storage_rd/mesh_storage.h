@@ -499,6 +499,11 @@ public:
 		return s->aabb;
 	}
 
+	_FORCE_INLINE_ bool mesh_surface_has_fixed_positions(void *p_surface) const {
+		const auto *surface = static_cast<const Mesh::Surface *>(p_surface);
+		return surface->geometry_revision == 0 && !(surface->format & (RSE::ARRAY_FLAG_USE_DYNAMIC_UPDATE | RSE::ARRAY_FLAG_USE_STORAGE_BUFFER));
+	}
+
 	_FORCE_INLINE_ const LocalVector<OcclusionRange> &mesh_surface_get_occlusion_ranges(void *p_surface) const {
 		return static_cast<Mesh::Surface *>(p_surface)->occlusion_ranges;
 	}

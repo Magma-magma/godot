@@ -913,6 +913,10 @@ Error RenderingDeviceDriverVulkan::_check_device_capabilities() {
 
 	// Cache extension availability we query often.
 	framebuffer_depth_resolve = enabled_device_extension_names.has(VK_KHR_DEPTH_STENCIL_RESOLVE_EXTENSION_NAME);
+	// Device creation enables individual extensions. Avoid a string lookup on each draw.
+	if (physical_device_features.multiDrawIndirect && enabled_device_extension_names.has(VK_KHR_DRAW_INDIRECT_COUNT_EXTENSION_NAME)) {
+		indirect_count_limit = physical_device_properties.limits.maxDrawIndirectCount;
+	}
 
 	bool use_fdm_offsets = false;
 	if (VulkanHooks::get_singleton() != nullptr) {
@@ -6230,14 +6234,6 @@ void RenderingDeviceDriverVulkan::command_render_draw_indexed_indirect(CommandBu
 	const CommandBufferInfo *command_buffer = (const CommandBufferInfo *)p_cmd_buffer.id;
 	const BufferInfo *buf_info = (const BufferInfo *)p_indirect_buffer.id;
 	vkCmdDrawIndexedIndirect(command_buffer->vk_command_buffer, buf_info->vk_buffer, p_offset, p_draw_count, p_stride);
-}
-
-uint32_t RenderingDeviceDriverVulkan::get_indirect_count_limit() const {
-	// The device creation chain enables individual extensions, not Vulkan12Features.
-	if (!physical_device_features.multiDrawIndirect || !enabled_device_extension_names.has(VK_KHR_DRAW_INDIRECT_COUNT_EXTENSION_NAME)) {
-		return 0;
-	}
-	return physical_device_properties.limits.maxDrawIndirectCount;
 }
 
 void RenderingDeviceDriverVulkan::command_render_draw_indexed_indirect_count(CommandBufferID p_cmd_buffer, BufferID p_indirect_buffer, uint64_t p_offset, BufferID p_count_buffer, uint64_t p_count_buffer_offset, uint32_t p_max_draw_count, uint32_t p_stride) {

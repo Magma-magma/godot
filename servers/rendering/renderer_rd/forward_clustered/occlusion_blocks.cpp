@@ -48,6 +48,12 @@ uint32_t RenderForwardClustered::InstanceDepth::parse(const String &p_name) {
 	if (p_name == "rigid") {
 		return RIGID;
 	}
+	if (p_name == "solid") {
+		return RIGID | TERRAIN | SPLIT | COMPACT;
+	}
+	if (p_name == "solid_color") {
+		return RIGID | TERRAIN | SPLIT | COMPACT | COLOR;
+	}
 	if (p_name == "shared") {
 		return SHARED;
 	}
@@ -113,7 +119,8 @@ void RenderForwardClustered::_queue_occlusion_blocks(const RenderDataRD *p_rende
 			continue;
 		}
 		const auto *shader = surf->shader;
-		if (shader->uses_position || ((!vegetation) && (shader->uses_vertex || shader->uses_vertex_time)) || shader->writes_depth ||
+		if (!meshes->mesh_surface_has_fixed_positions(surf->surface) ||
+				shader->uses_position || (!vegetation && (shader->uses_vertex || shader->uses_vertex_time)) || shader->writes_depth ||
 				shader->writes_modelview_or_projection || shader->uses_skip_vertex_transform || shader->uses_z_clip_scale ||
 				shader->uses_point_size || shader->stencil_enabled) {
 			continue;
@@ -171,7 +178,7 @@ void RenderForwardClustered::_queue_occlusion_blocks(const RenderDataRD *p_rende
 			block.first_index = subdivide ? ranges[j].first : 0;
 			block.instance_count = instances;
 			block.span = j == 0 ? span : 0;
-			block.kind = vegetation ? page : RSE::OCCLUSION_PAGE_STRUCTURE;
+			block.kind = page;
 			b.blocks.push_back(block);
 		}
 		if (horizon && horizon->predicts_hidden(eye, box.grow(0.10f))) {
@@ -351,6 +358,8 @@ void RenderForwardClustered::_receive_block_sample(const PackedByteArray &p_data
 	int tested[RSE::OCCLUSION_PAGE_MAX] = {};
 	int rejected[RSE::OCCLUSION_PAGE_MAX] = {};
 	int64_t total = 0, triangles = 0, terrain = 0;
+	int64_t architecture = 0, architecture_late = 0;
+	int structure_groups = 0, structure_hidden = 0, structure_split = 0;
 	int visible = 0, deferred = 0, recovered = 0, split = 0;
 	for (int i = 0; i < p_info.size();) {
 		const int span = p_info[i] & 0xff;
@@ -367,6 +376,15 @@ void RenderForwardClustered::_receive_block_sample(const PackedByteArray &p_data
 				submitted += int64_t(cmd[(i + j) * 5]) * cmd[(i + j) * 5 + 1] / 3;
 			}
 		}
+		if (kind == RSE::OCCLUSION_PAGE_STRUCTURE) {
+			structure_groups++;
+			structure_hidden += draws == 0;
+			structure_split += span > 1;
+			architecture += input;
+			if (p_info[i] & 0x8000) {
+				architecture_late += input - submitted;
+			}
+		}
 		if (p_info[i] & 0x8000) {
 			deferred++;
 			recovered += draws != 0;
@@ -379,16 +397,21 @@ void RenderForwardClustered::_receive_block_sample(const PackedByteArray &p_data
 		rejected[kind] += span - draws;
 		i += span;
 	}
-	const int rigid = RSE::OCCLUSION_PAGE_STRUCTURE;
+	const int rigid = RSE::OCCLUSION_PAGE_NONE;
+	const int structure = RSE::OCCLUSION_PAGE_STRUCTURE;
+	tested[rigid] += tested[structure];
+	rejected[rigid] += rejected[structure];
+	hidden[rigid] += hidden[structure];
 	const int card = RSE::OCCLUSION_PAGE_CARD;
 	const int meadow = RSE::OCCLUSION_PAGE_MEADOW;
 	const int turf = RSE::OCCLUSION_PAGE_TURF;
+	const int shrub = RSE::OCCLUSION_PAGE_SHRUB;
 	if (p_feedback.is_valid() && p_feedback->adaptive) {
 		if (tested[rigid]) {
 			p_feedback->observe(InstanceDepth::RIGID, hidden[rigid], 80000 + tested[rigid] * 200);
 		}
-		if (tested[card] + tested[meadow] + tested[turf]) {
-			p_feedback->observe(InstanceDepth::PAGES, hidden[card] + hidden[meadow] + hidden[turf], 16000 + (p_info.size() - tested[rigid]) * 40);
+		if (tested[card] + tested[meadow] + tested[turf] + tested[shrub]) {
+			p_feedback->observe(InstanceDepth::PAGES, hidden[card] + hidden[meadow] + hidden[turf] + hidden[shrub], 16000 + (p_info.size() - tested[rigid]) * 40);
 		}
 		p_feedback->observe(InstanceDepth::TERRAIN, terrain, 25000 + p_info.size() * 50);
 	}
@@ -396,6 +419,8 @@ void RenderForwardClustered::_receive_block_sample(const PackedByteArray &p_data
 		print_line(vformat("OCCLUSION_BLOCK visible=%d/%d triangles=%d/%d deferred=%d recovered=%d split=%d compact=%d reductions=1", visible, p_info.size(), triangles, total, deferred, recovered, split, int(p_packed)));
 		print_line(vformat("OCCLUSION_REJECT rigid=%d/%d card=%d/%d meadow=%d/%d turf=%d/%d", rejected[rigid], tested[rigid], rejected[card], tested[card], rejected[meadow], tested[meadow], rejected[turf], tested[turf]));
 		print_line(vformat("OCCLUSION_SAVED rigid=%d card=%d meadow=%d turf=%d terrain_net=%d", hidden[rigid], hidden[card], hidden[meadow], hidden[turf], terrain));
+		print_line(vformat("OCCLUSION_SHRUB rejected=%d/%d hidden_tri=%d", rejected[shrub], tested[shrub], hidden[shrub]));
+		print_line(vformat("OCCLUSION_ARCHITECTURE hidden_groups=%d/%d split=%d hidden_ranges=%d/%d hidden_tri=%d/%d deferred_hidden_tri=%d", structure_hidden, structure_groups, structure_split, rejected[structure], tested[structure], hidden[structure], architecture, architecture_late));
 	}
 }
 
