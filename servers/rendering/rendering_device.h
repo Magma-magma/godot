@@ -202,7 +202,7 @@ private:
 	StagingBuffers upload_staging_buffers;
 	StagingBuffers download_staging_buffers;
 	uint32_t upload_peak_blocks = 0;
-	uint32_t upload_frame_count = 0;
+	uint64_t upload_frame_count = 0;
 
 	struct Buffer {
 		RDD::BufferID driver_id;
@@ -2041,6 +2041,8 @@ public:
 	};
 
 	uint64_t get_memory_usage(MemoryType p_type) const;
+	Dictionary get_memory_allocator_telemetry() const;
+	uint64_t trim_idle_memory(bool p_force_immediate = false);
 
 	RenderingDevice *create_local_device();
 

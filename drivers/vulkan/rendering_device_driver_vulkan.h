@@ -35,6 +35,7 @@
 #include "core/templates/rb_map.h"
 #include "drivers/vulkan/rendering_context_driver_vulkan.h"
 #include "drivers/vulkan/rendering_shader_container_vulkan.h"
+#include "drivers/vulkan/vulkan_memory_pool_manager.h"
 #include "servers/rendering/rendering_device_driver.h"
 
 #ifdef DEBUG_ENABLED
@@ -129,6 +130,17 @@ class RenderingDeviceDriverVulkan : public RenderingDeviceDriver {
 		// Debug device fault.
 		PFN_vkGetDeviceFaultInfoEXT GetDeviceFaultInfoEXT = nullptr;
 
+#ifdef VK_EXT_PAGEABLE_DEVICE_LOCAL_MEMORY_EXTENSION_NAME
+		// WDDM residency priority hint adjustment.
+		PFN_vkSetDeviceMemoryPriorityEXT SetDeviceMemoryPriorityEXT = nullptr;
+#endif
+
+#if defined(VK_VERSION_1_1)
+		// Real resource memory/dedicated requirements queries (avoids dummy resource creation).
+		PFN_vkGetBufferMemoryRequirements2 GetBufferMemoryRequirements2 = nullptr;
+		PFN_vkGetImageMemoryRequirements2 GetImageMemoryRequirements2 = nullptr;
+#endif
+
 		// Raytracing extensions.
 		PFN_vkCreateAccelerationStructureKHR CreateAccelerationStructureKHR = nullptr;
 		PFN_vkDestroyAccelerationStructureKHR DestroyAccelerationStructureKHR = nullptr;
@@ -180,6 +192,12 @@ class RenderingDeviceDriverVulkan : public RenderingDeviceDriver {
 	bool device_memory_report_support = false;
 #endif
 	bool device_local_host_visible_host_coherent_memory_support = false;
+	bool memory_budget_support = false;
+	bool memory_priority_support = false;
+	bool pageable_device_local_memory_support = false;
+	bool dedicated_memory_requirements_support = false;
+	uint32_t allocator_vulkan_api_version = VK_API_VERSION_1_0;
+	uint32_t host_cached_memory_type_mask = 0;
 #if defined(SWAPPY_FRAME_PACING_ENABLED)
 	// Swappy frame pacer for Android.
 	bool swappy_frame_pacer_enable = false;
@@ -214,6 +232,9 @@ class RenderingDeviceDriverVulkan : public RenderingDeviceDriver {
 	Error _add_queue_create_info(LocalVector<VkDeviceQueueCreateInfo> &r_queue_create_info);
 	Error _initialize_device(const LocalVector<VkDeviceQueueCreateInfo> &p_queue_create_info);
 	Error _initialize_allocator();
+	void _get_buffer_memory_requirements(VkBuffer p_buffer, VkMemoryRequirements &r_reqs, bool &r_requires_dedicated) const;
+	void _get_image_memory_requirements(VkImage p_image, VkMemoryRequirements &r_reqs, bool &r_requires_dedicated) const;
+	bool _find_memory_type_for_allocation(uint32_t p_memory_type_bits, const VmaAllocationCreateInfo &p_alloc_info, uint32_t &r_memory_type_index) const;
 	Error _initialize_pipeline_cache();
 	VkResult _create_render_pass(VkDevice p_device, const VkRenderPassCreateInfo2 *p_create_info, const VkAllocationCallbacks *p_allocator, VkRenderPass *p_render_pass);
 	bool _release_image_semaphore(CommandQueue *p_command_queue, uint32_t p_semaphore_index, bool p_release_on_swap_chain);
@@ -229,9 +250,7 @@ private:
 	/****************/
 
 	VmaAllocator allocator = nullptr;
-	HashMap<uint32_t, VmaPool> small_allocs_pools;
-
-	VmaPool _find_or_create_small_allocs_pool(uint32_t p_mem_type_index);
+	VulkanMemoryPoolManager memory_pool_manager;
 
 private:
 #if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
@@ -250,6 +269,7 @@ public:
 		struct {
 			VmaAllocation handle = nullptr;
 			uint64_t size = UINT64_MAX;
+			uint32_t memory_pool_slot = VulkanMemoryPoolManager::INVALID_SLOT;
 		} allocation;
 		uint64_t size = 0;
 		VkBufferView vk_view = VK_NULL_HANDLE; // For texel buffers.
@@ -292,6 +312,7 @@ public:
 		struct {
 			VmaAllocation handle = nullptr;
 			VmaAllocationInfo info = {};
+			uint32_t memory_pool_slot = VulkanMemoryPoolManager::INVALID_SLOT;
 		} allocation; // All 0/null if just a view.
 		bool is_subsampled = false;
 #ifdef DEBUG_ENABLED
@@ -813,6 +834,7 @@ public:
 
 	virtual void begin_segment(uint32_t p_frame_index, uint32_t p_frames_drawn) override final;
 	virtual void end_segment() override final;
+	virtual void on_frame_presented(uint64_t p_presented_frame) override final;
 
 	/**************/
 	/**** MISC ****/
@@ -823,6 +845,9 @@ public:
 	virtual uint64_t get_total_memory_used() override final;
 	virtual uint64_t get_lazily_memory_used() override final;
 	virtual uint64_t get_device_local_memory_bytes() const override final;
+	virtual MemoryAllocatorTelemetry get_memory_allocator_telemetry() const override final;
+	virtual uint64_t trim_idle_memory(bool p_force_immediate = false) override final;
+	virtual bool is_memory_budget_under_pressure() const override final;
 	virtual uint64_t limit_get(Limit p_limit) override final;
 	virtual uint64_t api_trait_get(ApiTrait p_trait) override final;
 	virtual bool has_feature(Features p_feature) override final;

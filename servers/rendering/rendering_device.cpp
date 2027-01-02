@@ -8358,6 +8358,112 @@ uint64_t RenderingDevice::get_memory_usage(MemoryType p_type) const {
 	}
 }
 
+Dictionary RenderingDevice::get_memory_allocator_telemetry() const {
+	Dictionary result;
+	if (driver == nullptr) {
+		return result;
+	}
+	const RDD::MemoryAllocatorTelemetry telemetry = driver->get_memory_allocator_telemetry();
+	result["api_name"] = telemetry.api_name;
+	result["allocator_version"] = telemetry.allocator_version;
+	result["isolated_pools_enabled"] = telemetry.isolated_pools_enabled;
+	result["ext_memory_budget_supported"] = telemetry.ext_memory_budget_supported;
+	result["ext_memory_priority_supported"] = telemetry.ext_memory_priority_supported;
+	result["ext_pageable_device_local_memory_supported"] = telemetry.ext_pageable_device_local_memory_supported;
+	result["rebar_supported"] = telemetry.rebar_supported;
+	result["buffer_image_granularity"] = telemetry.buffer_image_granularity;
+	result["preferred_large_heap_block_size"] = telemetry.preferred_large_heap_block_size;
+	result["idle_release_frames"] = telemetry.idle_release_frames;
+	result["fragmentation_threshold"] = telemetry.fragmentation_threshold;
+	result["current_frame"] = telemetry.current_frame;
+	result["total_block_bytes"] = telemetry.total_block_bytes;
+	result["total_allocation_bytes"] = telemetry.total_allocation_bytes;
+	result["total_block_count"] = telemetry.total_block_count;
+	result["total_allocation_count"] = telemetry.total_allocation_count;
+	result["total_fragmentation_ratio"] = telemetry.total_fragmentation_ratio;
+	result["total_fragmentation_flagged"] = telemetry.total_fragmentation_flagged;
+	result["flagged_pool_count"] = telemetry.flagged_pool_count;
+	result["total_idle_blocks_released"] = telemetry.total_idle_blocks_released;
+	result["total_idle_bytes_released"] = telemetry.total_idle_bytes_released;
+	result["total_idle_pools_destroyed"] = telemetry.total_idle_pools_destroyed;
+	result["total_vk_device_memory_allocs"] = telemetry.total_vk_device_memory_allocs;
+	result["total_vk_device_memory_frees"] = telemetry.total_vk_device_memory_frees;
+	result["total_vk_device_memory_live_bytes"] = telemetry.total_vk_device_memory_live_bytes;
+	result["total_defrag_passes"] = telemetry.total_defrag_passes;
+	result["total_defrag_movable_allocations"] = telemetry.total_defrag_movable_allocations;
+	result["total_defrag_movable_bytes"] = telemetry.total_defrag_movable_bytes;
+	result["priority_demotions"] = telemetry.priority_demotions;
+	result["under_soft_budget_pressure"] = telemetry.under_soft_budget_pressure;
+	result["under_high_budget_pressure"] = telemetry.under_high_budget_pressure;
+
+	Array heaps_arr;
+	heaps_arr.resize(telemetry.heaps.size());
+	for (int i = 0; i < telemetry.heaps.size(); i++) {
+		const RDD::MemoryHeapTelemetry &h = telemetry.heaps[i];
+		Dictionary hd;
+		hd["heap_index"] = h.heap_index;
+		hd["device_local"] = h.device_local;
+		hd["heap_size_bytes"] = h.heap_size_bytes;
+		hd["vma_block_bytes"] = h.vma_block_bytes;
+		hd["vma_allocation_bytes"] = h.vma_allocation_bytes;
+		hd["vma_block_count"] = h.vma_block_count;
+		hd["vma_allocation_count"] = h.vma_allocation_count;
+		hd["budget_bytes"] = h.budget_bytes;
+		hd["usage_bytes"] = h.usage_bytes;
+		hd["usage_ratio"] = h.usage_ratio;
+		hd["fragmentation_ratio"] = h.fragmentation_ratio;
+		hd["fragmentation_flagged"] = h.fragmentation_flagged;
+		hd["over_soft_budget"] = h.over_soft_budget;
+		hd["over_high_budget"] = h.over_high_budget;
+		heaps_arr[i] = hd;
+	}
+	result["heaps"] = heaps_arr;
+
+	Array pools_arr;
+	pools_arr.resize(telemetry.pools.size());
+	for (int i = 0; i < telemetry.pools.size(); i++) {
+		const RDD::MemoryPoolTelemetry &p = telemetry.pools[i];
+		Dictionary pd;
+		pd["name"] = p.name;
+		pd["pool_class"] = p.pool_class;
+		pd["memory_type_index"] = p.memory_type_index;
+		pd["heap_index"] = p.heap_index;
+		pd["priority"] = p.priority;
+		pd["ignores_buffer_image_granularity"] = p.ignores_buffer_image_granularity;
+		pd["active"] = p.active;
+		pd["block_count"] = p.block_count;
+		pd["allocation_count"] = p.allocation_count;
+		pd["block_bytes"] = p.block_bytes;
+		pd["allocation_bytes"] = p.allocation_bytes;
+		pd["unused_bytes"] = p.unused_bytes;
+		pd["fragmentation_ratio"] = p.fragmentation_ratio;
+		pd["fragmentation_flagged"] = p.fragmentation_flagged;
+		pd["idle_frames"] = p.idle_frames;
+		pd["idle_blocks_released"] = p.idle_blocks_released;
+		pd["idle_bytes_released"] = p.idle_bytes_released;
+		pd["idle_pools_destroyed"] = p.idle_pools_destroyed;
+		pd["defrag_passes"] = p.defrag_passes;
+		pd["defrag_movable_allocations"] = p.defrag_movable_allocations;
+		pd["defrag_movable_bytes"] = p.defrag_movable_bytes;
+		pools_arr[i] = pd;
+	}
+	result["pools"] = pools_arr;
+
+	return result;
+}
+
+uint64_t RenderingDevice::trim_idle_memory(bool p_force_immediate) {
+	ERR_RENDER_THREAD_GUARD_V(0);
+	if (driver == nullptr) {
+		return 0;
+	}
+	if (p_force_immediate) {
+		_trim_upload_staging_blocks();
+		_trim_transfer_worker_buffers();
+	}
+	return driver->trim_idle_memory(p_force_immediate);
+}
+
 void RenderingDevice::_begin_frame(bool p_presented) {
 	GodotProfileZoneGroupedFirst(_profile_zone, "_stall_for_frame");
 	// Before writing to this frame, wait for it to be finished.
@@ -8420,13 +8526,16 @@ void RenderingDevice::_begin_frame(bool p_presented) {
 	}
 
 	// Synchronous readbacks can flush thousands of command buffers during
-	// a single load. Advance the demand window only at swap_buffers() or sync().
+	// a single load. Advance the demand window and allocator idle-pool aging
+	// only at swap_buffers() or local-device sync().
 	if (p_presented) {
 		upload_frame_count++;
-		if ((upload_frame_count % 128) == 0) {
+		driver->on_frame_presented(upload_frame_count);
+		const bool under_pressure = driver->is_memory_budget_under_pressure();
+		if ((upload_frame_count % 128) == 0 || (under_pressure && (upload_frame_count % 16) == 0)) {
 			_trim_upload_staging_blocks();
 		}
-		if ((upload_frame_count % 512) == 0) {
+		if ((upload_frame_count % 512) == 0 || (under_pressure && (upload_frame_count % 64) == 0)) {
 			_trim_transfer_worker_buffers();
 		}
 	}
@@ -9902,6 +10011,8 @@ void RenderingDevice::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_device_pipeline_cache_uuid"), &RenderingDevice::get_device_pipeline_cache_uuid);
 
 	ClassDB::bind_method(D_METHOD("get_memory_usage", "type"), &RenderingDevice::get_memory_usage);
+	ClassDB::bind_method(D_METHOD("get_memory_allocator_telemetry"), &RenderingDevice::get_memory_allocator_telemetry);
+	ClassDB::bind_method(D_METHOD("trim_idle_memory", "force_immediate"), &RenderingDevice::trim_idle_memory, DEFVAL(false));
 
 	ClassDB::bind_method(D_METHOD("get_driver_resource", "resource", "rid", "index"), &RenderingDevice::get_driver_resource);
 
